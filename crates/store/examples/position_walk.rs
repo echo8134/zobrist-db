@@ -7,6 +7,12 @@
 //! is compared with a replay of all games through the game reader. The OS file cache is warm.
 //! Samples and then statistics are written as CSV, without game details or paths. The 95th
 //! percentile needs 20 samples. Failed samples are counted, never timed.
+//!
+//! For paired runs, --write-pgn PATH writes the generated games without timing them.
+//! Use --prepare PGN --file DATABASE --seed N to import and check a new database first.
+
+#[path = "position_walk/prepare.rs"]
+mod prepare;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -17,6 +23,7 @@ use std::time::{Duration, Instant};
 use std::{env, fs, process, slice, thread};
 
 use zobrist_core::game::{Game, GameBuilder, Outcome, Step, Tag};
+use zobrist_core::pgn;
 use zobrist_core::rules::{CastlingRules, ChessPosition, Coordinates, WrittenMove};
 use zobrist_store::{
     ComparisonMove, Database, DatabaseMove, DatabaseWriter, GameQuery, OpenError, PgnGameRow,
@@ -244,9 +251,12 @@ fn opening(index: u64) -> &'static str {
 }
 
 /// Writes games that follow the book and then play random legal moves, 80 plies on average.
-fn generate(path: &Path, games: u64, targets: &mut [Target]) -> Result<()> {
+fn generate(
+    games: u64,
+    targets: &mut [Target],
+    mut write: impl FnMut(&Game) -> Result<()>,
+) -> Result<()> {
     let mut random = Random(342);
-    let mut writer = DatabaseWriter::create(path)?;
     for index in 0..games {
         let tags = [
             ("Event", format!("Event {}", random.below(500))),
@@ -288,9 +298,8 @@ fn generate(path: &Path, games: u64, targets: &mut [Target]) -> Result<()> {
             7..9 => Outcome::BlackWin,
             _ => Outcome::Unknown,
         };
-        writer.push(&game.finish(result))?;
+        write(&game.finish(result))?;
     }
-    writer.finish()?;
     Ok(())
 }
 
@@ -515,6 +524,9 @@ struct Options {
     sessions: usize,
     laps: usize,
     file: Option<PathBuf>,
+    write_pgn: Option<PathBuf>,
+    prepare: Option<PathBuf>,
+    seed: u64,
 }
 
 impl Options {
@@ -524,6 +536,9 @@ impl Options {
             sessions: 20,
             laps: 1,
             file: None,
+            write_pgn: None,
+            prepare: None,
+            seed: 1,
         };
         let mut arguments = env::args_os().skip(1);
         while let Some(name) = arguments.next() {
@@ -534,9 +549,10 @@ impl Options {
                 Some("--sessions") => options.sessions = number()?.get(),
                 Some("--laps") => options.laps = number()?.get(),
                 Some("--file") => options.file = Some(value.into()),
-                _ => {
-                    return Err("Options are --games, --sessions, --laps and --file".into());
-                }
+                Some("--write-pgn") => options.write_pgn = Some(value.into()),
+                Some("--prepare") => options.prepare = Some(value.into()),
+                Some("--seed") => options.seed = value.to_str().unwrap_or_default().parse()?,
+                _ => return Err(format!("Unknown option {}", name.display()).into()),
             }
         }
         Ok(options)
@@ -545,6 +561,13 @@ impl Options {
 
 fn main() -> Result<()> {
     let options = Options::parse()?;
+    if let Some(source) = options.prepare {
+        return prepare::check(
+            &source,
+            options.file.as_deref().ok_or("--prepare needs --file")?,
+            options.seed,
+        );
+    }
     let mut targets = Vec::new();
     for line in LINES {
         let mut position = ChessPosition::default();
@@ -554,6 +577,16 @@ fn main() -> Result<()> {
         targets.push(Target::new(position));
     }
 
+    if let Some(path) = options.write_pgn {
+        let mut output = io::BufWriter::new(fs::File::create_new(path)?);
+        generate(options.games, &mut targets, |game| {
+            pgn::write_game(game, &mut output)?;
+            output.write_all(b"\n")?;
+            Ok(())
+        })?;
+        output.flush()?;
+        return Ok(());
+    }
     let directory;
     let path = if let Some(path) = options.file {
         path
@@ -562,7 +595,12 @@ fn main() -> Result<()> {
         fs::create_dir(&temporary)?;
         directory = Directory(temporary);
         let path = directory.0.join("generated.zobrist");
-        generate(&path, options.games, &mut targets)?;
+        let mut writer = DatabaseWriter::create(&path)?;
+        generate(options.games, &mut targets, |game| {
+            writer.push(game)?;
+            Ok(())
+        })?;
+        writer.finish()?;
         path
     };
 

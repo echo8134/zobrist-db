@@ -55,6 +55,24 @@ The example creates a temporary database, checks position searches against full 
 
 Run `scripts/check.sh --all` for the full library checks. They also require Bash, jq, cargo-nextest and cargo-deny. CI pins the tool versions. The advisory check refreshes its data over the network.
 
+## Compare database performance
+
+The [performance workflow](.github/workflows/performance.yml) checks 10,000 generated games on pull requests and manual runs. At 02:17 UTC each day it checks 50,000 games with a new search seed. The job compares the checked-out commit with its first parent, which is the base of the proposed merge on pull requests.
+
+Run the same comparison from a clean checkout with Python 3.12 or later. Give each run a new output directory. Set `CARGO_NET_OFFLINE=true` to use cached dependencies only.
+
+```sh
+python3 scripts/performance.py --baseline HEAD^1 --games 10000 --seed 342 --output /tmp/db-comparison
+```
+
+Both release builds use the same verifier and separate build directories. Each imports the same PGN, checks the index and every game against the source, then compares every page of 16 seeded position searches against direct replay. The job compares canonical exports and ordered game numbers before timing 18 scenarios. Five rounds alternate which revision goes first. Each round opens four fresh handles per revision with a warm OS file cache.
+
+Start with `summary.md`. A lower time means a shorter wait. Check the range in `report.json` before investigating a change. Shared machines can vary between identical builds. Correctness errors, incomplete measurements and incomparable results fail the check. Timing changes alone never fail it.
+
+The Actions artifact keeps the summary, JSON, checks, samples and log for 14 days. A reviewer or agent can follow each attempt's evidence list to the raw files. For a failed search, look in `run.log` for the source game, ply, page and differing numbers.
+
+For a local collection, add `--pgn /path/to/clean.pgn` and set `--games` to its exact game count. Use a trusted pair of revisions and keep the output private. The script reads plain PGN and removes its temporary databases and builds on exit. Checking every page of common positions can be expensive on large collections.
+
 ## License
 
 [GPL-3.0-or-later](LICENSE)
