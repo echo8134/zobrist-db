@@ -89,6 +89,7 @@ fn without_index(version: u32, source: Source) -> Result<Database, OpenError> {
         state: Arc::new(state),
         indexes: Arc::default(),
         index: None,
+        stop: None,
     })
 }
 
