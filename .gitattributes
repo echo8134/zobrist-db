@@ -1,0 +1,4 @@
+# Tests compare the exact bytes of these files, so Git must not change their line breaks on Windows.
+*.pgn -text
+
+*.zobrist -text
