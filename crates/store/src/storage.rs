@@ -4,10 +4,11 @@ use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 #[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codec::damaged;
-use crate::{MAGIC, OpenError, VERSION, index_file, packing, read_bytes};
+use crate::{MAGIC, OpenError, Stopped, VERSION, index_file, packing, read_bytes};
 
 pub(super) const PARTS: usize = 5;
 pub(super) const GAMES: usize = 0;
@@ -550,6 +551,8 @@ pub(super) struct PartReader<'file> {
     /// The next byte and the end of the part in the block.
     next: usize,
     end: usize,
+    /// No block is read once this is set.
+    pub stop: Option<&'file AtomicBool>,
 }
 
 impl<'file> PartReader<'file> {
@@ -569,6 +572,7 @@ impl<'file> PartReader<'file> {
             block: Vec::new(),
             next: 0,
             end: 0,
+            stop: None,
         };
         reader.seek(position)?;
         Ok(reader)
@@ -616,6 +620,9 @@ impl BufRead for PartReader<'_> {
             if self.held == Some(block) {
                 self.next = usize::try_from((start + read) % BLOCK as u64).unwrap_or_default();
             } else {
+                if self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                    return Err(io::Error::other(Stopped));
+                }
                 self.held = None;
                 self.next = stored.block(self.source, start + read, &mut self.block)?;
                 self.held = Some(block);

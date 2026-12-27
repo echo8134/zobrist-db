@@ -10,7 +10,7 @@ use zobrist_core::rules::{ChessMove, ChessPosition, Color, Piece};
 
 use crate::codec::{Decoder, Location, Occurrence, PositionRecord, damaged};
 use crate::index_file::{BLOCK_GAMES, Covered, READERS, read_together};
-use crate::{Database, OpenError};
+use crate::{Database, OpenError, Stopped};
 
 const MAX_REPERTOIRE_POSITIONS: usize = 100_000;
 
@@ -159,6 +159,7 @@ impl Database {
             read.collect::<Result<Vec<_>, _>>()
                 .map_err(|error| match error {
                     OpenError::Read(error) => error,
+                    OpenError::Stopped => io::Error::other(Stopped),
                     OpenError::NotDatabase | OpenError::Version { .. } | OpenError::Damaged => {
                         damaged()
                     }

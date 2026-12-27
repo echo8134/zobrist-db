@@ -6,6 +6,8 @@ use std::io::{Seek, SeekFrom, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{array, env, fs, io, process, slice, thread};
 
 use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Outcome, Tag};
@@ -1316,6 +1318,55 @@ fn combined_filters_agree_with_and_without_an_index() {
     // The Kelvin sign is a K for a search that ignores case.
     let karpov = [Condition::Player(part("karpov"))];
     assert_eq!(listed(&mut database, &karpov).unwrap().len(), 176);
+}
+
+#[test]
+fn a_stopped_search_gives_no_answer_and_the_next_one_a_whole_one() {
+    let directory = Directory::new("stop").unwrap();
+    let path = directory.0.join("games");
+    grow(&path, &varied_games(700).unwrap(), 650).unwrap();
+    let start = Condition::Placement(PlacementQuery {
+        pieces: *ChessPosition::default().board(),
+        exact: true,
+        reversed: false,
+    });
+    let commented = Condition::Annotations(AnnotationQuery {
+        kinds: vec![AnnotationKind::Comment],
+        ..AnnotationQuery::default()
+    });
+    let players = NameQuery {
+        kind: NameKind::Player,
+        find: String::new(),
+        sort: NameColumn::Name,
+        descending: false,
+    };
+    for database in [
+        without_index(&path).unwrap(),
+        Database::open(&path).unwrap(),
+    ] {
+        for condition in [&start, &commented] {
+            let query = GameQuery {
+                conditions: vec![condition.clone()],
+                ..GameQuery::default()
+            };
+            let stop = Arc::new(AtomicBool::new(true));
+            let mut stopped = database.stopped_by(Arc::clone(&stop));
+            let list = stopped.query(&query, None);
+            assert!(matches!(list, Err(OpenError::Stopped)), "{list:?}");
+            let names = stopped.names(&players, NonZeroUsize::MIN, &query.conditions);
+            assert!(matches!(names, Err(OpenError::Stopped)), "{names:?}");
+            let prepared = stopped.preparation("Player 3", &query.conditions);
+            assert!(matches!(prepared, Err(OpenError::Stopped)), "{prepared:?}");
+
+            // The clone and the database share what earlier searches found.
+            let whole = Database::open(&path).unwrap().query(&query, None).unwrap();
+            assert!(whole.total > 0);
+            let after = database.clone().query(&query, None).unwrap();
+            assert_eq!(after.rows, whole.rows);
+            stop.store(false, Ordering::Relaxed);
+            assert_eq!(stopped.query(&query, None).unwrap().rows, whole.rows);
+        }
+    }
 }
 
 /// Checks that a collection holds exactly these games and finds them by their positions.

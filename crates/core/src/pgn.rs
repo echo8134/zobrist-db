@@ -3,18 +3,12 @@
 //! No game is dropped. A game that cannot be read completely keeps every move before its first
 //! problem, and the [`Problem`] travels next to it in an [`Entry::Game`].
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::num::NonZeroU32;
-use std::ops::{ControlFlow, Range};
+use std::ops::Range;
 use std::str;
-
-use pgn_reader::{Nag as RawNag, RawComment, RawTag, Reader, SanPlus, Skip, Visitor};
-use shakmaty::san::San;
-use shakmaty::{CastlingSide, Role};
 
 use crate::game::{
     AnnotationSymbol, Game, GameBuilder, MAX_GAME_SIZE, MAX_VARIATION_DEPTH, MainLine, MoveError,
@@ -22,22 +16,17 @@ use crate::game::{
 };
 
 use crate::rules::{
-    ChessPosition, Color, Fault, Piece, PieceMove, Square, Wing, WrittenMove, WrittenPosition,
+    ChessPosition, Color, Fault, Piece, PieceMove, Square, WrittenMove, WrittenPosition,
 };
 
-mod words;
+mod scanner;
 
-use words::{LOOKAHEAD, Replacement, Scanner, Step, UNREAD, UNREAD_MOVE};
+use scanner::read_entries;
 
-/// pgn-reader's default of 255 bytes fails or not depending on where a longer tag line falls in
-/// its buffer, and real `Annotator` and `Event` tags can be longer.
+const MARKED_TAG_LINE: &str = "\u{feff}[";
 const SUPPORTED_TAG_LINE_LENGTH: usize = 1 << 16;
 
 const MAX_COMMENT_LENGTH: usize = 1 << 20;
-
-/// The buffer of pgn-reader is twice the supported tag line length, and the reader keeps twice
-/// that buffer.
-const KEPT_BYTES: usize = 4 * SUPPORTED_TAG_LINE_LENGTH;
 
 /// Reads every game of a PGN byte source in file order and hands each entry to `each`.
 /// Streams, memory stays flat.
@@ -107,78 +96,6 @@ enum Input {
     File,
     Export,
     Complete,
-}
-
-/// Stops building games and returns an error once the source holds more than `max_plies`
-/// moves, counting every variation.
-fn read_entries(
-    source: impl Read,
-    each: impl FnMut(Entry),
-    input: Input,
-    max_plies: usize,
-) -> io::Result<()> {
-    let trail = RefCell::new(Trail::default());
-    let mut reader = Reader::build(PreparedText::new(source, &trail))
-        .set_supported_tag_line_length(SUPPORTED_TAG_LINE_LENGTH)
-        .finish();
-    let mut collector = Collector::new(each, &trail, max_plies);
-    // pgn-reader tells its place only between two calls, as the bytes it holds unread.
-    let place = |reader: &Reader<_>| trail.borrow().handed() - reader.buffer().len() as u64;
-    loop {
-        // `read_game` skips a byte order mark and then white space, and another mark can stand
-        // behind that white space. The entry starts where asking again no longer moves the place.
-        let mut start = place(&reader);
-        loop {
-            reader.has_more()?;
-            let settled = place(&reader);
-            if settled == start {
-                break;
-            }
-            start = settled;
-        }
-        let start_in_source = {
-            let mut trail = trail.borrow_mut();
-            trail.forget_unread_words_before(start);
-            trail.take_skipped_before(start);
-            trail.start_at(start)?
-        };
-        collector.begin(start_in_source);
-        let end = |reader| -> io::Result<EntryEnd> {
-            let place = place(reader);
-            let mut trail = trail.borrow_mut();
-            Ok(EntryEnd {
-                source_offset: trail.end_before(place)?,
-                skips_text: trail.take_skipped_before(place),
-            })
-        };
-        match reader.read_game(&mut collector) {
-            Ok(Some(())) => {
-                if collector.plies_left.is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "more moves than the ply budget allows",
-                    ));
-                }
-                if matches!(input, Input::Complete)
-                    && (collector.result.is_none() || collector.invalid_ending)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "expected one complete game with a final result on the main line",
-                    ));
-                }
-                collector.finish(Some(end(&reader)?));
-            }
-            Ok(None) => {
-                collector.finish_game_left_open(end(&reader)?);
-                return Ok(());
-            }
-            Err(error) if matches!(input, Input::File) && is_damage(&error) => {
-                collector.recover(end(&reader)?);
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 /// Writes a single game as UTF-8 PGN, including a final newline.
@@ -335,8 +252,7 @@ pub enum Entry {
         /// The first problem, when the game could not be read completely.
         problem: Option<Problem>,
         /// Where the game stands in the source, as [`read_games`] counts it. `None` for a game
-        /// with only tags that another game follows, and for that other game, because
-        /// pgn-reader reads the two as one and gives no place between them.
+        /// with only tags and the game that follows it, which share one tag section.
         range: Option<Range<u64>>,
         /// Whether the range holds text that the reader skipped without a problem: a comment
         /// behind `;`, a line that starts with `%`, a tag line without quotes, or a word in the
@@ -445,16 +361,9 @@ impl fmt::Display for MoveText {
     }
 }
 
-/// The visitor behind [`read_games`]. All state lives here and not in pgn-reader's per-game
-/// values, because pgn-reader drops those when `read_game` returns an error, and the game read
-/// so far must survive that error. It hands each entry to `each` the moment the entry is
-/// finished, because one `read_game` call can finish many games.
-///
-/// It never returns `ControlFlow::Break`, because a break makes pgn-reader skip the result
-/// marker.
-struct Collector<'trail, F> {
+/// Builds the game up to its first problem. Only the result can still change after that.
+struct Collector<F> {
     each: F,
-    trail: &'trail RefCell<Trail>,
     games: u64,
     phase: Phase,
     problem: Option<Problem>,
@@ -464,22 +373,14 @@ struct Collector<'trail, F> {
     /// stray text.
     holds_more_than_words: bool,
     comment: Vec<u8>,
-    start: Start,
+    /// Repeating the first tag splits a tag section into games without separate ranges.
+    start: Option<u64>,
     /// How many more moves the source may hold. `None` once it held one too many, and from
     /// then on no game grows.
     plies_left: Option<usize>,
 }
 
-/// Where in the source the entry that is being read starts.
-enum Start {
-    /// No entry is open, so the next call of pgn-reader opens one at its place.
-    Unset,
-    At(u64),
-    /// The entry follows a game with only tags. pgn-reader read both in one call.
-    Unknown,
-}
-
-/// Where the entry that was read ends in the source, and whether pgn-reader skipped text in it.
+/// End of the entry in the source, including text the scanner skipped.
 struct EntryEnd {
     source_offset: u64,
     skips_text: bool,
@@ -497,11 +398,17 @@ impl Default for Phase {
     }
 }
 
-impl<'trail, F: FnMut(Entry)> Collector<'trail, F> {
-    fn new(each: F, trail: &'trail RefCell<Trail>, max_plies: usize) -> Collector<'trail, F> {
+#[derive(Clone, Copy)]
+enum MoveWord {
+    Written(WrittenMove),
+    Drop,
+    Unreadable,
+}
+
+impl<F: FnMut(Entry)> Collector<F> {
+    fn new(each: F, max_plies: usize) -> Collector<F> {
         Collector {
             each,
-            trail,
             games: 0,
             phase: Phase::default(),
             problem: None,
@@ -509,14 +416,8 @@ impl<'trail, F: FnMut(Entry)> Collector<'trail, F> {
             invalid_ending: false,
             holds_more_than_words: false,
             comment: Vec::new(),
-            start: Start::Unset,
+            start: None,
             plies_left: Some(max_plies),
-        }
-    }
-
-    fn begin(&mut self, start: u64) {
-        if matches!(self.start, Start::Unset) {
-            self.start = Start::At(start);
         }
     }
 
@@ -556,21 +457,13 @@ impl<'trail, F: FnMut(Entry)> Collector<'trail, F> {
         GameBuilder::new(tags, start)
     }
 
-    /// Sorts damage by phase. pgn-reader reports a tag line longer than its buffer, which happens
-    /// only in the tags, and a comment open at the end of the source, which happens only in the
-    /// move text. After a skipped tag line the next `read_game` continues the same game.
-    fn recover(&mut self, end: EntryEnd) {
-        match &mut self.phase {
-            Phase::Tags(..) => self.record_first_problem(Reason::UnreadableTagLine),
-            Phase::Moves(_) => {
-                let text = decode_utf8_or_latin1(&self.comment).trim().to_owned();
-                if let Some(builder) = self.unfrozen_builder() {
-                    builder.comment(text);
-                }
-                self.record_first_problem(Reason::UnclosedComment);
-                self.finish(Some(end));
-            }
+    fn unclosed_comment(&mut self, end: EntryEnd) {
+        let text = decode_utf8_or_latin1(&self.comment).trim().to_owned();
+        if let Some(builder) = self.unfrozen_builder() {
+            builder.comment(text);
         }
+        self.record_first_problem(Reason::UnclosedComment);
+        self.finish(Some(end));
     }
 
     fn collect_comment(&mut self, bytes: &[u8]) {
@@ -586,15 +479,25 @@ impl<'trail, F: FnMut(Entry)> Collector<'trail, F> {
         self.comment.extend_from_slice(bytes);
     }
 
-    fn finish_game_left_open(&mut self, end: EntryEnd) {
-        if self.problem.is_some() {
-            self.finish(Some(end));
+    fn check_end(&self, input: Input) -> io::Result<()> {
+        if self.plies_left.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "more moves than the ply budget allows",
+            ));
         }
+        if matches!(input, Input::Complete) && (self.result.is_none() || self.invalid_ending) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected one complete game with a final result on the main line",
+            ));
+        }
+        Ok(())
     }
 
     fn finish(&mut self, end: Option<EntryEnd>) {
-        let (range, skips_text) = match (mem::replace(&mut self.start, Start::Unset), end) {
-            (Start::At(start), Some(end)) => (Some(start..end.source_offset), end.skips_text),
+        let (range, skips_text) = match (self.start.take(), end) {
+            (Some(start), Some(end)) => (Some(start..end.source_offset), end.skips_text),
             _ => (None, false),
         };
         let builder = match mem::take(&mut self.phase) {
@@ -633,30 +536,13 @@ impl<'trail, F: FnMut(Entry)> Collector<'trail, F> {
         };
         (self.each)(entry);
     }
-}
 
-impl<F: FnMut(Entry)> Visitor for Collector<'_, F> {
-    type Tags = ();
-    type Movetext = ();
-    type Output = ();
-
-    fn begin_tags(&mut self) -> ControlFlow<()> {
-        ControlFlow::Continue(())
-    }
-
-    fn tag(&mut self, _tags: &mut (), name: &[u8], value: RawTag<'_>) -> ControlFlow<()> {
-        let tag = Tag {
-            name: decode_utf8_or_latin1(name.trim_ascii()),
-            value: decode_utf8_or_latin1(&value.decode()),
-        };
-        // pgn-reader skips empty lines between tag lines, so after a game without move text the
-        // next game arrives in the same tag section. Every game of a file starts with the same
-        // tag, so the name of the first tag coming back marks the next game.
+    fn add_tag(&mut self, tag: Tag) {
+        // A game without move text shares its tag section with the next game.
         if let Phase::Tags(tags, _) = &self.phase
             && tags.first().is_some_and(|first| first.name == tag.name)
         {
             self.finish(None);
-            self.start = Start::Unknown;
         }
         if let Phase::Tags(tags, size) = &mut self.phase {
             *size += tag.size();
@@ -666,43 +552,41 @@ impl<F: FnMut(Entry)> Visitor for Collector<'_, F> {
                 self.record_first_problem(Reason::GameTooLong);
             }
         }
-        ControlFlow::Continue(())
     }
 
-    fn begin_movetext(&mut self, _tags: ()) -> ControlFlow<()> {
+    fn begin_moves(&mut self) {
         self.phase = match mem::take(&mut self.phase) {
             Phase::Tags(tags, _) => Phase::Moves(Box::new(self.start_moves(tags))),
             moves @ Phase::Moves(_) => moves,
         };
-        ControlFlow::Continue(())
     }
 
-    fn san(&mut self, _movetext: &mut (), san_plus: SanPlus) -> ControlFlow<()> {
+    fn play(&mut self, word: MoveWord, quote: impl FnOnce() -> String) {
         self.invalid_ending |= self.result.is_some();
         self.plies_left = self.plies_left.and_then(|left| left.checked_sub(1));
-        let is_unread = san_plus.san == UNREAD_MOVE;
-        self.holds_more_than_words |= !is_unread;
+        self.holds_more_than_words |= !matches!(word, MoveWord::Unreadable);
         let Some(builder) = self.unfrozen_builder() else {
-            return ControlFlow::Continue(());
+            return;
         };
-        if is_unread {
-            let position = builder.position();
-            let (number, side) = (position.fullmoves(), position.turn());
-            let text = self.trail.borrow_mut().next_unread_word();
-            self.record_first_problem(Reason::UnreadableMove(MoveText { text, number, side }));
-            return ControlFlow::Continue(());
-        }
-        let played =
-            written_move(san_plus.san).map_or(Err(MoveError::IllegalMove), |written| match builder
-                .play(written)
-            {
+        let played = match word {
+            MoveWord::Unreadable => {
+                let position = builder.position();
+                let (number, side) = (position.fullmoves(), position.turn());
+                let text = quote();
+                self.record_first_problem(Reason::UnreadableMove(MoveText { text, number, side }));
+                return;
+            }
+
+            MoveWord::Drop => Err(MoveError::IllegalMove),
+            MoveWord::Written(written) => match builder.play(written) {
                 Err(MoveError::IllegalMove) => builder.play(as_meant(written, builder.position())),
                 played => played,
-            });
+            },
+        };
         if let Err(error) = played {
             let position = builder.position();
             let move_text = MoveText {
-                text: san_plus.to_string(),
+                text: quote(),
                 number: position.fullmoves(),
                 side: position.turn(),
             };
@@ -712,83 +596,63 @@ impl<F: FnMut(Entry)> Visitor for Collector<'_, F> {
             });
         }
         self.limit_size();
-        ControlFlow::Continue(())
     }
 
-    fn nag(&mut self, _movetext: &mut (), nag: RawNag) -> ControlFlow<()> {
+    fn annotate(&mut self, symbol: AnnotationSymbol) {
         self.holds_more_than_words = true;
-        let symbol = AnnotationSymbol(nag.0);
         if let Some(builder) = self.unfrozen_builder()
             && builder.annotate(symbol).is_err()
         {
             self.record_first_problem(Reason::AnnotationWithoutMove(symbol));
         }
         self.limit_size();
-        ControlFlow::Continue(())
     }
 
-    fn partial_comment(&mut self, _movetext: &mut (), comment: RawComment<'_>) -> ControlFlow<()> {
-        self.collect_comment(comment.as_bytes());
-        ControlFlow::Continue(())
-    }
-
-    fn comment(&mut self, _movetext: &mut (), comment: RawComment<'_>) -> ControlFlow<()> {
-        self.collect_comment(comment.as_bytes());
+    fn end_comment(&mut self) {
         let text = decode_utf8_or_latin1(&self.comment).trim().to_owned();
         self.comment.clear();
         if let Some(builder) = self.unfrozen_builder() {
             builder.movetext_comment(text);
         }
         self.limit_size();
-        ControlFlow::Continue(())
     }
 
-    fn begin_variation(&mut self, _movetext: &mut ()) -> ControlFlow<(), Skip> {
+    fn begin_variation(&mut self) -> bool {
         self.holds_more_than_words = true;
         self.invalid_ending |= self.result.is_some();
-        let Some(builder) = self.unfrozen_builder() else {
-            return ControlFlow::Continue(Skip(true));
-        };
-        let reason = match builder.begin_variation() {
-            Ok(()) => return ControlFlow::Continue(Skip(false)),
-            Err(VariationError::NoMove) => Reason::VariationWithoutMove,
-            Err(VariationError::TooDeep) => Reason::VariationTooDeep,
-        };
-        // pgn-reader still delivers the closing `)` of a skipped variation. The game is frozen
-        // from here, so that `)` cannot close a variation of the builder.
-        self.record_first_problem(reason);
-        ControlFlow::Continue(Skip(true))
-    }
-
-    fn end_variation(&mut self, _movetext: &mut ()) -> ControlFlow<()> {
-        if let Phase::Moves(builder) = &mut self.phase {
-            self.invalid_ending |= !builder.in_variation();
-            if self.problem.is_none() && self.plies_left.is_some() {
-                builder.end_variation();
-            }
+        let illegal_move = matches!(
+            self.problem.as_ref().map(|problem| &problem.reason),
+            Some(Reason::IllegalMove(_))
+        );
+        if let Some(builder) = self.unfrozen_builder() {
+            let reason = match builder.begin_variation() {
+                Ok(()) => return true,
+                Err(VariationError::NoMove) => Reason::VariationWithoutMove,
+                Err(VariationError::TooDeep) => Reason::VariationTooDeep,
+            };
+            self.record_first_problem(reason);
         }
-        ControlFlow::Continue(())
+        // A discarded variation after an illegal main-line move can still precede
+        // the final result of a complete game.
+        self.invalid_ending |= !illegal_move && !self.in_variation();
+        false
     }
 
-    fn outcome(&mut self, _movetext: &mut (), outcome: shakmaty::Outcome) -> ControlFlow<()> {
-        self.invalid_ending |= self.result.is_some()
-            || matches!(&self.phase, Phase::Moves(builder) if builder.in_variation());
-        self.result = outcome.as_str().parse().ok();
-        ControlFlow::Continue(())
+    fn end_variation(&mut self) {
+        self.invalid_ending |= !self.in_variation();
+        if let Some(builder) = self.unfrozen_builder() {
+            builder.end_variation();
+        }
     }
 
-    // `read_games` finishes the entry behind this call, where it knows the place of pgn-reader.
-    fn end_game(&mut self, _movetext: ()) {}
-}
+    fn in_variation(&self) -> bool {
+        matches!(&self.phase, Phase::Moves(builder) if builder.in_variation())
+    }
 
-/// Whether a `read_game` error is one of pgn-reader's two errors for damage in the text. Every
-/// other error comes from the source, and a source can fail with `InvalidData` as well.
-fn is_damage(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::InvalidData
-        && matches!(
-            error.to_string().as_str(),
-            "unterminated tag" | "unterminated comment"
-        )
+    fn set_result(&mut self, outcome: Outcome) {
+        self.invalid_ending |= self.result.is_some() || self.in_variation();
+        self.result = Some(outcome);
+    }
 }
 
 fn result_tag(tags: &[Tag]) -> Option<Outcome> {
@@ -808,40 +672,6 @@ fn written_position(tags: &[Tag], forgiven: &[Fault]) -> Option<ChessPosition> {
     };
     let written: WrittenPosition = fen_tag.value.parse().ok()?;
     written.check(written.castling_rules(), forgiven).ok()
-}
-
-/// The move that pgn-reader read, in the notation of our own rules. They have no notation for a
-/// piece that is dropped on the board.
-fn written_move(san: San) -> Option<WrittenMove> {
-    let piece = |role: Role| match role {
-        Role::Pawn => Piece::Pawn,
-        Role::Knight => Piece::Knight,
-        Role::Bishop => Piece::Bishop,
-        Role::Rook => Piece::Rook,
-        Role::Queen => Piece::Queen,
-        Role::King => Piece::King,
-    };
-    match san {
-        San::Normal {
-            role,
-            file,
-            rank,
-            capture,
-            to,
-            promotion,
-        } => Some(WrittenMove::Piece(PieceMove {
-            piece: piece(role),
-            from_file: file.map(u8::from),
-            from_rank: rank.map(u8::from),
-            captures: capture,
-            to: Square::from_index(to.into())?,
-            promotion: promotion.map(piece),
-        })),
-        San::Castle(CastlingSide::KingSide) => Some(WrittenMove::Castling(Wing::KingSide)),
-        San::Castle(CastlingSide::QueenSide) => Some(WrittenMove::Castling(Wing::QueenSide)),
-        San::Null => Some(WrittenMove::Pass),
-        San::Put { .. } => None,
-    }
 }
 
 /// The notation of a move that some programs write without the letter of its piece, as in
@@ -878,332 +708,6 @@ fn decode_utf8_or_latin1(bytes: &[u8]) -> String {
     match str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
         Err(_) => bytes.iter().copied().map(char::from).collect(),
-    }
-}
-
-/// The newest bytes that pgn-reader was handed. pgn-reader tells only how many bytes it holds
-/// unread, so the reader keeps the bytes itself to turn that place into an offset of the source
-/// and to step back from it over white space.
-#[derive(Default)]
-struct Trail {
-    kept: Vec<u8>,
-    /// How many bytes pgn-reader was handed before `kept`.
-    kept_start: u64,
-    /// The source offset behind the last byte that left `kept` and is not white space.
-    end_before_kept: u64,
-    /// Where the bytes that pgn-reader was handed leave the source: from which of those bytes on,
-    /// and the source offset of that byte.
-    turns: Vec<(u64, u64)>,
-    /// The words that [`UNREAD`] stands for, each with its place in the bytes handed out.
-    unread_words: VecDeque<(u64, String)>,
-    /// Where pgn-reader skips text, as places in the bytes handed out.
-    skipped: VecDeque<u64>,
-}
-
-impl Trail {
-    fn handed(&self) -> u64 {
-        self.kept_start + self.kept.len() as u64
-    }
-
-    fn hand(&mut self, bytes: &[u8]) {
-        if self.kept.len() >= 2 * KEPT_BYTES {
-            let dropped = self.kept.len() - KEPT_BYTES;
-            if let Some(end) = self.end_in(&self.kept[..dropped]) {
-                self.end_before_kept = end;
-            }
-            self.kept.drain(..dropped);
-            self.kept_start += dropped as u64;
-            let passed = self.turns_up_to(self.kept_start);
-            self.turns.drain(..passed.saturating_sub(1));
-        }
-        self.kept.extend_from_slice(bytes);
-    }
-
-    /// Whether the last line ends with an annotation symbol like `$1`. A tag line has none.
-    fn ends_with_symbol(&self) -> bool {
-        let line = self.kept.rsplit(|byte| *byte == b'\n').next();
-        line.is_some_and(|line| {
-            !line.starts_with(b"[")
-                && line.iter().rfind(|byte| !byte.is_ascii_digit()) == Some(&b'$')
-        })
-    }
-
-    fn turns_up_to(&self, handed: u64) -> usize {
-        self.turns.partition_point(|(from, _)| *from <= handed)
-    }
-
-    /// The next byte handed out stands at this offset of the source.
-    fn turn_to(&mut self, source_offset: u64) {
-        self.turns.push((self.handed(), source_offset));
-    }
-
-    fn in_source(&self, handed: u64) -> u64 {
-        let turn = self.turns[..self.turns_up_to(handed)].last();
-        turn.map_or(handed, |(from, source_offset)| {
-            source_offset + (handed - from)
-        })
-    }
-
-    /// Notes the word that the next bytes handed out stand for.
-    fn add_unread_word(&mut self, word: String) {
-        // pgn-reader does not hand on the words of a skipped variation. It never falls further
-        // behind than this, so the words before were skipped and memory stays flat.
-        let passed = self.handed().saturating_sub(KEPT_BYTES as u64);
-        self.forget_unread_words_before(passed);
-        self.unread_words.push_back((self.handed(), word));
-    }
-
-    fn forget_unread_words_before(&mut self, handed: u64) {
-        while (self.unread_words.front()).is_some_and(|(place, _)| *place < handed) {
-            self.unread_words.pop_front();
-        }
-    }
-
-    fn next_unread_word(&mut self) -> String {
-        let word = self.unread_words.pop_front();
-        word.map_or_else(|| UNREAD.to_owned(), |(_, word)| word)
-    }
-
-    /// Notes that pgn-reader will skip text this many bytes behind those handed out so far.
-    fn add_skipped(&mut self, ahead: usize) {
-        // pgn-reader never falls further behind than this. The places before belong to the entry
-        // that it reads now, so one of them is enough and memory stays flat.
-        let passed = self.handed().saturating_sub(KEPT_BYTES as u64);
-        while self.skipped.get(1).is_some_and(|place| *place < passed) {
-            self.skipped.pop_front();
-        }
-        self.skipped.push_back(self.handed() + ahead as u64);
-    }
-
-    /// Forgets the skipped text before a place, and returns whether there was any.
-    fn take_skipped_before(&mut self, handed: u64) -> bool {
-        let count = self.skipped.partition_point(|place| *place < handed);
-        self.skipped.drain(..count);
-        count > 0
-    }
-
-    /// The source offset behind the last of the first kept bytes that is not white space.
-    fn end_in(&self, kept: &[u8]) -> Option<u64> {
-        let last = kept
-            .iter()
-            .rposition(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))?;
-        Some(self.in_source(self.kept_start + last as u64) + 1)
-    }
-
-    /// pgn-reader does not say how many bytes it buffers. If it ever holds more unread bytes
-    /// than `KEPT_BYTES`, fail here and do not report a wrong range.
-    fn kept_before(&self, place: u64) -> io::Result<&[u8]> {
-        place
-            .checked_sub(self.kept_start)
-            .and_then(|length| self.kept.get(..usize::try_from(length).ok()?))
-            .ok_or_else(|| io::Error::other("pgn-reader fell behind the bytes kept for it"))
-    }
-
-    fn start_at(&self, place: u64) -> io::Result<u64> {
-        self.kept_before(place)?;
-        Ok(self.in_source(place))
-    }
-
-    fn end_before(&self, place: u64) -> io::Result<u64> {
-        let kept = self.kept_before(place)?;
-        Ok(self.end_in(kept).unwrap_or(self.end_before_kept))
-    }
-}
-
-const MARKED_TAG_LINE: &str = "\u{feff}[";
-
-/// The text of the source as pgn-reader can read it.
-///
-/// Removes a UTF-8 byte order mark directly in front of `[`. At the start of a line, or of the
-/// source, the mark is dropped. Anywhere else it becomes a line break.
-///
-/// Files joined from several files carry such marks. pgn-reader skips a mark only at the very
-/// start of a game, before it skips whitespace, so a mark after an empty line would hide the
-/// tag line behind it. A file joined without a final line break puts the mark at the end of the
-/// last line of move text, and the line break makes the tag line behind it start a line.
-///
-/// Rewrites moves in other notations, and puts [`UNREAD`] in place of a move that cannot be
-/// read, because pgn-reader skips both without a report.
-///
-/// Also ends the source with a line break behind an annotation symbol like `$1`, because
-/// pgn-reader drops a symbol that no other byte follows.
-struct PreparedText<'trail, R> {
-    source: R,
-    trail: &'trail RefCell<Trail>,
-    buffer: Box<[u8]>,
-    start: usize,
-    end: usize,
-    /// No marked tag line starts before this place in the buffer.
-    unmarked_end: usize,
-    /// The source offset of `start`.
-    source_offset: u64,
-    at_line_start: bool,
-    source_done: bool,
-    scanner: Scanner,
-    /// How many bytes from `start` on go to pgn-reader as they are.
-    kept: usize,
-    /// What pgn-reader gets behind the kept bytes in place of the next bytes.
-    replacement: Option<Replacement>,
-}
-
-impl<'trail, R: Read> PreparedText<'trail, R> {
-    fn new(source: R, trail: &'trail RefCell<Trail>) -> PreparedText<'trail, R> {
-        PreparedText {
-            source,
-            trail,
-            buffer: vec![0; 1 << 16].into_boxed_slice(),
-            start: 0,
-            end: 0,
-            unmarked_end: 0,
-            source_offset: 0,
-            at_line_start: true,
-            source_done: false,
-            scanner: Scanner::new(),
-            kept: 0,
-            replacement: None,
-        }
-    }
-
-    fn refill(&mut self) -> io::Result<()> {
-        self.buffer.copy_within(self.start..self.end, 0);
-        self.end -= self.start;
-        self.start = 0;
-        // Set before the read, because the source can fail.
-        self.unmarked_end = 0;
-        let read = self.source.read(&mut self.buffer[self.end..])?;
-        if read == 0 {
-            self.source_done = true;
-        }
-        self.end += read;
-        self.find_mark();
-        Ok(())
-    }
-
-    fn find_mark(&mut self) {
-        let mark = MARKED_TAG_LINE.as_bytes();
-        let window = &self.buffer[self.start..self.end];
-        let mut searched = 0;
-        while let Some(found) = window[searched..].iter().position(|byte| *byte == mark[0]) {
-            let rest = &window[searched + found..];
-            if rest.starts_with(mark) || (rest.len() < mark.len() && !self.source_done) {
-                self.unmarked_end = self.start + searched + found;
-                return;
-            }
-            searched += found + 1;
-        }
-        self.unmarked_end = self.end;
-    }
-
-    fn at_mark(&self) -> bool {
-        self.buffer[self.unmarked_end..self.end].starts_with(MARKED_TAG_LINE.as_bytes())
-    }
-
-    fn consume(&mut self, bytes: usize) {
-        self.start += bytes;
-        self.source_offset += bytes as u64;
-    }
-
-    /// Passes the bytes that stay as they are, up to the next replacement.
-    fn scan(&mut self, text_ends: bool) {
-        while self.replacement.is_none() {
-            let text = &self.buffer[self.start + self.kept..self.unmarked_end];
-            if text.is_empty() || (text.len() < LOOKAHEAD && !text_ends) {
-                return;
-            }
-            match self.scanner.step(text) {
-                Step::Keep(length) => self.kept += length,
-                Step::KeepSkipped(length) => {
-                    self.trail.borrow_mut().add_skipped(self.kept);
-                    self.kept += length;
-                }
-                Step::Replace(replacement) => self.replacement = Some(replacement),
-            }
-        }
-    }
-
-    fn hand_kept(&mut self, out: &mut [u8]) -> usize {
-        let count = self.kept.min(out.len());
-        let bytes = &self.buffer[self.start..self.start + count];
-        out[..count].copy_from_slice(bytes);
-        self.trail.borrow_mut().hand(bytes);
-        self.at_line_start = bytes[count - 1] == b'\n';
-        self.kept -= count;
-        self.consume(count);
-        count
-    }
-
-    /// Hands out the last byte on its own, because it stands for the last byte of the source
-    /// text: an entry that ends here ends behind that byte.
-    fn hand_replacement(&mut self, mut replacement: Replacement, out: &mut [u8]) -> usize {
-        let mut trail = self.trail.borrow_mut();
-        if let Some(word) = replacement.unread_word.take() {
-            trail.add_unread_word(word);
-        }
-        let count = (replacement.by.len() - 1).clamp(1, out.len());
-        let is_last = count == replacement.by.len();
-        if is_last {
-            trail.turn_to(self.source_offset + replacement.length as u64 - 1);
-        }
-        out[..count].copy_from_slice(&replacement.by[..count]);
-        trail.hand(&replacement.by[..count]);
-        drop(trail);
-        if is_last {
-            self.consume(replacement.length);
-        } else {
-            replacement.by.drain(..count);
-            self.replacement = Some(replacement);
-        }
-        self.at_line_start = false;
-        count
-    }
-}
-
-impl<R: Read> Read for PreparedText<'_, R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.kept > 0 {
-                return Ok(self.hand_kept(out));
-            }
-            if let Some(replacement) = self.replacement.take() {
-                return Ok(self.hand_replacement(replacement, out));
-            }
-            let at_mark = self.at_mark();
-            let text_ends = at_mark || self.source_done;
-            if !text_ends && self.unmarked_end - self.start < LOOKAHEAD {
-                self.refill()?;
-                continue;
-            }
-            if self.start < self.unmarked_end {
-                self.scan(text_ends);
-                continue;
-            }
-            if at_mark {
-                self.scanner.pass_mark(!self.at_line_start);
-                self.consume(3);
-                self.find_mark();
-                let mut trail = self.trail.borrow_mut();
-                if self.at_line_start {
-                    trail.turn_to(self.source_offset);
-                    continue;
-                }
-                // The line break stands for the last byte of the mark.
-                trail.turn_to(self.source_offset - 1);
-                out[0] = b'\n';
-                trail.hand(b"\n");
-                self.at_line_start = true;
-                return Ok(1);
-            }
-            let mut trail = self.trail.borrow_mut();
-            if !trail.ends_with_symbol() {
-                return Ok(0);
-            }
-            out[0] = b'\n';
-            trail.hand(b"\n");
-            return Ok(1);
-        }
     }
 }
 

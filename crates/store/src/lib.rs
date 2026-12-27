@@ -157,7 +157,7 @@ use std::iter;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use index_file::{Covered, PositionIndex};
@@ -186,6 +186,8 @@ pub enum OpenError {
     },
     /// A length, checksum, or game record is invalid.
     Damaged,
+    /// Nobody waits for the answer any more. See [`Database::stopped_by`].
+    Stopped,
 }
 
 impl fmt::Display for OpenError {
@@ -201,6 +203,7 @@ impl fmt::Display for OpenError {
                 write!(formatter, "database version {found}, expected {expected}")
             }
             Self::Damaged => formatter.write_str("damaged zobrist database"),
+            Self::Stopped => formatter.write_str("the search was stopped"),
         }
     }
 }
@@ -209,7 +212,7 @@ impl Error for OpenError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Read(error) => Some(error),
-            Self::NotDatabase | Self::Version { .. } | Self::Damaged => None,
+            Self::NotDatabase | Self::Version { .. } | Self::Damaged | Self::Stopped => None,
         }
     }
 }
@@ -221,11 +224,28 @@ impl From<io::Error> for OpenError {
             io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
         ) {
             Self::Damaged
+        } else if error
+            .get_ref()
+            .is_some_and(<dyn Error + Send + Sync>::is::<Stopped>)
+        {
+            Self::Stopped
         } else {
             Self::Read(error)
         }
     }
 }
+
+/// Marks the [`io::Error`] of a reader that was stopped.
+#[derive(Debug)]
+struct Stopped;
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        OpenError::Stopped.fmt(formatter)
+    }
+}
+
+impl Error for Stopped {}
 
 #[derive(Debug, Default)]
 struct Indexes {
@@ -252,6 +272,8 @@ pub struct Database {
     state: Arc<State>,
     indexes: Arc<Indexes>,
     index: Option<Arc<PositionIndex>>,
+    /// Set once nobody waits for the answers of this clone.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Database {
@@ -298,7 +320,18 @@ impl Database {
             state,
             indexes: Arc::default(),
             index: index.map(Arc::new),
+            stop: None,
         })
+    }
+
+    /// The same database for questions that somebody may give up. Once `stop` is set, a question
+    /// that still has to read games ends with [`OpenError::Stopped`].
+    #[must_use]
+    pub fn stopped_by(&self, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            stop: Some(stop),
+            ..self.clone()
+        }
     }
 
     /// Reads every block of games and compares its checksum with the stored one.
@@ -401,7 +434,9 @@ impl Database {
     }
 
     fn reader(&self, part: usize, position: u64) -> io::Result<PartReader<'_>> {
-        PartReader::new(&self.source, &self.state.segments, part, position)
+        let mut reader = PartReader::new(&self.source, &self.state.segments, part, position)?;
+        reader.stop = self.stop.as_deref();
+        Ok(reader)
     }
 }
 

@@ -471,6 +471,7 @@ impl Growth {
                 state: Arc::new(self.state.clone()),
                 indexes: Arc::default(),
                 index: self.index.clone(),
+                stop: None,
             };
             let folder = task.stage(target, Ok)?;
             let place = collection.write_index(covered, &mut self.output, &folder, task)?;
@@ -499,6 +500,7 @@ impl Database {
             state: Arc::new(state),
             indexes: Arc::default(),
             index: index.map(Arc::new),
+            stop: None,
         })
     }
 

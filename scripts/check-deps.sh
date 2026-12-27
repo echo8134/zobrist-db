@@ -23,8 +23,7 @@ cargo metadata --locked --format-version 1 --all-features | jq -e '
   | .dependencies[]
   | select(.kind != "dev")
   | if $crate == "zobrist-core" then
-      if .name == "shakmaty" or .name == "pgn-reader" then true
-      else error("Core may not depend on \(.name). Keep file and platform code outside Core.") end
+      error("Core must have no dependencies. Found \(.name).")
     elif (.name | test("^(reqwest$|rusqlite$|tauri(-|$)|shakmaty(-|$)|pgn-reader$)")) then
       error("Store may not depend on \(.name). Use Core for chess rules and PGN.")
     else true end
