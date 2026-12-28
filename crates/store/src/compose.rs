@@ -14,7 +14,10 @@ use zobrist_core::pgn::Entry;
 use crate::codec::{self, Decoder, Dictionary, Location};
 use crate::storage::{Source, VALUES};
 use crate::writer::{Exchange, Growth, STAGED, publish_new, stage};
-use crate::{Database, DatabaseWriter, PendingWrite, PgnBatch, PgnWriteConflict, StagingDirectory};
+use crate::{
+    Condition, Database, DatabaseWriter, Name, OpenError, PendingWrite, PgnBatch, PgnGameRow,
+    PgnWriteConflict, StagingDirectory,
+};
 
 impl Database {
     /// Volume and file number of the snapshot, even after its path has been reused.
@@ -476,12 +479,82 @@ impl Database {
 /// How many values or games are read before the player's wish to cancel is noticed.
 const TAGS_BETWEEN_CHECKS: u64 = 1024;
 
-/// What a batch added to a native collection.
+/// Adds games of other collections or files to an existing collection in one write, behind the
+/// games that it has. A game is skipped if the collection already holds it with the same tags,
+/// moves and comments. Without a new game the file stays unchanged.
+pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Result<AddedGames> {
+    let mut addition = Addition::to(&std::path::absolute(target)?, task)?;
+    let mut added = Vec::new();
+    for game in games {
+        if !added.contains(&game) {
+            added.push(game);
+        }
+    }
+    let held = addition.earlier.held_among(&added, task);
+    let held = held.map_err(|error| {
+        if let OpenError::Read(error) = error {
+            error
+        } else {
+            io::Error::other(error)
+        }
+    })?;
+    added.retain(|game| !held.contains(game));
+    for game in &added {
+        addition.growth.push(game)?;
+    }
+    let report = AddedGames {
+        added: added.len() as u64,
+        skipped: (games.len() - added.len()) as u64,
+        left_out: 0,
+    };
+    if added.is_empty() {
+        return Ok(report);
+    }
+    let mut added = added.into_iter();
+    let expected = |game: &Game| added.next() == Some(game);
+    let (_, sync_error) = addition.finish(task, report.added, expected, |_| Ok(()))?;
+    sync_error.map_or(Ok(report), Err)
+}
+
+impl Database {
+    /// Those of the games that the collection holds with the same tags, moves and comments.
+    fn held_among<'a>(
+        &self,
+        games: &[&'a Game],
+        task: &PendingWrite,
+    ) -> Result<Vec<&'a Game>, OpenError> {
+        // Many exercises have no names, so games with the same ones share one look at the others.
+        let mut by_names: HashMap<_, Vec<_>> = HashMap::new();
+        for &game in games {
+            let row = PgnGameRow::new(0, game);
+            let names = [row.white, row.black, row.event];
+            by_names.entry(names).or_default().push(game);
+        }
+        let mut held = Vec::new();
+        for ([white, black, event], games) in by_names {
+            let same_names = self.game_test(&[
+                Condition::White(Name::Whole(white)),
+                Condition::Black(Name::Whole(black)),
+                Condition::Event(Name::Whole(event)),
+            ])?;
+            let numbers = self.numbers(&same_names)?;
+            held.extend(self.read_shares(&numbers, |reader, number| {
+                task.check()?;
+                let stored = reader.annotated_at(number - 1)?.next_game()?;
+                let mut games = games.iter().copied();
+                Ok(games.find(|game| stored.as_ref() == Some(game)))
+            })?);
+        }
+        Ok(held)
+    }
+}
+
+/// What was added to a native collection.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct AddedGames {
     /// Games appended after the games the collection already had.
     pub added: u64,
-    /// Games whose key the collection or an earlier game of the batch already had.
+    /// Games that the collection or an earlier added game already had.
     pub skipped: u64,
     /// Games that could not be read completely.
     pub left_out: u64,
@@ -909,6 +982,35 @@ mod tests {
             assert_eq!(found.contains(wanted), is_known, "{wanted}");
             assert!(read <= games + names + values + blocks(3), "{read} bytes");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn games_with_the_same_names_are_read_once_for_all_that_are_added() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("exercises.zobrist"))?;
+        let path = root.0.join("exercises.zobrist");
+        let exercise = |number: usize| {
+            let mut game = GameBuilder::new(Vec::new(), ChessPosition::default());
+            game.comment(format!("Exercise {number}"));
+            game.finish(Outcome::Unknown)
+        };
+        let mut writer = DatabaseWriter::create(&path)?;
+        for number in 0..400 {
+            writer.push(&exercise(number))?;
+        }
+        writer.finish()?;
+        let bytes_for = |added: Range<usize>| {
+            let exercises: Vec<_> = added.map(exercise).collect();
+            let database = Database::open(&path).map_err(io::Error::other)?;
+            let opened = database.source.bytes_read.load(Ordering::Relaxed);
+            let held = database.held_among(
+                &exercises.iter().collect::<Vec<_>>(),
+                &PendingWrite::default(),
+            );
+            assert_eq!(held.map_err(io::Error::other)?, Vec::<&Game>::new());
+            Ok::<_, io::Error>(database.source.bytes_read.load(Ordering::Relaxed) - opened)
+        };
+        assert_eq!(bytes_for(400..500)?, bytes_for(400..401)?);
         Ok(())
     }
 

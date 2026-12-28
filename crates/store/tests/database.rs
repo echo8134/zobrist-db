@@ -14,10 +14,10 @@ use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Outcome, Tag};
 use zobrist_core::pgn::{self, Entry};
 use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenPosition};
 use zobrist_store::{
-    Condition, Database, DatabaseMove, DatabaseWriter, GameColumn, GameQuery, ImportError, Name,
-    NameColumn, NameKind, NameQuery, OpenError, PendingWrite, PgnWriteConflict, PositionMatches,
-    append_database_game, import_pgn, import_pgn_for_task, replace_database_game, upgrade_database,
-    zip_pgns,
+    AddedGames, Condition, Database, DatabaseMove, DatabaseWriter, GameColumn, GameQuery,
+    ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite, PgnWriteConflict,
+    PositionMatches, append_database_game, copy_games, import_pgn, import_pgn_for_task,
+    replace_database_game, upgrade_database, zip_pgns,
 };
 #[cfg(target_os = "linux")]
 use zobrist_store::{GameKey, PgnBatch, compose_collection};
@@ -740,6 +740,47 @@ fn no_game_is_lost_when_several_writers_replace_a_collection_at_once() {
     assert!(games > 20, "{games} games");
     // The collection and its copies.
     assert_eq!(directory.0.read_dir().unwrap().count(), 21);
+}
+
+#[test]
+fn copied_games_go_behind_the_others_unless_they_are_there_already() {
+    let directory = Directory::new("copy-games").unwrap();
+    let path = directory.0.join("games");
+    let games: Vec<_> = (0..4).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..2]).unwrap();
+    let mut commented = GameBuilder::new(games[1].tags().to_vec(), ChessPosition::default());
+    play(&mut commented, &["e4"]).unwrap();
+    commented.comment("Another opinion".to_owned());
+    let commented = commented.finish(games[1].result());
+    let unnamed = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown);
+    let odd_names = GameBuilder::new(
+        vec![
+            tag("White", "A\tname \n on two lines"),
+            tag("Black", &"Long".repeat(500)),
+            tag("Event", ""),
+        ],
+        ChessPosition::default(),
+    )
+    .finish(Outcome::Unknown);
+    let chosen = [
+        &games[3], &games[1], &commented, &unnamed, &odd_names, &games[3],
+    ]
+    .map(Clone::clone);
+    let copy = || copy_games(&chosen, &path, &PendingWrite::default()).unwrap();
+    let report = |added, skipped| AddedGames {
+        added,
+        skipped,
+        left_out: 0,
+    };
+
+    assert_eq!(copy(), report(4, 2));
+    let [first, second, _, fourth] = games.try_into().unwrap();
+    let expected = [first, second, fourth, commented, unnamed, odd_names];
+    assert_eq!(read(&path).unwrap(), expected);
+    let before = fs::read(&path).unwrap();
+    assert_eq!(copy(), report(0, 6));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
 }
 
 #[test]
