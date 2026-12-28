@@ -985,6 +985,34 @@ fn replacing_comments_leaves_those_before_the_next_move_intact() -> io::Result<(
 }
 
 #[test]
+fn a_comment_hides_and_keeps_the_recorded_clock_and_evaluation() -> io::Result<()> {
+    let mut editor =
+        open("1. e4 {Fine [%clk 0:35:26] [%csl Gd4]} {[%eval 0.17,30] [%emt 0:00:05]} *")?;
+    editor.go_to(Place(vec![0])).unwrap();
+    assert_eq!(editor.comment().0, "Fine");
+    for (text, expected) in [
+        (
+            "Good",
+            "1. e4 {Good [%clk 0:35:26] [%eval 0.17,30] [%emt 0:00:05] [%csl Gd4]} *\n",
+        ),
+        (
+            "",
+            "1. e4 {[%clk 0:35:26] [%eval 0.17,30] [%emt 0:00:05] [%csl Gd4]} *\n",
+        ),
+    ] {
+        editor.set_comment(text).unwrap();
+        assert_eq!(editor.comment().0, text);
+        assert_state(&editor, &[0], expected)?;
+    }
+    editor.set_shapes(&Shapes::default()).unwrap();
+    assert_state(
+        &editor,
+        &[0],
+        "1. e4 {[%clk 0:35:26] [%eval 0.17,30] [%emt 0:00:05]} *\n",
+    )
+}
+
+#[test]
 fn move_and_position_symbols_can_be_set_and_removed_independently() -> io::Result<()> {
     let mut editor = open(ANNOTATION_GAME)?;
     editor.go_to(Place(vec![0])).unwrap();
