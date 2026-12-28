@@ -134,7 +134,7 @@ pub use pgn_history::{
 
 pub use compose::{
     AddedGames, GameKey, StoredGame, append_database_game, append_database_game_excluding,
-    compose_collection, replace_database_game,
+    compose_collection, copy_games, replace_database_game,
 };
 pub use preparation::{
     OpeningLine, PlayerRecord, Preparation, PreparedOpening, PreparedSide, PreparedVariation,
