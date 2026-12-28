@@ -282,6 +282,28 @@ fn reads_a_symbol_that_ends_the_source() {
 }
 
 #[test]
+fn reads_a_symbol_that_ends_the_source_on_the_line_of_the_tags() {
+    for tags in [
+        r#"[White "A"] "#,
+        r#"[White "A"][Black "[\"B\\"]"#,
+        r#"[White "A"] [no value] "#,
+    ] {
+        let source = format!("{tags}1. e4 e5 $16");
+        let entries = read(source.as_bytes()).unwrap();
+        let (game, problem) = split(&entries[0]).unwrap();
+
+        assert_eq!(problem, None, "{source}");
+        assert_eq!(notation(game), ["e4", "e5"], "{source}");
+        let last = game.steps().last().unwrap();
+        assert_eq!(
+            last.node().annotation_symbols(),
+            [AnnotationSymbol(16)],
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn reads_nested_variations_with_comments_and_symbols() {
     let entries =
         read(b"1. e4 e5 (1... c5 {Sicilian} 2. Nf3 (2. c3 $6) d6 !?) (1... e6) 2. Nf3 $1 *\n")
@@ -1513,6 +1535,34 @@ fn writes_ordered_tags_and_uses_the_position_and_movetext_result() {
         &format!("{tags}37... Kd7 38. Kd2 1/2-1/2\n"),
     )
     .unwrap();
+}
+
+#[test]
+fn reads_and_writes_every_backslash_of_a_tag_value() {
+    let source = r#"[Site "\\\\server\\games"]
+[Event "a quote behind a backslash: \\\""]
+[Annotator "three at the end: \\\\\\"]
+
+*
+"#;
+    assert_written(source.as_bytes(), source).unwrap();
+    let entries = read(source.as_bytes()).unwrap();
+    let (game, _) = split(&entries[0]).unwrap();
+    assert_eq!(
+        game.tags(),
+        [
+            tag("Site", r"\\server\games"),
+            tag("Event", r#"a quote behind a backslash: \""#),
+            tag("Annotator", r"three at the end: \\\"),
+        ]
+    );
+}
+
+#[test]
+fn keeps_a_backslash_that_escapes_nothing() {
+    let entries = read(br#"[Site "C:\games\new"] *"#).unwrap();
+    let (game, _) = split(&entries[0]).unwrap();
+    assert_eq!(game.tags(), [tag("Site", r"C:\games\new")]);
 }
 
 #[test]
