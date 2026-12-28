@@ -652,7 +652,8 @@ impl GameEditor {
         Ok(())
     }
 
-    /// The text and distinct shapes in the comments at the current place.
+    /// The visible text and distinct shapes in the comments at the current place. Recorded times
+    /// and evaluations are left out.
     #[must_use]
     pub fn comment(&self) -> (String, Shapes) {
         let comments = match self.game().main_line() {
@@ -662,17 +663,23 @@ impl GameEditor {
                 .and_then(|(line, index)| line.nodes().nth(index))
                 .map_or(&[][..], Node::comments_after),
         };
-        split_comments(comments)
+        let (text, shapes) = split_comments(comments);
+        (
+            crate::comment::MoveReadings::default().read_comment(&text),
+            shapes,
+        )
     }
 
-    /// Replaces the text at the current place and adds any shapes in the new text.
+    /// Replaces the visible text at the current place and adds any shapes in the new text.
+    /// Recorded times and evaluations stay.
     pub fn set_comment(&mut self, text: &str) -> Result<(), AnnotationError> {
         let text = text.trim();
         validate_comment(text).map_err(|_| AnnotationError::InvalidComment)?;
         self.change(|state| {
-            state.edit_comment(|_, mut shapes| {
+            state.edit_comment(|replaced, mut shapes| {
                 let (text, additions) = shapes::split(text);
                 add_shapes(&mut shapes, &additions);
+                let text = crate::comment::with_recorded_commands(&text, &[replaced]);
                 shapes::join(&text, &shapes)
             })
         })
