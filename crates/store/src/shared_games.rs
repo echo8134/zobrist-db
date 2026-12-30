@@ -86,6 +86,11 @@ impl SharedGames {
         Ok(shared)
     }
 
+    /// The copies of each shared game, ordered by collection and number.
+    pub(super) fn copies(&self) -> impl Iterator<Item = &[SharedGame]> {
+        self.copies.iter().map(|copies| &self.games[copies.clone()])
+    }
+
     /// The copies of each shared game with this position, followed by this move if one is given.
     pub(super) fn with_position(
         &self,
