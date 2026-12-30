@@ -543,6 +543,35 @@ impl GameEditor {
         Ok(self.replace_state(next))
     }
 
+    /// Plays a line from the current place and stays at its end. Moves that the game has are only
+    /// navigation, and the missing ones are added as one undoable edit. Returns whether any were
+    /// missing. A refusal leaves the editor unchanged.
+    pub fn follow_line(&mut self, moves: &[Coordinates]) -> Result<bool, PlayError> {
+        let mut position = self.position().clone();
+        let mut line = Vec::with_capacity(moves.len());
+        for coordinates in moves {
+            let chess_move = coordinates
+                .to_move(&position)
+                .ok_or(PlayError::IllegalMove)?;
+            position.play(chess_move);
+            line.push(chess_move);
+        }
+        let known = self.current.longest_known(self.place(), &line);
+        let missing = &line[known.0.len() - self.place().0.len()..];
+        if missing.is_empty() {
+            self.current.place = known;
+            self.current.position = position;
+            return Ok(false);
+        }
+        let mut next = self.current.clone();
+        next.place = known;
+        for &chess_move in missing {
+            next.play(chess_move)?;
+        }
+        next.position = position;
+        Ok(self.replace_state(next))
+    }
+
     /// Adds the main line of another game as one undoable edit, keeping the board at its place.
     /// The moves go on from the current position if the game reaches it, and otherwise from the
     /// start that both games share. A comment after the last move cites the game. Returns the
@@ -1042,6 +1071,29 @@ impl EditorState {
         next.choice_of(chess_move).ok()
     }
 
+    /// The place after as many of these moves as the game has from a place on. The first moves
+    /// may be there more than once, with the rest of the line behind a later copy.
+    fn longest_known(&self, from: &Place, moves: &[ChessMove]) -> Place {
+        let mut longest = from.clone();
+        let (Some((&chess_move, rest)), MainLine::Moves(line)) =
+            (moves.split_first(), &self.game.main_line)
+        else {
+            return longest;
+        };
+        let Ok(next) = Continuation::at(line, &from.0, |_| {}) else {
+            return longest;
+        };
+        for choice in next.choices_of(chess_move) {
+            let mut place = from.clone();
+            place.0.push(choice);
+            let known = self.longest_known(&place, rest);
+            if known.0.len() > longest.0.len() {
+                longest = known;
+            }
+        }
+        longest
+    }
+
     fn main_line_start(&self, length: usize) -> Vec<Move> {
         match &self.game.main_line {
             MainLine::Empty { .. } => Vec::new(),
@@ -1479,6 +1531,18 @@ impl<L: LineReference> Continuation<L> {
             found
         })
         .map_or(Err(choice), |_| Ok(choice))
+    }
+
+    /// Every choice that plays this move, in PGN order.
+    fn choices_of(&self, chess_move: ChessMove) -> Vec<usize> {
+        let mut choices = Vec::new();
+        self.find(|node, choice| {
+            if node.played() == Move::Legal(chess_move) {
+                choices.push(choice);
+            }
+            false
+        });
+        choices
     }
 
     fn find(&self, mut matches: impl FnMut(&Node, usize) -> bool) -> Option<Vec<(usize, usize)>> {

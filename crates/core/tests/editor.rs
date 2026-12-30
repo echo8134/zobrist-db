@@ -240,6 +240,126 @@ fn adding_a_line_extends_an_annotated_variation_and_keeps_the_board_at_its_origi
     assert_state(&editor, &[0], before)
 }
 
+#[test]
+fn following_a_known_line_only_moves_the_board_and_keeps_both_histories() -> io::Result<()> {
+    let text = "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. Nc3 $1 2... Nc6)) 2. Nf3 *\n";
+    let mut editor = open(text)?;
+    editor.set_comment("Start").unwrap();
+    editor.set_comment("Edited").unwrap();
+    assert!(editor.undo());
+    let annotated = format!("{{Start}} {text}");
+    let revision = editor.edit_revision();
+    assert_eq!(
+        editor.follow_line(&uci_line("e2e4 c7c5 b1c3 b8c6")?),
+        Ok(false)
+    );
+    assert_state(&editor, &[0, 1, 1, 0], &annotated)?;
+    assert_eq!(
+        editor.position().fen(),
+        "r1bqkbnr/pp1ppppp/2n5/2p5/4P3/2N5/PPPP1PPP/R1BQKBNR w KQkq - 2 3"
+    );
+    assert_eq!(editor.follow_line(&[]), Ok(false));
+    assert_state(&editor, &[0, 1, 1, 0], &annotated)?;
+    assert_eq!(editor.edit_revision(), revision);
+    assert!(editor.redo());
+    assert_state(&editor, &[], &format!("{{Edited}} {text}"))?;
+    assert!(editor.undo());
+    assert!(editor.undo());
+    assert_state(&editor, &[], text)?;
+    assert!(!editor.can_undo());
+    Ok(())
+}
+
+#[test]
+fn following_a_line_adds_its_missing_moves_in_one_edit_and_undo_returns_to_the_origin()
+-> io::Result<()> {
+    let before = "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. c3 {Alapin})) (1... e6) 2. Nf3 {Main} *\n";
+    for (line, place, after) in [
+        (
+            "c7c5 g1f3 d7d6 d2d4",
+            vec![0, 1, 0, 0, 0],
+            "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. c3 {Alapin}) 2... d6 3. d4) (1... e6) 2. Nf3 {Main} *\n",
+        ),
+        (
+            "c7c5 b1c3 b8c6",
+            vec![0, 1, 2, 0],
+            "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. c3 {Alapin}) (2. Nc3 Nc6)) (1... e6) 2. Nf3 {Main} *\n",
+        ),
+        (
+            "e7e5 g1f3 b8c6",
+            vec![0, 0, 0, 0],
+            "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. c3 {Alapin})) (1... e6) 2. Nf3 {Main} 2... Nc6 *\n",
+        ),
+    ] {
+        let line = uci_line(line)?;
+        let mut editor = open(before)?;
+        editor.go_to(Place(vec![0])).unwrap();
+        let origin = editor.position().clone();
+        assert_eq!(editor.follow_line(&line), Ok(true));
+        assert_state(&editor, &place, after)?;
+        let end = editor.position().clone();
+        editor.go_to(Place(place.clone())).unwrap();
+        assert_eq!(editor.position(), &end);
+        assert!(editor.undo());
+        assert_state(&editor, &[0], before)?;
+        assert_eq!(editor.position(), &origin);
+        assert!(!editor.can_undo());
+        assert!(editor.redo());
+        assert_state(&editor, &place, after)?;
+        assert_eq!(editor.position(), &end);
+    }
+    Ok(())
+}
+
+#[test]
+fn following_a_line_finds_it_behind_another_copy_of_its_first_moves() -> io::Result<()> {
+    let text = "1. e4 c5 (1... e5 2. Nf3) (1... e5 2. Nc3 Nf6) *\n";
+    let mut editor = open(text)?;
+    assert_eq!(
+        editor.follow_line(&uci_line("e2e4 e7e5 b1c3 g8f6")?),
+        Ok(false)
+    );
+    assert_state(&editor, &[0, 2, 0, 0], text)?;
+    editor.go_to(Place(vec![0])).unwrap();
+    assert_eq!(editor.follow_line(&uci_line("e7e5 b1c3 b8c6")?), Ok(true));
+    assert_state(
+        &editor,
+        &[0, 2, 0, 1],
+        "1. e4 c5 (1... e5 2. Nf3) (1... e5 2. Nc3 Nf6 (2... Nc6)) *\n",
+    )
+}
+
+#[test]
+fn a_refused_line_leaves_the_board_the_game_and_both_histories() -> io::Result<()> {
+    let text = "1. e4 e5 (1... c5 {Sharp}) *\n";
+    let mut editor = open(text)?;
+    editor.go_to(Place(vec![0])).unwrap();
+    editor.set_comment("Best").unwrap();
+    editor.set_comment("Edited").unwrap();
+    assert!(editor.undo());
+    let annotated = "1. e4 {Best} 1... e5 (1... c5 {Sharp}) *\n";
+    let position = editor.position().clone();
+    let revision = editor.edit_revision();
+    for line in ["e2e4", "c7c5 e4e6", "c7c5 g1f3 d7d6 e1g1"] {
+        assert_eq!(
+            editor.follow_line(&uci_line(line)?),
+            Err(PlayError::IllegalMove)
+        );
+        assert_state(&editor, &[0], annotated)?;
+        assert_eq!(editor.position(), &position);
+        assert_eq!(editor.edit_revision(), revision);
+    }
+    assert!(editor.redo());
+    assert_state(
+        &editor,
+        &[0],
+        "1. e4 {Edited} 1... e5 (1... c5 {Sharp}) *\n",
+    )?;
+    assert!(editor.undo());
+    assert!(editor.undo());
+    assert_state(&editor, &[0], text)
+}
+
 fn game(tags: &str, moves: &str) -> io::Result<Game> {
     Ok(open(&format!("{tags}\n\n{moves}\n"))?.into_game())
 }
@@ -611,6 +731,10 @@ fn enforces_the_actual_variation_depth_even_when_a_place_is_short() -> io::Resul
     );
     assert_eq!(
         editor.add_variation(&uci_line("b1c3")?),
+        Err(PlayError::TooDeep)
+    );
+    assert_eq!(
+        editor.follow_line(&uci_line("b1c3")?),
         Err(PlayError::TooDeep)
     );
     assert_eq!(
