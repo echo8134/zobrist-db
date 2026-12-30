@@ -1303,6 +1303,55 @@ fn reports_a_tag_line_that_is_too_long_and_keeps_the_game() {
 }
 
 #[test]
+fn reports_a_tag_that_only_becomes_too_long_when_it_is_written() {
+    // Both values fit in the source. An é takes two bytes in UTF-8, and a lone backslash
+    // is written as two.
+    for value in [vec![0xe9; 40_000], b"\\a".repeat(25_000)] {
+        let mut source = b"[White \"A\"]\n[Black \"".to_vec();
+        source.extend(value);
+        source.extend_from_slice(b"\"]\n[Round \"2\"]\n\n1. e4 *\n\n[White \"C\"]\n\n1. d4 *\n");
+        let entries = read(&source).unwrap();
+
+        assert_eq!(entries.len(), 2);
+        let (first, problem) = split(&entries[0]).unwrap();
+        assert_eq!(
+            problem,
+            Some(&Problem {
+                game_number: 1,
+                reason: Reason::UnreadableTagLine
+            })
+        );
+        assert_eq!(first.tags(), [tag("White", "A"), tag("Round", "2")]);
+        let mut written = Vec::new();
+        pgn::write_game(first, &mut written).unwrap();
+        assert_eq!(written, b"[White \"A\"]\n[Round \"2\"]\n\n*\n");
+        let (second, problem) = split(&entries[1]).unwrap();
+        assert_eq!(problem, None);
+        assert_eq!(second.tag("White"), Some("C"));
+        assert_eq!(notation(second), ["d4"]);
+    }
+}
+
+#[test]
+fn keeps_a_latin1_tag_up_to_the_length_that_can_be_written() {
+    // The name and tag punctuation through the closing quote take five bytes.
+    let mut source = b"[X \"a".to_vec();
+    source.extend(vec![0xe9; ((1 << 16) - 6) / 2]);
+    source.extend_from_slice(b"\"] *");
+    let value = format!("a{}", "é".repeat(((1 << 16) - 6) / 2));
+    assert_written(&source, &format!("[X \"{value}\"]\n\n*\n")).unwrap();
+
+    source.insert(b"[X \"".len(), b'a');
+    let entries = read(&source).unwrap();
+    let (game, problem) = split(&entries[0]).unwrap();
+    assert_eq!(game.tags(), []);
+    assert_eq!(
+        problem.map(|problem| &problem.reason),
+        Some(&Reason::UnreadableTagLine)
+    );
+}
+
+#[test]
 fn hands_out_a_game_whose_tag_line_failed_at_the_end_of_the_source() {
     let annotator = "a".repeat(200_000);
     let bytes = format!("[White \"A\"]\n[Annotator \"{annotator}\"]\n");

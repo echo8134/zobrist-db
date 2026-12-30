@@ -336,6 +336,45 @@ fn a_tag_of_more_than_a_megabyte_reads_back() {
 }
 
 #[test]
+fn every_game_of_an_import_with_an_oversized_latin1_tag_can_be_written() {
+    let directory = Directory::new("oversized-tag").unwrap();
+    let source = directory.0.join("games.pgn");
+    let path = directory.0.join("games");
+    let game = |black: &[u8]| {
+        [
+            b"[White \"White\"]\n[Black \"",
+            black,
+            b"\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n",
+        ]
+        .concat()
+    };
+    let games = [game(b"First"), game(&vec![0xe9; 40_000]), game(b"Last")];
+    fs::write(&source, games.join(&b'\n')).unwrap();
+    let mut problems = Vec::new();
+    let report = import_pgn(&source, &path, |problem| {
+        problems.extend(problem);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((report.games, report.problems), (3, 1));
+    assert_eq!(
+        problems,
+        ["game 2 (White - ?): tag line is too long or not closed, 0 moves kept"]
+    );
+
+    let mut written = Vec::new();
+    for game in read(&path).unwrap() {
+        zobrist_core::pgn::write_game(&game, &mut written).unwrap();
+    }
+    assert_eq!(
+        String::from_utf8(written).unwrap(),
+        "[White \"White\"]\n[Black \"First\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n\
+         [White \"White\"]\n[Result \"1-0\"]\n\n1-0\n\
+         [White \"White\"]\n[Black \"Last\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n"
+    );
+}
+
+#[test]
 fn a_write_removes_what_a_killed_program_left_behind() {
     let directory = Directory::new("left-behind").unwrap();
     let unfinished = |name: &str| {
