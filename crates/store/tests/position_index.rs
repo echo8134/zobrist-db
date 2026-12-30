@@ -1928,3 +1928,73 @@ fn a_missing_index_is_reported_only_for_many_games() {
         assert_eq!(database.verify_index().is_ok(), is_sound);
     }
 }
+
+/// The `dated_games` as they were stored before a date with dashes had a year.
+const EARLIER_DATES: &[u8] = include_bytes!("fixtures/earlier-dates.zobrist");
+
+/// 200 games whose tags name their day in five ways. Only some reach the second move.
+fn dated_games() -> Result<Vec<Game>> {
+    let ways: [&[(&str, &str)]; 5] = [
+        &[("Event", "Dashes"), ("Date", "2024-03-01")],
+        &[("Event", "Dots"), ("Date", "2024.05.02")],
+        &[("Event", "UTC"), ("UTCDate", "2013.01.01")],
+        &[("Event", "None")],
+        &[
+            ("Event", "Unknown"),
+            ("Date", "????.??.??"),
+            ("UTCDate", "2016.05.04"),
+        ],
+    ];
+    let games = ways.iter().cycle().take(200).enumerate();
+    games
+        .map(|(index, tags)| {
+            let moves = if index % 50 < 5 { "e4 e5" } else { "e4" };
+            let players = [("White", "Ada"), ("Black", "Ben")];
+            play(&[&players, *tags].concat(), moves, Outcome::WhiteWin)
+        })
+        .collect()
+}
+
+/// The numbers of the dated games whose place in each group of five is one of these.
+fn every_fifth(places: &[u64]) -> Vec<u64> {
+    let numbers = 1..=200;
+    numbers
+        .filter(|number| places.contains(&((number - 1) % 5)))
+        .collect()
+}
+
+/// The dated games with an index that an earlier version wrote, and with a new one.
+fn dated_collections(directory: &Directory) -> Result<[PathBuf; 2]> {
+    let paths = ["earlier", "new"].map(|name| directory.0.join(name));
+    fs::write(&paths[0], EARLIER_DATES)?;
+    store(&paths[1], &dated_games()?)?;
+    Ok(paths)
+}
+
+#[test]
+fn a_date_with_dashes_has_a_year_also_in_an_earlier_index() {
+    let directory = Directory::new("dashes").unwrap();
+    for path in dated_collections(&directory).unwrap() {
+        let years = 2024..=2024;
+        assert_lists(
+            &path,
+            &Condition::Years(years.clone()),
+            &every_fifth(&[0, 1]),
+        )
+        .unwrap();
+        let mut database = Database::open(&path).unwrap();
+        assert!(database.verify_index().is_ok());
+        let events = by_games(NameKind::Event);
+        let events = database.names(&events, NonZeroUsize::MIN, &[]).unwrap();
+        let dashes = events.rows.iter().find(|row| row.name == "Dashes").unwrap();
+        assert_eq!((dashes.games, dashes.years), (40, Some((2024, 2024))));
+        let first = database.game(NonZeroU64::MIN).unwrap().unwrap();
+        assert_eq!(PgnGameRow::new(1, &first).date, "2024-03-01");
+        // All games share the first position, and too few for a list share the second.
+        for (moves, total) in [("e4", 80), ("e4 e5", 8)] {
+            let found = search(&database, &after(moves).unwrap(), None, 1, Some(&years)).unwrap();
+            assert_eq!(found.total, total, "{moves}");
+            assert_eq!(numbers(&found)[..2], [1, 2], "{moves}");
+        }
+    }
+}

@@ -136,6 +136,17 @@ fn only_games_that_were_certainly_earlier_count() -> Outcome {
 }
 
 #[test]
+fn a_date_with_dashes_names_its_day() -> Outcome {
+    let reference = [
+        ("Day before", "2000-05-09", "1. e4 e5"),
+        ("Same day", "2000-05-10", "1. e4 e5"),
+    ];
+    let novelties = compare("dashes", &reference, &[("2000-05-10", "1. e4 c5")])?;
+    assert_eq!(found(&novelties), [(1, "1... c5", 1, "Day before")]);
+    Ok(())
+}
+
+#[test]
 fn says_why_a_game_has_no_new_move() -> Outcome {
     let reference = [("Cora", "1990.01.01", "1. e4 e5 2. Nf3")];
     assert_eq!(
