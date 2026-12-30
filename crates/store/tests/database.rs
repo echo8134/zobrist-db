@@ -945,6 +945,158 @@ fn a_collection_remembers_when_it_was_saved() {
 }
 
 #[test]
+fn a_state_has_the_same_name_until_something_is_saved() {
+    let directory = Directory::new("state").unwrap();
+    let path = directory.0.join("games");
+    let games: Vec<_> = (0..3).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    let database = Database::open(&path).unwrap();
+    let first = database.state().unwrap();
+    assert_eq!(Database::newest_state(&path).unwrap(), first);
+    assert_eq!(Database::open(&path).unwrap().state().unwrap(), first);
+
+    append_database_game(&path, &games[1]).unwrap();
+    let added = Database::newest_state(&path).unwrap();
+    replace_database_game(&path, one_based(1), &games[2], &games[1]).unwrap();
+    let replaced = Database::newest_state(&path).unwrap();
+    assert!(added != first && replaced != added);
+    assert_eq!(database.state().unwrap(), first);
+
+    let copy = directory.0.join("copy");
+    fs::copy(&path, &copy).unwrap();
+    assert_ne!(Database::newest_state(&copy).unwrap(), replaced);
+    fs::write(&copy, b"no database").unwrap();
+    assert!(matches!(
+        Database::newest_state(&copy),
+        Err(OpenError::NotDatabase)
+    ));
+}
+
+#[test]
+fn a_database_continues_an_earlier_one_after_later_saves() {
+    let directory = Directory::new("continues").unwrap();
+    let path = directory.0.join("games");
+    let games: Vec<_> = (0..5).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..2]).unwrap();
+    let open = || Database::open(&path).unwrap();
+    let first = open();
+    assert!(open().continues(&first));
+
+    append_database_game(&path, &games[2]).unwrap();
+    replace_database_game(&path, one_based(1), &games[3], &games[1]).unwrap();
+    let grown = open();
+    assert!(grown.continues(&first));
+    assert!(!first.continues(&grown));
+
+    // A second name makes the next append write a new file.
+    fs::hard_link(&path, directory.0.join("second name")).unwrap();
+    append_database_game(&path, &games[4]).unwrap();
+    let rewritten = open();
+    assert_ne!(
+        rewritten.file_identity().unwrap(),
+        grown.file_identity().unwrap()
+    );
+    assert!(rewritten.continues(&grown));
+    // Nothing in the new file tells the replaced game from one of another database.
+    assert!(!rewritten.continues(&first));
+    assert!(!grown.continues(&rewritten));
+}
+
+#[test]
+fn a_database_continues_no_other_one_that_took_its_place() {
+    let directory = Directory::new("continues-other").unwrap();
+    let path = directory.0.join("games");
+    let other = directory.0.join("other");
+    let games: Vec<_> = (0..4).map(|number| small_game(number).unwrap()).collect();
+    store(&other, &games[2..]).unwrap();
+    append_database_game(&other, &games[0]).unwrap();
+    let written_over: fn(&Path, &Path) = |other, path| {
+        fs::copy(other, path).unwrap();
+    };
+    let renamed: fn(&Path, &Path) = |other, path| fs::rename(other, path).unwrap();
+    for replace in [written_over, renamed] {
+        fs::remove_file(&path).ok();
+        store(&path, &games[..2]).unwrap();
+        let first = Database::open(&path).unwrap();
+        replace(&other, &path);
+        assert!(!Database::open(&path).unwrap().continues(&first));
+    }
+}
+
+#[test]
+fn a_database_saved_at_the_same_time_with_as_many_games_is_another_one() {
+    let directory = Directory::new("same-time").unwrap();
+    let path = directory.0.join("games");
+    let other = directory.0.join("other");
+    let game = |name: &str, moves: &[&str], comment: &str| {
+        let mut game = GameBuilder::new(vec![tag("White", name)], ChessPosition::default());
+        play(&mut game, moves).unwrap();
+        game.comment(comment.to_owned());
+        game.finish(Outcome::Unknown)
+    };
+    let held = game("Ada", &["d4", "d5"], "Good");
+    for different in [
+        game("Eva", &["d4", "d5"], "Good"),
+        game("Ada", &["e4", "e5"], "Good"),
+        game("Ada", &["d4", "d5"], "Poor"),
+    ] {
+        for (path, second) in [(&path, &held), (&other, &different)] {
+            fs::remove_file(path).ok();
+            store(path, &[held.clone(), second.clone()]).unwrap();
+        }
+        let first = Database::open(&path).unwrap();
+        let (time, _) = first.saves().next().unwrap().unwrap();
+
+        let mut bytes = fs::read(&other).unwrap();
+        let state = number(&bytes, 12);
+        bytes[state + 8..state + 16].copy_from_slice(&time.to_le_bytes());
+        let checksum = crc32fast::hash(&bytes[state..state + 24]).to_le_bytes();
+        bytes[state + 24..state + 28].copy_from_slice(&checksum);
+        let checksum = crc32fast::hash(&bytes[state..]).to_le_bytes();
+        bytes[24..28].copy_from_slice(&checksum);
+        fs::write(&other, bytes).unwrap();
+
+        let second = Database::open(&other).unwrap();
+        let saves = |database: &Database| database.saves().map(Result::unwrap).collect::<Vec<_>>();
+        assert_eq!(saves(&second), saves(&first));
+        assert!(!second.continues(&first));
+    }
+}
+
+#[test]
+fn readers_see_whole_states_while_games_are_added() {
+    let directory = Directory::new("readers").unwrap();
+    let path = directory.0.join("games");
+    let games: Vec<_> = (0..300).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    std::thread::scope(|scope| {
+        let adding = scope.spawn(|| {
+            for (number, game) in games.iter().enumerate().skip(1) {
+                if number % 50 == 0 {
+                    // A second name makes this append write a new file.
+                    let name = directory.0.join(format!("{number}"));
+                    fs::hard_link(&path, name).unwrap();
+                }
+                append_database_game(&path, game).unwrap();
+            }
+        });
+        let mut earlier = Database::open(&path).unwrap();
+        while !adding.is_finished() {
+            let mut database = Database::open(&path).unwrap();
+            assert!(database.continues(&earlier));
+            let count = usize::try_from(database.game_count()).unwrap();
+            let start = ChessPosition::default();
+            let found = database.search_position(&start, None, NonZeroUsize::MIN);
+            assert_eq!(found.unwrap().games.total, count);
+            let read: Vec<_> = database.games().unwrap().map(Result::unwrap).collect();
+            assert!(read == games[..count], "{count} games");
+            earlier = database;
+        }
+    });
+    assert_eq!(read(&path).unwrap(), games);
+}
+
+#[test]
 fn comments_on_adjacent_moves_keep_their_owners_in_a_database() {
     let directory = Directory::new("before-comment").unwrap();
     let path = directory.0.join("game.zobrist");
