@@ -24,9 +24,9 @@ use std::ops::{Range, RangeInclusive};
 use crate::codec::{damaged, read_number, write_number};
 use crate::conditions::{NameTest, Test};
 use crate::index_file::{
-    IndexPiece, in_order, known_year, packed_year, seal, too_large, unseal, write_table,
+    IndexPiece, add_year, in_order, known_year, packed_year, seal, too_large, unseal, write_table,
 };
-use crate::query::{RESULTS, pgn_eco, pgn_rating};
+use crate::query::{RESULTS, pgn_eco, pgn_rating, pgn_year};
 use crate::writer::Output;
 use crate::{PgnGameRow, read_bytes};
 
@@ -572,6 +572,19 @@ impl IndexPiece {
             }));
         }
         Ok(facts)
+    }
+
+    /// Adds the years of dates with dashes, which an index of an earlier version lacks.
+    pub(super) fn add_years_with_dashes(&self, years: &mut [u16]) -> io::Result<()> {
+        let mut dates = self.ordered(DATE)?;
+        while dates.advance()? {
+            if dates.text.contains(&b'-')
+                && let Some(year) = pgn_year(str::from_utf8(&dates.text).map_err(|_| damaged())?)
+            {
+                dates.visit(|game| add_year(&mut years[game], year))?;
+            }
+        }
+        Ok(())
     }
 
     /// Reads the texts of a column in ascending order.
