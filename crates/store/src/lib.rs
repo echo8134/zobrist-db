@@ -217,6 +217,17 @@ impl Error for OpenError {
     }
 }
 
+impl OpenError {
+    /// The error of a reader that [`From`] turns into this one again.
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::Read(error) => error,
+            Self::Stopped => io::Error::other(Stopped),
+            Self::NotDatabase | Self::Version { .. } | Self::Damaged => codec::damaged(),
+        }
+    }
+}
+
 impl From<io::Error> for OpenError {
     fn from(error: io::Error) -> Self {
         if matches!(

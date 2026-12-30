@@ -330,7 +330,7 @@ impl Dictionary {
     }
 
     /// Reads values on demand if an index allows it. A large collection has gigabytes of them.
-    fn on_demand(database: &Database) -> io::Result<&Self> {
+    pub(super) fn on_demand(database: &Database) -> io::Result<&Self> {
         let Some(index) = &database.index else {
             return Self::loaded(database);
         };
@@ -361,6 +361,10 @@ impl Dictionary {
                 added: read_dictionary(database.reader(VALUES, length)?)?,
             },
         })
+    }
+
+    pub(super) fn has_name(&self, name: &str) -> bool {
+        self.names.iter().any(|known| **known == *name)
     }
 
     pub(super) fn values(&self) -> usize {
@@ -602,7 +606,20 @@ impl<'file> Decoder<'file> {
         Ok((name, index))
     }
 
-    fn value(&mut self, index: usize) -> io::Result<Cow<'file, str>> {
+    /// Reads the row of the next game, and returns the index of its `UTCDate`.
+    pub(super) fn next_utc_date(&mut self) -> io::Result<Option<usize>> {
+        self.header()?.skip_start(&mut self.games)?;
+        let mut utc_date = None;
+        for _ in 0..read_number(&mut self.games)? {
+            let (name, index) = self.read_tag()?;
+            if utc_date.is_none() && name == "UTCDate" {
+                utc_date = Some(index);
+            }
+        }
+        Ok(utc_date)
+    }
+
+    pub(super) fn value(&mut self, index: usize) -> io::Result<Cow<'file, str>> {
         self.dictionary
             .value(self.database, &mut self.values, index)
     }
@@ -640,15 +657,24 @@ impl<'file> Decoder<'file> {
         self.pending_tags.clear();
         // Date can appear last. Validate every reference but defer reading values.
         let mut in_range = None;
+        let mut has_date = false;
+        let mut utc_date = None;
         for _ in 0..count {
             let (name, index) = self.read_tag()?;
-            if in_range.is_none() && name == "Date" {
-                in_range =
-                    Some(pgn_year(&self.value(index)?).is_some_and(|year| years.contains(&year)));
+            if !has_date && name == "Date" {
+                has_date = true;
+                in_range = pgn_year(&self.value(index)?).map(|year| years.contains(&year));
+            } else if utc_date.is_none() && name == "UTCDate" {
+                utc_date = Some(index);
             }
             if tags.is_some() && in_range != Some(false) {
                 self.pending_tags.push((name, index));
             }
+        }
+        if in_range.is_none()
+            && let Some(index) = utc_date
+        {
+            in_range = pgn_year(&self.value(index)?).map(|year| years.contains(&year));
         }
         if in_range != Some(true) {
             return Ok(false);
