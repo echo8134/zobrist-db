@@ -352,7 +352,8 @@ pub fn replace_pgn_game(
             range,
             game: held,
             problem,
-            skips_text,
+            left_out,
+            ..
         } = entry
         {
             games += 1;
@@ -361,9 +362,7 @@ pub fn replace_pgn_game(
                 expected_matches = expected_game.is_none_or(|game| *held == *game);
                 unread = match problem {
                     Some(problem) => Some(format!("Problem: {}.", problem.reason)),
-                    None => skips_text.then(|| {
-                        "Not read: text such as a comment behind \";\" or a word that is not a move.".to_owned()
-                    }),
+                    None => (!left_out.is_empty()).then(|| format!("Problem: {left_out}.")),
                 };
             }
         }
@@ -474,16 +473,23 @@ pub fn read_listed_pgn_games(
     Ok(found)
 }
 
-/// Reads the rows, problem count and version of the very same PGN byte stream.
+/// Reads the rows, the number of games that were not read completely and the version of the very
+/// same PGN byte stream.
 pub fn list_pgn_games(path: &Path) -> io::Result<(Vec<PgnGameRow>, usize, String)> {
     let destination = path.canonicalize()?;
     let mut source = VersionReader::new(&destination, File::open(&destination)?);
     let mut rows = Vec::new();
     let mut problems = 0;
     pgn::read_games(&mut source, |entry| {
-        if let Entry::Game { game, problem, .. } = entry {
+        if let Entry::Game {
+            game,
+            problem,
+            left_out,
+            ..
+        } = entry
+        {
             rows.push(PgnGameRow::new(rows.len() as u64 + 1, &game));
-            problems += usize::from(problem.is_some());
+            problems += usize::from(problem.is_some() || !left_out.is_empty());
         }
     })?;
     Ok((rows, problems, source.version()))
@@ -580,6 +586,8 @@ pub(super) fn stage_without_game(
                 }
                 range
             }
+            // Lines behind `%` belong to no entry, so the gap between two games holds them.
+            Entry::StrayText { escaped: true, .. } => return,
             Entry::StrayText { range, .. } => Some(range),
         };
         if games < number.get() {

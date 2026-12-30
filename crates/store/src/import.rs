@@ -575,23 +575,34 @@ impl PgnReport {
     }
 }
 
-/// The diagnostic for a damaged game or stray text, including its place in the PGN.
+/// The diagnostic for a game that was not read completely or for stray text, including its place
+/// in the PGN.
 #[must_use]
 pub fn problem_line(entry: &Entry) -> Option<String> {
     match entry {
-        Entry::Game { game, problem, .. } => problem.as_ref().map(|problem| {
-            let kept = match game.counts().main_line_moves {
-                1 => "1 move kept".to_owned(),
-                moves => format!("{moves} moves kept"),
-            };
-            format!(
-                "game {} ({} - {}): {}, {kept}",
-                problem.game_number,
-                game.tag("White").unwrap_or("?"),
-                game.tag("Black").unwrap_or("?"),
-                problem.reason,
-            )
-        }),
+        Entry::Game {
+            number,
+            game,
+            problem,
+            left_out,
+            ..
+        } => {
+            let problem = problem.as_ref().map(|problem| {
+                let moves = game.counts().main_line_moves;
+                let noun = if moves == 1 { "move" } else { "moves" };
+                format!("{}, {moves} {noun} kept", problem.reason)
+            });
+            let left_out = (!left_out.is_empty()).then(|| left_out.to_string());
+            let parts: Vec<String> = problem.into_iter().chain(left_out).collect();
+            (!parts.is_empty()).then(|| {
+                format!(
+                    "game {number} ({} - {}): {}",
+                    game.tag("White").unwrap_or("?"),
+                    game.tag("Black").unwrap_or("?"),
+                    parts.join(", "),
+                )
+            })
+        }
         Entry::StrayText { after_game, .. } => Some(format!(
             "after game {after_game}: text that is not part of a game"
         )),
