@@ -32,7 +32,8 @@ use crate::index_file::{
     write_table,
 };
 use crate::pgn_file::row_text;
-use crate::query::{RESULTS, pgn_date, pgn_eco, pgn_rating, pgn_year};
+use crate::pgn_year;
+use crate::query::{RESULTS, pgn_date, pgn_eco, pgn_rating};
 use crate::writer::Output;
 use crate::{Database, OpenError, PgnGameRow, read_bytes};
 
