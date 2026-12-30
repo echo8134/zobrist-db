@@ -1929,7 +1929,8 @@ fn a_missing_index_is_reported_only_for_many_games() {
     }
 }
 
-/// The `dated_games` as they were stored before a date with dashes had a year.
+/// The `dated_games` as they were stored before a date with dashes
+/// had a year and before `UTCDate` counted.
 const EARLIER_DATES: &[u8] = include_bytes!("fixtures/earlier-dates.zobrist");
 
 /// 200 games whose tags name their day in five ways. Only some reach the second move.
@@ -1997,4 +1998,95 @@ fn a_date_with_dashes_has_a_year_also_in_an_earlier_index() {
             assert_eq!(numbers(&found)[..2], [1, 2], "{moves}");
         }
     }
+}
+
+#[test]
+fn a_game_with_only_a_utc_date_shows_it_also_in_an_earlier_index() {
+    let directory = Directory::new("utc").unwrap();
+    let by_date = |path: &Path, descending, page| {
+        let query = GameQuery {
+            conditions: Vec::new(),
+            sort: GameColumn::Date,
+            descending,
+        };
+        let list = Database::open(path)?.query(&query, page)?;
+        let dates = list.rows.into_iter().map(|row| (row.date, row.number));
+        Ok::<_, Box<dyn Error>>(dates.collect::<Vec<_>>())
+    };
+    for path in dated_collections(&directory).unwrap() {
+        for behind in [0, 1] {
+            let mut database = Database::open(&path).unwrap();
+            assert!(database.verify_index().is_ok());
+            let rows = database.query(&GameQuery::default(), Some(NonZeroUsize::MIN));
+            let dates: Vec<_> = rows.unwrap().rows.into_iter().map(|row| row.date).collect();
+            let five = ["2024-03-01", "2024.05.02", "2013.01.01", "?", "2016.05.04"];
+            assert_eq!(dates, five.repeat(20));
+
+            // The order by date and its pages.
+            let mut ordered: Vec<_> = (1..=200)
+                .map(|number| (five[(number - 1) % 5].to_owned(), number as u64))
+                .collect();
+            ordered.extend((0..behind).map(|_| ("2013.01.01".to_owned(), 201)));
+            ordered.sort();
+            assert_eq!(by_date(&path, false, None).unwrap(), ordered);
+            let page = by_date(&path, false, NonZeroUsize::new(2)).unwrap();
+            assert_eq!(page, ordered[100..200]);
+            ordered.sort_by(|(left, _), (right, _)| right.cmp(left));
+            assert_eq!(by_date(&path, true, None).unwrap(), ordered);
+
+            // The filter, the names and the page behind the first hundred games.
+            let mut expected = every_fifth(&[2]);
+            expected.extend((0..behind).map(|_| 201));
+            assert_lists(&path, &Condition::Years(2013..=2013), &expected).unwrap();
+            assert_lists(&path, &Condition::Years(2016..=2016), &every_fifth(&[4])).unwrap();
+            let events = by_games(NameKind::Event);
+            let events = database.names(&events, NonZeroUsize::MIN, &[]).unwrap();
+            let years = |name| {
+                events
+                    .rows
+                    .iter()
+                    .find(|row| row.name == name)
+                    .unwrap()
+                    .years
+            };
+            assert_eq!(years("UTC"), Some((2013, 2013)));
+            assert_eq!(years("Unknown"), Some((2016, 2016)));
+            assert_eq!(years("None"), None);
+
+            // All games share the first position, and too few for a list share the second.
+            for (moves, total) in [("e4", 40 + behind), ("e4 e5", 4 + behind)] {
+                let target = after(moves).unwrap();
+                let years = 2013..=2013;
+                let found = search(&database, &target, None, 1, Some(&years)).unwrap();
+                assert_eq!(found.total, total, "{moves}");
+                assert!(found.rows.iter().all(|game| game.row.date == "2013.01.01"));
+                let plain = without_index(&path).unwrap();
+                let expected = search(&plain, &target, None, 1, Some(&years)).unwrap();
+                assert_eq!(numbers(&found), numbers(&expected), "{moves}");
+            }
+            if behind == 0 {
+                append_database_game(&path, &dated_games().unwrap()[2]).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn copies_with_only_a_utc_date_count_once_across_an_earlier_and_a_new_index() {
+    let directory = Directory::new("utc-copies").unwrap();
+    let paths = dated_collections(&directory).unwrap();
+    let sources = paths.map(|path| Database::open(&path).unwrap());
+    let years = 2013..=2013;
+    let target = after("e4").unwrap();
+    let found = Database::compare_position_filtered(
+        &sources,
+        &target,
+        None,
+        None,
+        NonZeroUsize::MIN,
+        Some(&years),
+    )
+    .unwrap();
+    assert_eq!(found.total, 40);
+    assert_eq!(found.rows[0].origins, [(0, 3), (1, 3)]);
 }

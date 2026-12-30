@@ -12,6 +12,7 @@ use zobrist_core::pgn::{self, Entry};
 use std::sync::Arc;
 
 use crate::pgn_history::{PgnHistory, SaveTarget};
+use crate::pgn_year;
 use crate::{PendingWrite, StagingDirectory};
 
 /// A PGN change refused before publication.
@@ -724,6 +725,21 @@ fn copy_separator(
 
 const MAX_FIELD_LENGTH: usize = 1 << 10;
 
+/// The value of a tag as a row holds it.
+pub(super) fn row_text(value: &str) -> String {
+    value[..value.floor_char_boundary(MAX_FIELD_LENGTH)]
+        .replace("\r\n", " ")
+        .replace(['\r', '\n', '\t'], " ")
+}
+
+/// The date of a game with these tags. Lichess wrote only `UTCDate` for years.
+pub(super) fn played_on<'a>(tag: impl Fn(&'static str) -> Option<&'a str>) -> Option<&'a str> {
+    let dated = |name| tag(name).filter(|date| pgn_year(date).is_some());
+    dated("Date")
+        .or_else(|| dated("UTCDate"))
+        .or_else(|| tag("Date"))
+}
+
 /// The numbered fields shown in a game list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PgnGameRow {
@@ -735,7 +751,7 @@ pub struct PgnGameRow {
     pub black: String,
     /// The result of the game, as its result marker gives it.
     pub result: String,
-    /// The `Date` tag.
+    /// The `Date` tag, or the `UTCDate` tag if only that one names a year.
     pub date: String,
     /// The `Event` tag.
     pub event: String,
@@ -756,20 +772,18 @@ impl PgnGameRow {
     }
 
     pub(super) fn from_tags(number: u64, tags: &[Tag], result: Outcome) -> Self {
-        let optional = |name| {
-            tags.iter().find(|tag| tag.name == name).map(|tag| {
-                tag.value[..tag.value.floor_char_boundary(MAX_FIELD_LENGTH)]
-                    .replace("\r\n", " ")
-                    .replace(['\r', '\n', '\t'], " ")
-            })
+        let value = |name| {
+            let tag = tags.iter().find(|tag| tag.name == name);
+            tag.map(|tag| tag.value.as_str())
         };
+        let optional = |name| value(name).map(row_text);
         let tag = |name| optional(name).unwrap_or_else(|| "?".to_owned());
         Self {
             number,
             white: tag("White"),
             black: tag("Black"),
             result: result.to_string(),
-            date: tag("Date"),
+            date: played_on(value).map_or_else(|| "?".to_owned(), row_text),
             event: tag("Event"),
             eco: optional("ECO"),
             white_elo: optional("WhiteElo"),

@@ -223,15 +223,20 @@ impl IndexPiece {
     /// Adds up the matching games of each name that is found, in ascending order of the names.
     fn tally_names(
         &self,
+        database: &Database,
         kind: NameKind,
         finds: impl Fn(&str) -> bool,
         test: &GameTest,
     ) -> io::Result<Vec<(String, Tally)>> {
-        let selection = self.select(&test.0)?;
+        let selection = self.select(database, &test.0)?;
         let finds = |name: &str| is_known(name) && finds(name);
         match kind {
-            NameKind::Player => {
-                self.fold_texts(&selection, [WHITE, BLACK], finds, |[white, black]| {
+            NameKind::Player => self.fold_texts(
+                database,
+                &selection,
+                [WHITE, BLACK],
+                finds,
+                |[white, black]| {
                     let mut tally = Tally {
                         games: white.games.len() + black.games.len()
                             - count_common(white.games, black.games),
@@ -243,9 +248,9 @@ impl IndexPiece {
                         }
                     }
                     tally
-                })
-            }
-            NameKind::Event => self.fold_texts(&selection, [EVENT], finds, |[event]| {
+                },
+            ),
+            NameKind::Event => self.fold_texts(database, &selection, [EVENT], finds, |[event]| {
                 let mut tally = Tally::default();
                 for game in event.facts {
                     tally.add_to_event(*game);
@@ -327,7 +332,7 @@ impl Database {
         let mut covered = Covered::default();
         if let Some(index) = &self.index {
             let pieces = index.pieces.iter();
-            let pieces = pieces.map(|piece| piece.tally_names(query.kind, finds, test));
+            let pieces = pieces.map(|piece| piece.tally_names(self, query.kind, finds, test));
             if let Ok(pieces) = pieces.collect::<io::Result<Vec<_>>>() {
                 all = pieces.into_iter().flatten().collect();
                 covered = index.covered;
