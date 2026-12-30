@@ -67,7 +67,7 @@ fn played(tags: &[(&str, &str)], moves: &str) -> Result<GameBuilder> {
 /// round, so that only a game stored twice is a copy.
 fn varied_game(index: usize) -> Result<Game> {
     const NAMES: [&str; 6] = ["Bo", "Åsa", "Bo Li", "?", "adam", "Ada"];
-    const DATES: [&str; 8] = [
+    const DATES: [&str; 11] = [
         "2003.11.02",
         "1998.05.17",
         "????.??.??",
@@ -76,6 +76,9 @@ fn varied_game(index: usize) -> Result<Game> {
         "1998-05-18",
         "2011.01.30",
         "2003.11.01",
+        "?",
+        "19??.??.??",
+        "????.05.01",
     ];
     // One line in 311 games leaves few matches among many games.
     let line = if index % 311 == 5 {
@@ -95,7 +98,7 @@ fn varied_game(index: usize) -> Result<Game> {
     match index % 9 {
         8 => tags.push(("UTCDate", "2004.02.29")),
         7 => {}
-        date => tags.push(("Date", DATES[(date + index / 9) % 8])),
+        date => tags.push(("Date", DATES[(date + index / 9) % DATES.len()])),
     }
     let results = [
         Outcome::WhiteWin,
@@ -157,9 +160,16 @@ fn by_column(column: GameColumn, left: &PgnGameRow, right: &PgnGameRow) -> Order
     key(left).cmp(&key(right))
 }
 
-/// Sorts all games, which are in their original order. Equal ones keep that order.
-fn sorted(games: &[ComparisonGame], order: GameOrder) -> Vec<ComparisonGame> {
-    let mut games = games.to_vec();
+/// Whether the date starts with a whole year.
+fn has_year(game: &ComparisonGame) -> bool {
+    let year = game.row.date.as_bytes().first_chunk::<4>();
+    year.is_some_and(|year| year.iter().all(u8::is_ascii_digit))
+}
+
+/// Sorts all games, which are in their original order. Equal ones keep that order, and so do those
+/// without a year, which come last by date in both directions.
+fn sorted(original: &[ComparisonGame], order: GameOrder) -> Vec<ComparisonGame> {
+    let mut games = original.to_vec();
     if order.column == GameColumn::Number && order.descending {
         games.reverse();
     }
@@ -171,6 +181,11 @@ fn sorted(games: &[ComparisonGame], order: GameOrder) -> Vec<ComparisonGame> {
             by_value
         }
     });
+    if order.column == GameColumn::Date {
+        let (mut dated, _) = games.into_iter().partition::<Vec<_>, _>(has_year);
+        dated.extend(original.iter().filter(|game| !has_year(game)).cloned());
+        return dated;
+    }
     games
 }
 
@@ -437,51 +452,73 @@ fn a_selected_game_is_found_on_its_page_in_every_order() {
 
 #[test]
 fn the_newest_of_many_imported_games_comes_first() {
+    const UNDATED: [u64; 7] = [40, 80, 120, 160, 200, 240, 280];
     let directory = Directory::new("import").unwrap();
     let pgn = directory.0.join("games.pgn");
     let mut text = String::new();
-    for number in 1..=250 {
-        let year = if number == 250 {
-            2026
-        } else {
-            1990 + number % 30
+    for number in 1..=320 {
+        let date = match number {
+            40 => String::new(),
+            80 => "[Date \"?\"]\n".to_owned(),
+            120 | 280 => "[Date \"????.??.??\"]\n".to_owned(),
+            160 => "[Date \"\"]\n".to_owned(),
+            200 => "[Date \"????.05.01\"]\n".to_owned(),
+            240 => "[Date \"19??.??.??\"]\n".to_owned(),
+            59 => "[Date \"2019.??.??\"]\n".to_owned(),
+            320 => "[Date \"2026.12.29\"]\n".to_owned(),
+            _ => format!("[Date \"{}.01.02\"]\n", 1990 + number % 30),
         };
         write!(
             text,
-            "[White \"W{number}\"]\n[Black \"B\"]\n[Date \"{year}.01.02\"]\n[Result \"1-0\"]\n\n\
-             1. e4 e5 1-0\n\n"
+            "[White \"W{number}\"]\n[Black \"B\"]\n{date}[Result \"1-0\"]\n\n1. e4 e5 1-0\n\n"
         )
         .unwrap();
     }
     fs::write(&pgn, text).unwrap();
     let path = directory.0.join("games.zobrist");
     import_pgn(&pgn, &path, |_| Ok(())).unwrap();
-    let database = Database::open(&path).unwrap();
-    let sources = slice::from_ref(&database);
-    let mut query = PositionQuery {
-        target: after("e4").unwrap(),
-        ..PositionQuery::default()
-    };
-    let numbers = |query: &PositionQuery, number| {
-        let found = Database::position_games(sources, query, page(number)).unwrap();
-        assert_eq!(found.total, 250);
-        let numbers = found.rows.iter().map(|game| game.row.number);
-        numbers.collect::<Vec<_>>()
-    };
-    let last =
-        |query: &PositionQuery| Database::position_game_page(sources, query, (0, 250)).unwrap();
-    assert_eq!(numbers(&query, 1), (1..=100).collect::<Vec<_>>());
-    assert_eq!(last(&query), Some(page(3)));
-    query.order = GameOrder {
-        column: GameColumn::Date,
-        descending: true,
-    };
-    // The games of 2019 follow in their original order.
-    assert_eq!(numbers(&query, 1)[..4], [250, 29, 59, 89]);
-    assert_eq!(last(&query), Some(page(1)));
-    query.order = GameOrder::default();
-    assert_eq!(numbers(&query, 1), (1..=100).collect::<Vec<_>>());
-    assert_eq!(numbers(&query, 3), (201..=250).collect::<Vec<_>>());
+    for database in [
+        Database::open(&path).unwrap(),
+        without_index(&path).unwrap(),
+    ] {
+        let sources = slice::from_ref(&database);
+        let ordered = |order| PositionQuery {
+            target: after("e4").unwrap(),
+            order,
+            ..PositionQuery::default()
+        };
+        let numbers = |order, number| {
+            let found = Database::position_games(sources, &ordered(order), page(number)).unwrap();
+            assert_eq!(found.total, 320);
+            let numbers = found.rows.iter().map(|game| game.row.number);
+            numbers.collect::<Vec<_>>()
+        };
+        let page_of = |order, number| {
+            Database::position_game_page(sources, &ordered(order), (0, number)).unwrap()
+        };
+        let by_number = GameOrder::default();
+        assert_eq!(numbers(by_number, 1), (1..=100).collect::<Vec<_>>());
+        assert_eq!(page_of(by_number, 320), Some(page(4)));
+
+        let by_date = |descending| GameOrder {
+            column: GameColumn::Date,
+            descending,
+        };
+        // A game of 2019 without a month stays in its year. The others of that year follow in
+        // their original order.
+        assert_eq!(numbers(by_date(true), 1)[..4], [320, 59, 29, 89]);
+        assert_eq!(page_of(by_date(true), 320), Some(page(1)));
+        assert_eq!(numbers(by_date(false), 1)[..4], [30, 60, 90, 150]);
+        assert_eq!(numbers(by_date(false), 4)[11..13], [59, 320]);
+        for descending in [false, true] {
+            assert_eq!(numbers(by_date(descending), 4)[13..], UNDATED);
+            for number in UNDATED {
+                assert_eq!(page_of(by_date(descending), number), Some(page(4)));
+            }
+        }
+        assert_eq!(numbers(by_number, 1), (1..=100).collect::<Vec<_>>());
+        assert_eq!(numbers(by_number, 4), (301..=320).collect::<Vec<_>>());
+    }
 }
 
 #[test]

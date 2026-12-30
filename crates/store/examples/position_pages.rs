@@ -17,6 +17,7 @@ use std::{env, slice};
 use zobrist_core::rules::{ChessPosition, WrittenMove};
 use zobrist_store::{
     Database, GameColumn, GameOrder, GameQuery, PgnGameRow, PositionComparison, PositionQuery,
+    pgn_year,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -55,6 +56,12 @@ fn read(database: &Database, query: &PositionQuery, page: usize) -> Result<Posit
 }
 
 fn compare(order: GameOrder, left: &PgnGameRow, right: &PgnGameRow) -> Ordering {
+    if order.column == GameColumn::Date {
+        let [left, right] = [left, right].map(|row| pgn_year(&row.date).is_none());
+        if left || right {
+            return left.cmp(&right);
+        }
+    }
     let by_value = match order.column {
         GameColumn::Number => left.number.cmp(&right.number),
         GameColumn::Players => (&left.white, &left.black).cmp(&(&right.white, &right.black)),

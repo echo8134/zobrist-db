@@ -13,11 +13,12 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use zobrist_core::rules::ChessPosition;
 
 use crate::codec;
+use crate::list_tables::{DATE, PageSearch};
 use crate::query::{Chosen, Limits, PAGE_SIZE, Request, games_on_page, join_moves, notation};
 use crate::shared_games::{SharedGame, SharedGames};
 use crate::{
     ComparisonGame, ComparisonMove, Database, GameColumn, GameOrder, Indexes, OpenError,
-    PgnGameRow, PositionComparison,
+    PgnGameRow, PositionComparison, pgn_year,
 };
 
 /// How many orders and how many of their games a collection keeps. The newest order is always kept.
@@ -43,7 +44,8 @@ pub struct PositionQuery {
     /// The rating that both players need at least.
     pub minimum_rating: Option<u16>,
     /// The order of the games. Games with equal values keep the order of their sources and
-    /// numbers. That is also the order by number, across all sources.
+    /// numbers. That is also the order by number, across all sources. Games without a known year
+    /// come last by date in both directions, as if their dates were equal.
     pub order: GameOrder,
 }
 
@@ -293,18 +295,58 @@ fn in_order(order: GameOrder, chosen: &[Chosen<'_>]) -> Result<Vec<u64>, OpenErr
     let total: usize = chosen.iter().map(Chosen::count).sum();
     let games: u64 = chosen.iter().map(|games| games.database.game_count()).sum();
     let few = (total as u64).saturating_mul(GAMES_FOR_EACH_ROW) < games;
-    if (order.column == GameColumn::Number || !few)
-        && let Ok(places) = games_on_page(order, chosen, 0..total, total)
-    {
-        return Ok(places);
+    if order.column == GameColumn::Number || !few {
+        let places = if order.column == GameColumn::Date {
+            by_date(order.descending, chosen, total)
+        } else {
+            games_on_page(order, chosen, 0..total, total)
+        };
+        if let Ok(places) = places {
+            return Ok(places);
+        }
     }
     let mut rows = Vec::with_capacity(total);
     for games in chosen {
         let found = games.rows()?;
         rows.extend(found.into_iter().map(|row| (games.place(&row), row)));
     }
+    let (mut rows, undated): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|(_, row)| order.column != GameColumn::Date || pgn_year(&row.date).is_some());
     rows.sort_unstable_by(|(a, left), (b, right)| order.compare(left, right).then(a.cmp(b)));
+    rows.extend(undated);
     Ok(rows.into_iter().map(|(place, _)| place).collect())
+}
+
+/// The places of all these games by date, then of those without a known year.
+fn by_date(descending: bool, chosen: &[Chosen<'_>], total: usize) -> io::Result<Vec<u64>> {
+    let search = PageSearch {
+        column: DATE,
+        descending,
+        page: 0..total,
+        total,
+        chosen,
+    };
+    let mut places = Vec::with_capacity(total);
+    let mut undated = Vec::new();
+    search.visit(|date, games| {
+        let date = str::from_utf8(date).map_err(|_| codec::damaged())?;
+        if pgn_year(date).is_none() {
+            undated.extend(games);
+        } else if descending {
+            places.extend(games.iter().rev());
+        } else {
+            places.extend(games);
+        }
+        Ok(())
+    })?;
+    if descending {
+        places.reverse();
+    }
+    // Several texts name no year.
+    undated.sort_unstable();
+    places.append(&mut undated);
+    Ok(places)
 }
 
 impl Chosen<'_> {

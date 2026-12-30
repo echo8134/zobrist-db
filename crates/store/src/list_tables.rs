@@ -32,7 +32,7 @@ use crate::index_file::{
     write_table,
 };
 use crate::pgn_file::row_text;
-use crate::query::{Chosen, RESULTS, pgn_date, pgn_eco, pgn_rating, pgn_year};
+use crate::query::{RESULTS, pgn_date, pgn_eco, pgn_rating, pgn_year};
 use crate::writer::Output;
 use crate::{Database, OpenError, PgnGameRow, read_bytes};
 
@@ -1072,14 +1072,14 @@ pub(super) struct PageSearch<'a> {
     /// The ranks of the wanted games among all chosen ones.
     pub page: Range<usize>,
     pub total: usize,
-    pub chosen: &'a [Chosen<'a>],
+    pub chosen: &'a [crate::query::Chosen<'a>],
 }
 
 impl PageSearch<'_> {
     /// Returns the places of the games on the page in their order.
     pub(super) fn games(&self) -> io::Result<Vec<u64>> {
         let mut found = Vec::with_capacity(self.page.len());
-        self.visit(|games| {
+        self.visit(|_, games| {
             if self.descending {
                 found.extend(games.iter().rev());
             } else {
@@ -1093,9 +1093,12 @@ impl PageSearch<'_> {
         Ok(found)
     }
 
-    /// Visits the places of the games on the page, those with the same text at once. The texts
-    /// always ascend, and so do the places for each.
-    pub(super) fn visit(&self, mut visit: impl FnMut(&[u64]) -> io::Result<()>) -> io::Result<()> {
+    /// Visits the texts on the page, each with the places of its games there. The texts always
+    /// ascend, and so do the places for each.
+    pub(super) fn visit(
+        &self,
+        mut visit: impl FnMut(&[u8], &[u64]) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut sources = Vec::new();
         let mut later = Vec::new();
         for chosen in self.chosen {
@@ -1167,7 +1170,7 @@ impl PageSearch<'_> {
                 } else {
                     wanted.start.saturating_sub(before)..wanted.end.min(end) - before
                 };
-                visit(&games[ranks])?;
+                visit(&text, &games[ranks])?;
             }
             before = end;
             let mut advanced = Ok(());

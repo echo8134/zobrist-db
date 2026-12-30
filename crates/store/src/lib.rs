@@ -141,8 +141,9 @@ pub use compose::{
 pub use preparation::{
     OpeningLine, PlayerRecord, Preparation, PreparedOpening, PreparedSide, PreparedVariation,
 };
+pub use query::GameOrder;
 pub use query::{
-    ComparisonGame, ComparisonMove, DatabaseMove, GameColumn, GameList, GameOrder, GameQuery,
+    ComparisonGame, ComparisonMove, DatabaseMove, GameColumn, GameList, GameQuery,
     PositionComparison, PositionMatches, pgn_eco, pgn_rating, pgn_year,
 };
 pub use reference::ReferenceCount;

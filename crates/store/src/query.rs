@@ -1279,7 +1279,7 @@ fn by_white(search: &PageSearch<'_>, places: &[u64]) -> io::Result<Vec<u64>> {
     let games = games.map_or(0, |last| last.first + last.database.game_count());
     let mut white = vec![0_u32; index(games)?];
     let mut counts = Vec::new();
-    search.visit(|places| {
+    search.visit(|_, places| {
         let text = u32::try_from(counts.len()).map_err(|_| index_file::too_large())?;
         for place in places {
             white[index(*place)?] = text;
