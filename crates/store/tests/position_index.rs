@@ -2107,7 +2107,7 @@ fn position_limits_find_dashed_dates_in_both_versions_of_the_index_and_on_replay
             assert_eq!(common.moves[0].cells[0].as_ref().unwrap().games, 4);
             let rare = query(&after("e4 e5")?)?;
             assert_eq!(numbers(&rare), [1, 51, 101, 151]);
-            assert!(rare.moves.is_empty());
+            assert_eq!(rare.moves, []);
         }
     }
     Ok(())
