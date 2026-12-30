@@ -12,7 +12,7 @@
 //! | Region | Content |
 //! | --- | --- |
 //! | Cards | Blocks of 32 games, each followed by its checksum. A block starts with where its first game lies: the `u64` byte offset in Games, the index in Moves and the byte offset in Annotations. Its cards follow, packed as the blocks of a segment are. |
-//! | Years | A `u16` per game. Bits 0–13 are the year of its date or `0x3fff`, bits 14–15 its result as in the games. |
+//! | Years | A `u16` per game. Bits 0–13 are the year of its date or `0x3fff`, which earlier versions also wrote for a date with dashes, bits 14–15 its result as in the games. |
 //! | Lists | The tables of `list_tables.rs`. |
 //! | Tag values | The `u64` offset in Tag values of every 32nd string from the first that no earlier index covers, in groups of 512, each followed by its checksum. |
 //! | Positions | For each bucket, the lists it refers to and then the bucket. |
@@ -371,6 +371,13 @@ impl Span {
 /// The year and the result of a game as the index holds them.
 pub(super) fn packed_year(date: &str, result: u8) -> u16 {
     pgn_year(date).unwrap_or(UNKNOWN_YEAR) | u16::from(result) << 14
+}
+
+/// Gives a packed year without a known one this year.
+pub(super) fn add_year(packed: &mut u16, year: u16) {
+    if known_year(*packed).is_none() {
+        *packed = *packed & !UNKNOWN_YEAR | year;
+    }
 }
 
 /// The year in this form, or none if the game has an unknown one.
@@ -1339,7 +1346,11 @@ impl IndexPiece {
             return Err(damaged());
         }
         let (years, _) = bytes.as_chunks();
-        let years = years.iter().map(|year| u16::from_le_bytes(*year)).collect();
+        let mut years = years
+            .iter()
+            .map(|year| u16::from_le_bytes(*year))
+            .collect::<Vec<_>>();
+        self.add_years_with_dashes(&mut years)?;
         Ok(self.years.get_or_init(|| years))
     }
 

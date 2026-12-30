@@ -336,6 +336,31 @@ fn a_tag_of_more_than_a_megabyte_reads_back() {
 }
 
 #[test]
+fn every_game_of_an_import_with_a_long_latin1_tag_can_be_written() {
+    let directory = Directory::new("long-latin1-tag").unwrap();
+    let source = directory.0.join("games.pgn");
+    let path = directory.0.join("games");
+    let game = |black: &[u8]| {
+        [
+            b"[White \"White\"]\n[Black \"",
+            black,
+            b"\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0\n",
+        ]
+        .concat()
+    };
+    let collection = |black: &[u8]| [game(b"First"), game(black), game(b"Last")].concat();
+    fs::write(&source, collection(&vec![0xe9; 40_000])).unwrap();
+    let report = import_pgn(&source, &path, |_| Ok(())).unwrap();
+    assert_eq!((report.games, report.problems), (3, 0));
+
+    let mut written = Vec::new();
+    for game in read(&path).unwrap() {
+        zobrist_core::pgn::write_game(&game, &mut written).unwrap();
+    }
+    assert!(written == collection("é".repeat(40_000).as_bytes()));
+}
+
+#[test]
 fn a_write_removes_what_a_killed_program_left_behind() {
     let directory = Directory::new("left-behind").unwrap();
     let unfinished = |name: &str| {

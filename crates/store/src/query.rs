@@ -18,18 +18,20 @@ use crate::shared_games::SharedGames;
 use crate::{Condition, Database, OpenError, PgnGameRow};
 
 pub(super) const PAGE_SIZE: usize = 100;
-/// The four-digit year of a PGN date, even if its month or day is unknown.
+/// The four-digit year of a PGN date, even if its month or day is unknown. Some organisers write
+/// dashes instead of dots.
 #[must_use]
 pub fn pgn_year(date: &str) -> Option<u16> {
-    date.split('.')
+    date.split(['.', '-'])
         .next()
         .filter(|year| year.len() == 4 && year.bytes().all(|digit| digit.is_ascii_digit()))
         .and_then(|year| year.parse().ok())
 }
 
-/// A complete PGN date, with no unknown or impossible days.
+/// A complete date with dots or dashes, with no unknown or impossible days.
 pub(super) fn pgn_date(date: &str) -> Option<u32> {
-    let mut parts = date.split('.');
+    let separator = if date.contains('-') { '-' } else { '.' };
+    let mut parts = date.split(separator);
     let mut number = |length| {
         let part = parts.next()?;
         (part.len() == length && part.bytes().all(|digit| digit.is_ascii_digit()))
