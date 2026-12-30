@@ -17,7 +17,6 @@ use std::{env, slice};
 use zobrist_core::rules::{ChessPosition, WrittenMove};
 use zobrist_store::{
     Database, GameColumn, GameOrder, GameQuery, PgnGameRow, PositionComparison, PositionQuery,
-    pgn_year,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -57,18 +56,14 @@ fn read(database: &Database, query: &PositionQuery, page: usize) -> Result<Posit
 
 fn compare(order: GameOrder, left: &PgnGameRow, right: &PgnGameRow) -> Ordering {
     if order.column == GameColumn::Date {
-        let [left, right] = [left, right].map(|row| pgn_year(&row.date).is_none());
-        if left || right {
-            return left.cmp(&right);
-        }
+        return compare_dates(order.descending, &left.date, &right.date);
     }
     let by_value = match order.column {
-        GameColumn::Number => left.number.cmp(&right.number),
+        GameColumn::Number | GameColumn::Date => left.number.cmp(&right.number),
         GameColumn::Players => (&left.white, &left.black).cmp(&(&right.white, &right.black)),
         GameColumn::White => left.white.cmp(&right.white),
         GameColumn::Black => left.black.cmp(&right.black),
         GameColumn::Result => left.result.cmp(&right.result),
-        GameColumn::Date => left.date.cmp(&right.date),
         GameColumn::Event => left.event.cmp(&right.event),
     };
     if order.descending {
@@ -76,6 +71,24 @@ fn compare(order: GameOrder, left: &PgnGameRow, right: &PgnGameRow) -> Ordering 
     } else {
         by_value
     }
+}
+
+/// Compares years, then months, then days. An unknown one follows all known ones in both
+/// directions.
+fn compare_dates(descending: bool, left: &str, right: &str) -> Ordering {
+    let [left, right] = [left, right].map(|date| {
+        let mut parts = date
+            .split(['.', '-'])
+            .map_while(|part| part.parse::<u32>().ok().filter(|number| *number > 0))
+            .fuse();
+        [(); 3].map(|()| parts.next())
+    });
+    let parts = left.into_iter().zip(right).map(|parts| match parts {
+        (Some(left), Some(right)) if descending => right.cmp(&left),
+        (Some(left), Some(right)) => left.cmp(&right),
+        (left, right) => right.is_some().cmp(&left.is_some()),
+    });
+    parts.fold(Ordering::Equal, Ordering::then)
 }
 
 /// Opens a handle that has read its tag names, as after any earlier question.
