@@ -15,18 +15,9 @@ use crate::conditions::GameTest;
 use crate::index_file::{self, Card, Covered, Games, IndexPiece, List, PositionIndex};
 use crate::list_tables::{BLACK, DATE, EVENT, PageSearch, Selection, WHITE};
 use crate::shared_games::SharedGames;
-use crate::{Condition, Database, OpenError, PgnGameRow};
+use crate::{Condition, Database, OpenError, PgnGameRow, pgn_year};
 
 pub(super) const PAGE_SIZE: usize = 100;
-/// The four-digit year of a PGN date, even if its month or day is unknown. Some organisers write
-/// dashes instead of dots.
-#[must_use]
-pub fn pgn_year(date: &str) -> Option<u16> {
-    date.split(['.', '-'])
-        .next()
-        .filter(|year| year.len() == 4 && year.bytes().all(|digit| digit.is_ascii_digit()))
-        .and_then(|year| year.parse().ok())
-}
 
 /// A complete date with dots or dashes, with no unknown or impossible days.
 pub(super) fn pgn_date(date: &str) -> Option<u32> {

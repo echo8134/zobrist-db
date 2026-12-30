@@ -143,13 +143,14 @@ pub use preparation::{
 };
 pub use query::{
     ComparisonGame, ComparisonMove, DatabaseMove, GameColumn, GameList, GameQuery,
-    PositionComparison, PositionMatches, pgn_eco, pgn_rating, pgn_year,
+    PositionComparison, PositionMatches, pgn_eco, pgn_rating,
 };
 pub use reference::ReferenceCount;
 pub use search_text::{PlayerSearch, SearchText};
 
 pub use upgrade::upgrade_database;
 pub use writer::{DatabaseWriter, publish_new};
+pub use zobrist_core::game::pgn_year;
 
 use std::error::Error;
 use std::fmt;

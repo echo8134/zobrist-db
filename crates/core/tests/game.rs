@@ -2,7 +2,7 @@
 
 use zobrist_core::game::{
     AnnotationSymbol, Counts, Game, GameBuilder, MainLine, Move, MoveError, NoMove, NoSuchOutcome,
-    Outcome, Tag, VariationError,
+    Outcome, Tag, VariationError, played_on,
 };
 use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenMove, WrittenPosition};
 
@@ -402,6 +402,57 @@ fn a_citation_names_what_the_tags_know() {
     ] {
         let tags = tags.iter().map(|(name, value)| tag(name, value)).collect();
         let game = GameBuilder::new(tags, ChessPosition::default()).finish(result);
+        assert_eq!(game.citation(), expected);
+    }
+}
+
+#[test]
+fn a_game_is_dated_by_the_tag_that_names_a_year() {
+    for (tags, expected) in [
+        (vec![], None),
+        (vec![("UTCDate", "????.??.??")], None),
+        (vec![("UTCDate", "2024.05.06")], Some("2024.05.06")),
+        (
+            vec![("Date", "????.??.??"), ("UTCDate", "2024.05.06")],
+            Some("2024.05.06"),
+        ),
+        (
+            vec![("UTCDate", "2024.05.06"), ("Date", "2023-04-05")],
+            Some("2023-04-05"),
+        ),
+        (
+            vec![("Date", "????.??.??"), ("UTCDate", "?")],
+            Some("????.??.??"),
+        ),
+        (
+            vec![("Date", "5.4.2023"), ("UTCDate", "2024")],
+            Some("2024"),
+        ),
+    ] {
+        let tags: Vec<_> = tags.iter().map(|(name, value)| tag(name, value)).collect();
+        assert_eq!(played_on(&tags), expected, "{tags:?}");
+    }
+}
+
+#[test]
+fn a_citation_takes_the_date_from_the_tag_that_names_a_year() {
+    for (tags, expected) in [
+        (vec![("UTCDate", "2024.05.06")], "Harbor Open, 2024.05.06"),
+        (
+            vec![("Date", "????.??.??"), ("UTCDate", "2024.05.06")],
+            "Harbor Open, 2024.05.06",
+        ),
+        (
+            vec![("Date", "2023.04.05"), ("UTCDate", "2024.05.06")],
+            "Harbor Open, 2023.04.05",
+        ),
+        (vec![("Date", "2023-04-05")], "Harbor Open, 2023-04-05"),
+        (vec![("Date", "2023-04-??")], "Harbor Open 2023"),
+        (vec![("Date", "????.??.??")], "Harbor Open"),
+    ] {
+        let tags = [("Event", "Harbor Open")].iter().chain(&tags);
+        let tags = tags.map(|(name, value)| tag(name, value)).collect();
+        let game = GameBuilder::new(tags, ChessPosition::default()).finish(Outcome::Unknown);
         assert_eq!(game.citation(), expected);
     }
 }
