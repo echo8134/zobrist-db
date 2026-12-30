@@ -26,7 +26,7 @@ use crate::conditions::{NameTest, Test};
 use crate::index_file::{
     IndexPiece, in_order, known_year, packed_year, seal, too_large, unseal, write_table,
 };
-use crate::query::{RESULTS, pgn_eco, pgn_rating};
+use crate::query::{RESULTS, pgn_date, pgn_eco, pgn_rating};
 use crate::writer::Output;
 use crate::{PgnGameRow, read_bytes};
 
@@ -558,6 +558,15 @@ impl IndexPiece {
 
     /// Reads what the tables say about each game beside its texts.
     pub(super) fn game_facts(&self) -> io::Result<Vec<GameFacts>> {
+        self.read_ratings(|year, ratings| GameFacts { year, ratings })
+    }
+
+    /// The lower of the two ratings, zero if either one is missing.
+    pub(super) fn lower_ratings(&self) -> io::Result<Vec<u16>> {
+        self.read_ratings(|_, [white, black]| white.min(black))
+    }
+
+    fn read_ratings<T>(&self, entry: impl Fn(u16, [u16; 2]) -> T) -> io::Result<Vec<T>> {
         let years = self.years()?;
         let mut facts = Vec::with_capacity(years.len());
         let mut offset = self.lists.ratings;
@@ -566,12 +575,27 @@ impl IndexPiece {
             offset += bytes.len() as u64;
             let (ratings, _) = unseal(&bytes)?.as_chunks();
             let games = years.iter().zip(ratings);
-            facts.extend(games.map(|(year, [a, b, c, d])| GameFacts {
-                year: *year,
-                ratings: [u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d])],
+            facts.extend(games.map(|(year, [a, b, c, d])| {
+                entry(
+                    *year,
+                    [u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d])],
+                )
             }));
         }
         Ok(facts)
+    }
+
+    /// Complete dates in game order. Zero marks an unknown or invalid day.
+    pub(super) fn game_dates(&self) -> io::Result<Vec<u32>> {
+        let mut dates = vec![0; usize::try_from(self.games()).map_err(|_| damaged())?];
+        let mut texts = self.ordered(DATE)?;
+        while texts.advance()? {
+            let text = str::from_utf8(&texts.text).map_err(|_| damaged())?;
+            if let Some(date) = pgn_date(text) {
+                texts.visit(|game| dates[game] = date)?;
+            }
+        }
+        Ok(dates)
     }
 
     /// Reads the texts of a column in ascending order.

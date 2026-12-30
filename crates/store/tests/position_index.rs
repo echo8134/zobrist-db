@@ -398,6 +398,121 @@ fn every_position_of_every_game_gets_the_answer_of_a_replay() {
 }
 
 #[test]
+fn position_limits_apply_to_each_player_and_full_calendar_dates() -> Result<()> {
+    let directory = Directory::new("position-limits")?;
+    let path = directory.0.join("games");
+    let game = |date, white, black, moves, result| {
+        play(
+            &[("Date", date), ("WhiteElo", white), ("BlackElo", black)],
+            moves,
+            result,
+        )
+    };
+    let mut games = vec![
+        game("2024.02.28", "2400", "2400", "e4 c5", Outcome::BlackWin)?,
+        game("2024.02.29", "2300", "2400", "e4 c5", Outcome::Draw)?,
+        game("2024.03.01", "2400", "2300", "e4 e5", Outcome::WhiteWin)?,
+        game("2024.03.02", "2400", "2400", "e4 e5", Outcome::Draw)?,
+        game("2024.03.01", "2299", "2400", "e4", Outcome::Draw)?,
+        game("2024.03.01", "2400", "2299", "e4 e5", Outcome::Draw)?,
+        game("2024.02.30", "2400", "2400", "e4 e5", Outcome::Draw)?,
+        game("2024.03.??", "2400", "2400", "e4", Outcome::Unknown)?,
+        game("2024.02.29", "?", "2400", "e4", Outcome::Unknown)?,
+        play(
+            &[("Date", "2024.03.01"), ("WhiteElo", "2400")],
+            "e4",
+            Outcome::Draw,
+        )?,
+        game("2024.03.01", " 2300 ", "2300", "e4", Outcome::Unknown)?,
+    ];
+    // Build an index but keep e4 rare enough to require replaying candidates.
+    games.resize(128, play(&[], "d4", Outcome::Unknown)?);
+    store(&path, &games)?;
+    let target = after("e4")?;
+    let dates = Some(20_240_229..=20_240_301);
+    for database in [Database::open(&path)?, without_index(&path)?] {
+        let query = |dates, rating| {
+            database.compare_position_with_limits(&target, NonZeroUsize::MIN, dates, rating)
+        };
+        let found = query(dates.clone(), Some(2300))?;
+        assert_eq!(found.total, 3);
+        assert_eq!(numbers(&found), [2, 3, 11]);
+        assert_eq!(found.rows[2].san, None);
+        assert_eq!(found.rows[2].ply, 1);
+        assert_eq!(found.rows[2].origins, [(0, 11)]);
+        assert_eq!(found.moves.len(), 2);
+        let counts = |index: usize| found.moves[index].cells[0].as_ref().unwrap();
+        assert_eq!(
+            (counts(0).san.as_str(), counts(0).games, counts(0).draws),
+            ("c5", 1, 1)
+        );
+        assert_eq!(
+            (
+                counts(1).san.as_str(),
+                counts(1).games,
+                counts(1).white_wins
+            ),
+            ("e5", 1, 1)
+        );
+        assert_eq!(
+            numbers(&query(dates.clone(), None)?),
+            [2, 3, 5, 6, 9, 10, 11]
+        );
+        assert_eq!(numbers(&query(None, Some(2300))?), [1, 2, 3, 4, 7, 8, 11]);
+        let none = query(dates.clone(), Some(2500))?;
+        assert_eq!(none.total, 0);
+        assert!(none.rows.is_empty() && none.moves.is_empty());
+        let original = search(&database, &target, None, 1, None)?;
+        let all = query(None, None)?;
+        assert_eq!(numbers(&all), numbers(&original));
+        assert_eq!(all.total, original.total);
+        assert_eq!(all.moves, original.moves);
+    }
+    Ok(())
+}
+
+#[test]
+fn position_limits_page_across_a_common_position_and_unindexed_games() -> Result<()> {
+    let directory = Directory::new("limited-pages")?;
+    let path = directory.0.join("games");
+    let tags = [
+        ("Date", "2025.05.01"),
+        ("WhiteElo", "2350"),
+        ("BlackElo", "2300"),
+    ];
+    let included = play(&tags, "e4 c5", Outcome::BlackWin)?;
+    let excluded = play(&[("Date", "2025.05.01")], "e4 e5", Outcome::WhiteWin)?;
+    let mut games: Vec<_> = [included, excluded].into_iter().cycle().take(202).collect();
+    games.push(play(&tags, "e4", Outcome::Unknown)?);
+    grow(&path, &games, 198)?;
+    let target = after("e4")?;
+    for database in [Database::open(&path)?, without_index(&path)?] {
+        let query = |page| {
+            database.compare_position_with_limits(
+                &target,
+                page,
+                Some(20_250_501..=20_250_501),
+                Some(2300),
+            )
+        };
+        let first = query(NonZeroUsize::MIN)?;
+        assert_eq!(numbers(&first), (1..=199).step_by(2).collect::<Vec<_>>());
+        let second = query(NonZeroUsize::new(2).unwrap())?;
+        assert_eq!(second.total, 102);
+        assert_eq!(numbers(&second), [201, 203]);
+        assert_eq!(second.rows[1].san, None);
+        assert_eq!(second.moves, first.moves);
+        assert_eq!(second.moves.len(), 1);
+        let count = second.moves[0].cells[0].as_ref().unwrap();
+        assert_eq!(
+            (count.san.as_str(), count.games, count.black_wins),
+            ("c5", 101, 101)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn common_positions_page_across_many_groups_and_runs_of_games() {
     // An index is written in runs of 16384 games and lists games in groups of 512.
     const GAMES: u64 = 16384 + 700;
