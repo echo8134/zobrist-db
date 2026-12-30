@@ -973,7 +973,7 @@ fn a_state_has_the_same_name_until_something_is_saved() {
 }
 
 #[test]
-fn a_database_continues_an_earlier_one_through_every_kind_of_save() {
+fn a_database_continues_an_earlier_one_after_later_saves() {
     let directory = Directory::new("continues").unwrap();
     let path = directory.0.join("games");
     let games: Vec<_> = (0..5).map(|number| small_game(number).unwrap()).collect();
@@ -996,7 +996,9 @@ fn a_database_continues_an_earlier_one_through_every_kind_of_save() {
         rewritten.file_identity().unwrap(),
         grown.file_identity().unwrap()
     );
-    assert!(rewritten.continues(&first) && rewritten.continues(&grown));
+    assert!(rewritten.continues(&grown));
+    // Nothing in the new file tells the replaced game from one of another database.
+    assert!(!rewritten.continues(&first));
     assert!(!grown.continues(&rewritten));
 }
 
@@ -1018,6 +1020,46 @@ fn a_database_continues_no_other_one_that_took_its_place() {
         let first = Database::open(&path).unwrap();
         replace(&other, &path);
         assert!(!Database::open(&path).unwrap().continues(&first));
+    }
+}
+
+#[test]
+fn a_database_saved_at_the_same_time_with_as_many_games_is_another_one() {
+    let directory = Directory::new("same-time").unwrap();
+    let path = directory.0.join("games");
+    let other = directory.0.join("other");
+    let game = |name: &str, moves: &[&str], comment: &str| {
+        let mut game = GameBuilder::new(vec![tag("White", name)], ChessPosition::default());
+        play(&mut game, moves).unwrap();
+        game.comment(comment.to_owned());
+        game.finish(Outcome::Unknown)
+    };
+    let held = game("Ada", &["d4", "d5"], "Good");
+    for different in [
+        game("Eva", &["d4", "d5"], "Good"),
+        game("Ada", &["e4", "e5"], "Good"),
+        game("Ada", &["d4", "d5"], "Poor"),
+    ] {
+        for (path, second) in [(&path, &held), (&other, &different)] {
+            fs::remove_file(path).ok();
+            store(path, &[held.clone(), second.clone()]).unwrap();
+        }
+        let first = Database::open(&path).unwrap();
+        let (time, _) = first.saves().next().unwrap().unwrap();
+
+        let mut bytes = fs::read(&other).unwrap();
+        let state = number(&bytes, 12);
+        bytes[state + 8..state + 16].copy_from_slice(&time.to_le_bytes());
+        let checksum = crc32fast::hash(&bytes[state..state + 24]).to_le_bytes();
+        bytes[state + 24..state + 28].copy_from_slice(&checksum);
+        let checksum = crc32fast::hash(&bytes[state..]).to_le_bytes();
+        bytes[24..28].copy_from_slice(&checksum);
+        fs::write(&other, bytes).unwrap();
+
+        let second = Database::open(&other).unwrap();
+        let saves = |database: &Database| database.saves().map(Result::unwrap).collect::<Vec<_>>();
+        assert_eq!(saves(&second), saves(&first));
+        assert!(!second.continues(&first));
     }
 }
 
