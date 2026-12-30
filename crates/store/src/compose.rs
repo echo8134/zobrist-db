@@ -27,13 +27,13 @@ impl Database {
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> io::Result<[u64; 2]> {
+pub(super) fn file_identity(file: &File) -> io::Result<[u64; 2]> {
     let info = winapi_util::file::information(file)?;
     Ok([info.volume_serial_number(), info.file_index()])
 }
 
 #[cfg(unix)]
-fn file_identity(file: &File) -> io::Result<[u64; 2]> {
+pub(super) fn file_identity(file: &File) -> io::Result<[u64; 2]> {
     use std::os::unix::fs::MetadataExt as _;
     let info = file.metadata()?;
     Ok([info.dev(), info.ino()])

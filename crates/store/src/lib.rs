@@ -289,13 +289,21 @@ pub struct Database {
     stop: Option<Arc<AtomicBool>>,
 }
 
+/// Names one state of one database file. What was read from an open database is still up to date
+/// while [`Database::newest_state`] gives the same name for its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateName {
+    file: [u64; 2],
+    place: Place,
+}
+
 impl Database {
     /// Opens a database.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         Self::from_file(File::open(path).map_err(OpenError::Read)?)
     }
 
-    /// Reads the same handle for which the caller obtained a file identity.
+    /// Opens the database in a file that the caller has opened or locked.
     pub fn from_file(file: File) -> Result<Self, OpenError> {
         let source = Arc::new(Source::new(file));
         let mut place = Place::newest(&source, VERSION)?;
@@ -347,6 +355,49 @@ impl Database {
         }
     }
 
+    /// The state that this database shows, even after its file has got a later one.
+    pub fn state(&self) -> io::Result<StateName> {
+        Ok(StateName {
+            file: self.file_identity()?,
+            place: self.place,
+        })
+    }
+
+    /// The newest state of the file at this path. This reads only its header.
+    pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
+        let source = Source::new(File::open(path).map_err(OpenError::Read)?);
+        Ok(StateName {
+            file: compose::file_identity(&source.file)?,
+            place: Place::newest(&source, VERSION)?,
+        })
+    }
+
+    /// Whether this is the `earlier` database, maybe after later saves. It can then hold more games
+    /// and replaced ones, but every game keeps its number. What cannot be read counts as another
+    /// database.
+    #[must_use]
+    pub fn continues(&self, earlier: &Self) -> bool {
+        let (Ok(file), Ok(earlier_file)) = (self.file_identity(), earlier.file_identity()) else {
+            return false;
+        };
+        if file == earlier_file {
+            // Another database can have been written over the file, so its number does not tell.
+            let mut saves = self.placed_saves().map_while(Result::ok);
+            let place = earlier.place;
+            return saves
+                .find(|(offset, _)| *offset <= place.offset)
+                .is_some_and(|(offset, _)| offset == place.offset)
+                && place.read(&self.source).is_ok();
+        }
+        // A save that writes a new file keeps the list of the earlier saves, but not their places.
+        // Another database has saves of its own.
+        let saves = |database: &Self| database.saves().collect::<Result<Vec<_>, _>>();
+        let (Ok(saves), Ok(known)) = (saves(self), saves(earlier)) else {
+            return false;
+        };
+        saves.ends_with(&known)
+    }
+
     /// Reads every block of games and compares its checksum with the stored one.
     pub fn verify(&self) -> Result<(), OpenError> {
         Ok(State::verify(&self.source, &self.state.segments)?)
@@ -380,6 +431,14 @@ impl Database {
     /// When the collection was saved and how many games it had then, from the last time to the
     /// first. The times are milliseconds since 1970.
     pub fn saves(&self) -> impl Iterator<Item = Result<(u64, u64), OpenError>> + '_ {
+        self.placed_saves().map(|save| {
+            let (_, save) = save?;
+            Ok((save.saved, save.games))
+        })
+    }
+
+    /// The saves from the last to the first, each with its place in the file.
+    fn placed_saves(&self) -> impl Iterator<Item = io::Result<(u64, Save)>> + '_ {
         let mut next = Some(self.place.offset);
         iter::from_fn(move || {
             let offset = next.take()?;
@@ -390,10 +449,7 @@ impl Database {
                 .ok()
                 .map(|save| save.previous)
                 .filter(|previous| (storage::HEADER..offset).contains(previous));
-            Some(
-                save.map(|save| (save.saved, save.games))
-                    .map_err(OpenError::from),
-            )
+            Some(save.map(|save| (offset, save)))
         })
     }
 

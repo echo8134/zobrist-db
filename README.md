@@ -7,6 +7,8 @@ Two Rust libraries for working with chess games offline. Neither needs the Zobri
 
 Core reads PGN directly without external dependencies. Store keeps the [version 4 file format](crates/store/src/lib.rs). For cancellable searches, use `Database::stopped_by` with a shared stop flag and handle `OpenError::Stopped` separately from an empty result.
 
+An open `Database` keeps showing the games that it had when it was opened, also while others are added to its file. Compare `Database::state` with `Database::newest_state` to see whether to open it again, and use `Database::continues` to tell whether a newly opened one is still the same database with the same game numbers.
+
 ## Try it in another Rust project
 
 With the two projects side by side, add these dependencies to your project's `Cargo.toml`. Use the same checkout for both libraries so Cargo resolves one copy of Core.
