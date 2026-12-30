@@ -10,7 +10,7 @@ use zobrist_core::rules::ChessPosition;
 use zobrist_store::{
     Database, GameKey, PendingWrite, PgnBatch, PgnGameRow, PgnHistory, PgnState, PgnStateDetails,
     add_pgn_game, add_pgn_games, delete_pgn_game, list_pgn_games, pgn_states, prepare_pgn_restore,
-    read_listed_pgn_games, read_pgn_game, replace_pgn_game, restore_pgn_state,
+    problem_line, read_listed_pgn_games, read_pgn_game, replace_pgn_game, restore_pgn_state,
 };
 
 const OLD_GAME: &[u8] = b"[White \"Old\"]\n\n1. e4 e5 1-0";
@@ -1058,4 +1058,85 @@ fn refuses_a_save_and_restore_while_another_handle_holds_the_history_lock() -> i
         [3, 2, 1]
     );
     fs::remove_dir_all(root)
+}
+
+fn problem_lines(source: &str) -> io::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    pgn::read_games(source.as_bytes(), |entry| {
+        lines.extend(problem_line(&entry));
+    })?;
+    Ok(lines)
+}
+
+#[test]
+fn reports_text_that_the_reader_leaves_out_of_a_game() -> io::Result<()> {
+    for (source, line) in [
+        ("1. e4 e5 2. Nx6", r#"game 1 (? - ?): skipped text "Nx6""#),
+        (
+            "1. e4 e5 2. Nf3 Nx6 3. Bb5 a6 *",
+            "game 1 (? - ?): illegal move \"Bb5\" at Black's move 2, 3 moves kept, \
+             skipped text \"Nx6\"",
+        ),
+        (
+            "1. e4 ; the best move\ne5 White is better *",
+            "game 1 (? - ?): skipped text \"; the best move\", \
+             skipped text \"White is better\"",
+        ),
+        (
+            "1. e4 e5\n% a line of a program\n2. Nf3 $300 *",
+            r#"game 1 (? - ?): skipped text "% a line of a program", skipped text "$300""#,
+        ),
+        (
+            "[White \"A\"]\n[Round 3]\n\n1. e4 *",
+            r#"game 1 (A - ?): skipped text "[Round 3]""#,
+        ),
+        (
+            "[White \"A\" (GM)]\n[Black \"B\"]\n\n1. e4 *",
+            r#"game 1 (A - B): skipped text "(GM)""#,
+        ),
+        (
+            "[White \"A\"] strong\n[Black \"B\"] ; weak\n[Round \"1\"]\n\n1. e4 *",
+            r#"game 1 (A - B): skipped text "strong", skipped text "; weak""#,
+        ),
+        ("1. e4 e5 1/2", r#"game 1 (? - ?): skipped text "1/2""#),
+        (
+            "1. Ke3 {never closed",
+            "game 1 (? - ?): illegal move \"Ke3\" at White's move 1, 0 moves kept, \
+             comment is not closed, the rest of the file was read as its text",
+        ),
+        (
+            "1. e4 x e5 x Nf3 x Nf6 x Nc3 x Nc6 x Bc4 x *",
+            "game 1 (? - ?): skipped text \"x\", skipped text \"x\", skipped text \"x\", \
+             skipped text \"x\", skipped text \"x\", and 2 more",
+        ),
+        (
+            "% made by a program\n% on Monday\n1. e4 *",
+            "after game 0: text that is not part of a game",
+        ),
+    ] {
+        assert_eq!(problem_lines(source)?, [line], "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reads_a_tag_line_behind_a_game_on_the_same_line() -> io::Result<()> {
+    let source = "[White \"A\"]\n\n1. e4 * [White \"B\"]\n[Black \"C\"]\n\n1. Ke3 *";
+    assert_eq!(
+        problem_lines(source)?,
+        [r#"game 2 (B - C): illegal move "Ke3" at White's move 1, 0 moves kept"#]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_list_of_a_file_counts_games_with_text_that_was_left_out() -> io::Result<()> {
+    let path = target("list-left-out");
+    fs::write(
+        &path,
+        "1. e4 ; best\n*\n\n1. d4 *\n\n% note\n\n1. c4 Ke3 *\n",
+    )?;
+    let (rows, problems, _) = list_pgn_games(&path)?;
+    assert_eq!((rows.len(), problems), (3, 2));
+    fs::remove_file(path)
 }

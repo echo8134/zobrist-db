@@ -1,7 +1,8 @@
 //! Reads and writes PGN at the boundary of the game model.
 //!
 //! No game is dropped. A game that cannot be read completely keeps every move before its first
-//! problem, and the [`Problem`] travels next to it in an [`Entry::Game`].
+//! problem, and the [`Problem`] travels next to it in an [`Entry::Game`]. Text that the reader
+//! passes over travels there too, as [`LeftOut`].
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -21,7 +22,7 @@ use crate::rules::{
 
 mod scanner;
 
-use scanner::read_entries;
+use scanner::{Skipped, read_entries};
 
 const MARKED_TAG_LINE: &str = "\u{feff}[";
 /// Applies to a tag line in a file and to its written form, which takes up to twice the bytes.
@@ -29,6 +30,11 @@ const MARKED_TAG_LINE: &str = "\u{feff}[";
 const SUPPORTED_TAG_LINE_LENGTH: usize = 1 << 17;
 
 const MAX_COMMENT_LENGTH: usize = 1 << 20;
+
+const MAX_QUOTED_CHARACTERS: usize = 40;
+
+/// How many pieces of a game [`LeftOut`] names. It counts the rest.
+const MAX_NAMED_PIECES: usize = 5;
 
 /// Reads every game of a PGN byte source in file order and hands each entry to `each`.
 /// Streams, memory stays flat.
@@ -258,6 +264,8 @@ pub(super) fn validate_comment(comment: &str) -> Result<(), &'static str> {
 pub enum Entry {
     /// A game.
     Game {
+        /// The number of the game in the source, counting from 1.
+        number: u64,
         /// Every tag, and every move before the first problem.
         game: Box<Game>,
         /// The first problem, when the game could not be read completely.
@@ -265,18 +273,18 @@ pub enum Entry {
         /// Where the game stands in the source, as [`read_games`] counts it. `None` for a game
         /// with only tags and the game that follows it, which share one tag section.
         range: Option<Range<u64>>,
-        /// Whether the range holds text that the reader skipped without a problem: a comment
-        /// behind `;`, a line that starts with `%`, a tag line without quotes, or a word in the
-        /// moves that is not a move. Always `false` for a game without a range.
-        skips_text: bool,
+        /// What the game lacks besides, although its moves could be read on.
+        left_out: LeftOut,
     },
-    /// Text between two games that holds no tag, no move, no comment, and no result marker. It
-    /// is not a game.
+    /// Text between two games that holds no tag, no move, no comment, and no result marker, or
+    /// lines there that start with `%`. It is not a game.
     StrayText {
         /// The number of games before it.
         after_game: u64,
         /// Where the text stands in the source, as [`read_games`] counts it.
         range: Range<u64>,
+        /// Whether the text is lines that start with `%`, which PGN sets apart for other programs.
+        escaped: bool,
     },
 }
 
@@ -287,6 +295,46 @@ pub struct Problem {
     pub game_number: u64,
     /// What went wrong, and where.
     pub reason: Reason,
+}
+
+/// What the reader left out of a game apart from its first problem: a comment behind `;`, a line
+/// that starts with `%`, a tag line without quotes, a word in the moves that is not a move, or a
+/// comment that is still open behind the first problem. Whatever else follows that problem in the
+/// moves is not counted here. `Display` names the first five pieces and gives the number of the
+/// others.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    named: Vec<Reason>,
+    others: u64,
+}
+
+impl LeftOut {
+    /// Whether nothing was left out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.named.is_empty()
+    }
+
+    fn push(&mut self, reason: Reason) {
+        if self.named.len() < MAX_NAMED_PIECES {
+            self.named.push(reason);
+        } else {
+            self.others += 1;
+        }
+    }
+}
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, reason) in self.named.iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            write!(formatter, "{separator}{reason}")?;
+        }
+        if self.others > 0 {
+            write!(formatter, ", and {} more", self.others)?;
+        }
+        Ok(())
+    }
 }
 
 /// What went wrong in a game. `Display` gives the text that `zobrist pgn check` prints.
@@ -318,6 +366,8 @@ pub enum Reason {
     CommentTooLong,
     /// The game takes more memory than [`MAX_GAME_SIZE`]. It keeps what came before that.
     GameTooLong,
+    /// The reader passed over this text, of which it quotes no more than 40 characters.
+    SkippedText(String),
 }
 
 /// A move that failed, with its place in the game.
@@ -355,6 +405,7 @@ impl fmt::Display for Reason {
                 .write_str("comment is not closed, the rest of the file was read as its text"),
             Reason::CommentTooLong => formatter.write_str("comment is too long to read"),
             Reason::GameTooLong => formatter.write_str("game is too long to read whole"),
+            Reason::SkippedText(text) => write!(formatter, "skipped text \"{text}\""),
         }
     }
 }
@@ -379,6 +430,9 @@ struct Collector<F> {
     games: u64,
     phase: Phase,
     problem: Option<Problem>,
+    left_out: LeftOut,
+    /// Where the last skipped text ends in the source.
+    skipped_to: u64,
     result: Option<Outcome>,
     invalid_ending: bool,
     /// Whether the entry holds more than words that cannot be read, so that it is a game and not
@@ -390,12 +444,6 @@ struct Collector<F> {
     /// How many more moves the source may hold. `None` once it held one too many, and from
     /// then on no game grows.
     plies_left: Option<usize>,
-}
-
-/// End of the entry in the source, including text the scanner skipped.
-struct EntryEnd {
-    source_offset: u64,
-    skips_text: bool,
 }
 
 enum Phase {
@@ -424,6 +472,8 @@ impl<F: FnMut(Entry)> Collector<F> {
             games: 0,
             phase: Phase::default(),
             problem: None,
+            left_out: LeftOut::default(),
+            skipped_to: 0,
             result: None,
             invalid_ending: false,
             holds_more_than_words: false,
@@ -451,6 +501,33 @@ impl<F: FnMut(Entry)> Collector<F> {
         }
     }
 
+    fn skip_text(&mut self, skipped: &Skipped<'_>) {
+        // The report of a problem in the moves covers all of them that follow.
+        if matches!(self.phase, Phase::Moves(_)) && self.problem.is_some() {
+            return;
+        }
+        let continues = skipped.range.start <= self.skipped_to + 1;
+        self.skipped_to = skipped.range.end;
+        if continues && self.left_out.others > 0 {
+            return;
+        }
+        if continues && let Some(Reason::SkippedText(text)) = self.left_out.named.last_mut() {
+            let next = quoted(skipped.text);
+            *text = quoted(format!("{text} {next}").as_bytes());
+            return;
+        }
+        let text = quoted(skipped.text);
+        self.left_out.push(Reason::SkippedText(text));
+    }
+
+    fn stray_text(&mut self, range: Range<u64>, escaped: bool) {
+        (self.each)(Entry::StrayText {
+            after_game: self.games,
+            range,
+            escaped,
+        });
+    }
+
     /// Freezes a game that takes too much memory with what it holds.
     fn limit_size(&mut self) {
         if self
@@ -469,12 +546,16 @@ impl<F: FnMut(Entry)> Collector<F> {
         GameBuilder::new(tags, start)
     }
 
-    fn unclosed_comment(&mut self, end: EntryEnd) {
+    fn unclosed_comment(&mut self, end: u64) {
         let text = decode_utf8_or_latin1(&self.comment).trim().to_owned();
         if let Some(builder) = self.unfrozen_builder() {
             builder.comment(text);
         }
-        self.record_first_problem(Reason::UnclosedComment);
+        if self.problem.is_none() {
+            self.record_first_problem(Reason::UnclosedComment);
+        } else {
+            self.left_out.push(Reason::UnclosedComment);
+        }
         self.finish(Some(end));
     }
 
@@ -507,11 +588,8 @@ impl<F: FnMut(Entry)> Collector<F> {
         Ok(())
     }
 
-    fn finish(&mut self, end: Option<EntryEnd>) {
-        let (range, skips_text) = match (self.start.take(), end) {
-            (Some(start), Some(end)) => (Some(start..end.source_offset), end.skips_text),
-            _ => (None, false),
-        };
+    fn finish(&mut self, end: Option<u64>) {
+        let range = self.start.take().zip(end).map(|(start, end)| start..end);
         let builder = match mem::take(&mut self.phase) {
             Phase::Moves(builder) => *builder,
             Phase::Tags(tags, _) => self.start_moves(tags),
@@ -522,6 +600,7 @@ impl<F: FnMut(Entry)> Collector<F> {
             .unwrap_or(Outcome::Unknown);
         let game = builder.finish(result);
         let problem = self.problem.take();
+        let left_out = mem::take(&mut self.left_out);
         self.comment.clear();
         let holds_more_than_words = mem::take(&mut self.holds_more_than_words);
         let holds_nothing = marker.is_none()
@@ -530,23 +609,20 @@ impl<F: FnMut(Entry)> Collector<F> {
             })
             && game.tags().is_empty()
             && matches!(game.main_line(), MainLine::Empty { comments } if comments.is_empty());
-        let entry = match range {
+        match range {
             // An entry without a range has a tag, so it is never stray text.
-            Some(range) if holds_nothing => Entry::StrayText {
-                after_game: self.games,
-                range,
-            },
+            Some(range) if holds_nothing => self.stray_text(range, false),
             range => {
                 self.games += 1;
-                Entry::Game {
+                (self.each)(Entry::Game {
+                    number: self.games,
                     game: Box::new(game),
                     problem,
                     range,
-                    skips_text,
-                }
+                    left_out,
+                });
             }
-        };
-        (self.each)(entry);
+        }
     }
 
     fn add_tag(&mut self, tag: Tag) {
@@ -719,6 +795,33 @@ fn as_meant(written: WrittenMove, position: &ChessPosition) -> WrittenMove {
             ..parts
         }),
     }
+}
+
+/// The start of a text for a report. A control character could change the report itself.
+fn quoted(bytes: &[u8]) -> String {
+    let text = match str::from_utf8(bytes) {
+        // The scanner can cut a letter in two.
+        Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => {
+            String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
+        }
+        _ => decode_utf8_or_latin1(bytes),
+    };
+    let text = text.trim_matches([' ', '\t', '\r', '\n']);
+    let mut quoted: String = text
+        .chars()
+        .take(MAX_QUOTED_CHARACTERS)
+        .map(|character| {
+            if character.is_control() {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                character
+            }
+        })
+        .collect();
+    if text.chars().nth(MAX_QUOTED_CHARACTERS).is_some() {
+        quoted.push('…');
+    }
+    quoted
 }
 
 fn decode_utf8_or_latin1(bytes: &[u8]) -> String {

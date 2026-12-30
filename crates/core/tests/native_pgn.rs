@@ -11,6 +11,15 @@ fn read(source: &[u8]) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// What the reader left out of each game, as a report names it.
+fn left_out(entries: &[Entry]) -> Vec<String> {
+    let text = |entry: &Entry| match entry {
+        Entry::Game { left_out, .. } => Some(left_out.to_string()),
+        Entry::StrayText { .. } => None,
+    };
+    entries.iter().filter_map(text).collect()
+}
+
 #[test]
 fn preserves_escaped_backslashes_before_a_quote() {
     let source = br#"[Event "a\\\"b"] 1. e4 *"#;
@@ -41,9 +50,10 @@ fn rejects_an_open_comment_inside_a_discarded_variation() {
 fn reads_castling_with_check_without_skipping_text() {
     let entries = read(b"[FEN \"5k2/8/8/8/8/8/8/4K2R w K - 0 1\"] 1. 0-0+ *").unwrap();
     assert!(matches!(entries.as_slice(),
-        [Entry::Game { game, problem: None, skips_text: false, .. }]
+        [Entry::Game { game, problem: None, .. }]
         if game.steps().count() == 1
     ));
+    assert_eq!(left_out(&entries), [""]);
 }
 
 #[test]
@@ -97,14 +107,15 @@ fn hands_out_a_complete_game_before_a_source_failure_in_the_next_one() {
 }
 
 #[test]
-fn does_not_treat_a_partial_draw_as_skipped_text_or_a_complete_result() {
+fn reports_a_partial_draw_and_does_not_take_it_as_a_complete_result() {
     let source = b"1. e4 e5 *\n\n[Event \"Second\"]\n1. Nf3 Nf6 1/2-1";
     let entries = read(source).unwrap();
     assert!(matches!(entries.as_slice(),
-        [_, Entry::Game { game, problem: None, skips_text: false, .. }]
+        [_, Entry::Game { game, problem: None, .. }]
         if game.result() == Outcome::Unknown && game.steps().count() == 2
     ));
     assert!(pgn::read_complete_games(&source[..], |_| {}).is_err());
+    assert_eq!(left_out(&entries), ["", "skipped text \"1/2-1\""]);
 }
 
 #[test]
@@ -118,9 +129,10 @@ fn reads_long_castling_with_unicode_dashes() {
 fn skips_a_broken_symbol_as_a_whole_word() {
     let entries = read(b"1. e4 $12e5 *").unwrap();
     assert!(matches!(entries.as_slice(),
-        [Entry::Game { game, problem: None, skips_text: true, .. }]
+        [Entry::Game { game, problem: None, .. }]
         if game.steps().count() == 1
     ));
+    assert_eq!(left_out(&entries), ["skipped text \"$12e5\""]);
 }
 
 #[test]
@@ -136,9 +148,10 @@ fn reports_a_drop_with_check_as_illegal() {
 fn a_tag_closed_by_a_newline_leaves_a_bracket_on_the_next_line_as_text() {
     let entries = read(b"[Event \"A\n]\n[White \"B\"]\n\n1. e4 *").unwrap();
     assert!(matches!(entries.as_slice(),
-        [Entry::Game { skips_text: true, .. }, Entry::Game { game, skips_text: false, .. }]
+        [Entry::Game { .. }, Entry::Game { game, .. }]
         if game.tag("White") == Some("B")
     ));
+    assert_eq!(left_out(&entries), ["skipped text \"]\"", ""]);
 }
 
 #[test]
@@ -155,9 +168,10 @@ fn keeps_a_symbol_with_many_leading_zeroes_across_buffer_refills() {
     pgn::read_games(SingleBytes(source), |entry| entries.push(entry)).unwrap();
     assert_eq!(entries, read(source).unwrap());
     assert!(matches!(entries.as_slice(),
-        [Entry::Game { game, problem: None, skips_text: false, .. }]
+        [Entry::Game { game, problem: None, .. }]
         if game.steps().next().unwrap().node().annotation_symbols() == [AnnotationSymbol(1)]
     ));
+    assert_eq!(left_out(&entries), [""]);
 }
 
 #[test]
@@ -183,8 +197,12 @@ fn does_not_take_a_result_out_of_a_broken_word_or_number() {
 fn form_feed_is_part_of_the_source_range() {
     let entries = read(b"\x0c e4 * \x0c").unwrap();
     assert!(matches!(entries.as_slice(),
-        [Entry::Game { range: Some(range), skips_text: true, .. }] if *range == (0..8)
+        [Entry::Game { range: Some(range), .. }] if *range == (0..8)
     ));
+    assert_eq!(
+        left_out(&entries),
+        ["skipped text \"\u{fffd}\", skipped text \"\u{fffd}\""]
+    );
 }
 
 #[test]
@@ -206,31 +224,32 @@ fn a_leading_zero_does_not_hide_a_result() {
 fn a_broken_tag_name_can_end_with_a_bracket_on_the_next_line() {
     let entries = read(b"[Event A\n  ]\n[White \"B\"] *").unwrap();
     assert!(matches!(entries.as_slice(),
-        [Entry::Game { game, skips_text: true, .. }] if game.tag("White") == Some("B")
+        [Entry::Game { game, .. }] if game.tag("White") == Some("B")
     ));
+    assert_eq!(left_out(&entries), ["skipped text \"[Event A\""]);
 }
 
 #[test]
-fn ignores_percent_lines_between_tags_even_after_a_missing_quote() {
+fn skips_percent_lines_between_tags_even_after_a_missing_quote() {
     for source in [
         "[Event \"A\n%ignore\n[White \"B\"] *",
         "[Event \"A\"]\n  %ignore\n[White \"B\"] *",
     ] {
         let entries = read(source.as_bytes()).unwrap();
         assert!(matches!(entries.as_slice(),
-            [Entry::Game { game, skips_text: true, .. }]
+            [Entry::Game { game, .. }]
                 if game.tag("Event") == Some("A") && game.tag("White") == Some("B")
         ));
+        assert_eq!(left_out(&entries), ["skipped text \"%ignore\""]);
     }
 }
 
 #[test]
-fn an_unterminated_tag_ends_the_preceding_skipped_text() {
+fn an_unterminated_tag_does_not_hide_the_text_skipped_before_it() {
     let entries = read(b"[Event \"A\"]\n%ignore\n[White \"B").unwrap();
     assert!(matches!(
         entries.as_slice(),
         [Entry::Game {
-            skips_text: false,
             problem: Some(Problem {
                 reason: Reason::UnreadableTagLine,
                 ..
@@ -238,6 +257,7 @@ fn an_unterminated_tag_ends_the_preceding_skipped_text() {
             ..
         }]
     ));
+    assert_eq!(left_out(&entries), ["skipped text \"%ignore\""]);
 }
 
 #[test]
@@ -287,8 +307,9 @@ fn a_lowercase_b_right_after_a_square_is_a_file() {
 fn a_second_bracket_after_an_unquoted_tag_stays_in_the_tag_section() {
     let entries = read(b"[Event A]]\n[White \"B\"] *").unwrap();
     assert!(matches!(entries.as_slice(),
-        [Entry::Game { game, skips_text: true, .. }] if game.tag("White") == Some("B")
+        [Entry::Game { game, .. }] if game.tag("White") == Some("B")
     ));
+    assert_eq!(left_out(&entries), ["skipped text \"[Event A]\""]);
 }
 
 #[test]
@@ -304,35 +325,24 @@ fn a_mark_before_a_tag_acts_as_a_line_break_even_inside_text() {
 }
 
 #[test]
-fn the_half_point_of_a_damaged_score_does_not_count_as_skipped_text() {
-    for word in ["71/2-1/2", "1/2-91/2"] {
+fn reports_a_damaged_score_as_a_whole() {
+    for word in [
+        "71/2-1/2", "1/2-91/2", "11/2-/2", "21/2-1/", "10-0", "1/2", "1-",
+    ] {
         let source = format!("1. e4 {word}");
         let entries = read(source.as_bytes()).unwrap();
         assert!(
             matches!(entries.as_slice(),
-                [Entry::Game { game, skips_text: false, .. }] if game.result() == Outcome::Unknown
+                [Entry::Game { game, .. }] if game.result() == Outcome::Unknown
             ),
             "{word}"
         );
+        assert_eq!(left_out(&entries), [format!("skipped text \"{word}\"")]);
     }
 }
 
 #[test]
-fn marks_a_stray_slash_in_a_broken_score() {
-    for word in ["11/2-/2", "21/2-1/"] {
-        let source = format!("1. e4 {word}");
-        let entries = read(source.as_bytes()).unwrap();
-        assert!(
-            matches!(entries.as_slice(),
-                [Entry::Game { game, skips_text: true, .. }] if game.result() == Outcome::Unknown
-            ),
-            "{word}"
-        );
-    }
-}
-
-#[test]
-fn preserves_the_skipped_mark_for_mate_and_long_castling_in_digits() {
+fn reads_the_mark_for_check_or_mate_behind_castling_in_digits() {
     for word in ["0-0#", "0-0-0+", "0-0-0#"] {
         let source = format!("1. {word} *");
         let entries = read(source.as_bytes()).unwrap();
@@ -340,7 +350,6 @@ fn preserves_the_skipped_mark_for_mate_and_long_castling_in_digits() {
             matches!(
                 entries.as_slice(),
                 [Entry::Game {
-                    skips_text: true,
                     problem: Some(Problem {
                         reason: Reason::IllegalMove(_),
                         ..
@@ -350,6 +359,7 @@ fn preserves_the_skipped_mark_for_mate_and_long_castling_in_digits() {
             ),
             "{word}"
         );
+        assert_eq!(left_out(&entries), [""], "{word}");
     }
 }
 

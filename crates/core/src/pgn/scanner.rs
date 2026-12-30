@@ -2,9 +2,10 @@
 //! a game and its place in the source.
 
 use std::io::{self, Read};
+use std::ops::Range;
 
 use super::{
-    Collector, Entry, EntryEnd, Input, MARKED_TAG_LINE, MoveWord, Reason,
+    Collector, Entry, Input, MARKED_TAG_LINE, MAX_QUOTED_CHARACTERS, MoveWord, Reason,
     SUPPORTED_TAG_LINE_LENGTH, decode_utf8_or_latin1, written_tag_length,
 };
 use crate::game::{AnnotationSymbol, Outcome, Tag};
@@ -18,15 +19,25 @@ pub(super) fn read_entries(
 ) -> io::Result<()> {
     let mut scanner = Scanner::new(source);
     let mut collector = Collector::new(each, max_plies);
-    while let Some(start) = scanner.start()? {
+    loop {
+        let start = scanner.start();
+        if let Some(range) = scanner.escaped_lines.take()
+            && matches!(input, Input::File)
+        {
+            collector.stray_text(range, true);
+        }
+        let Some(start) = start? else {
+            return Ok(());
+        };
         collector.start = Some(start);
         while let Some(tag) = scanner.tag()? {
             match tag {
-                Ok(tag) => collector.add_tag(tag),
-                Err(()) if matches!(input, Input::File) => {
+                TagToken::Tag(tag) => collector.add_tag(tag),
+                TagToken::Skipped(skipped) => collector.skip_text(&skipped),
+                TagToken::Unreadable if matches!(input, Input::File) => {
                     collector.record_first_problem(Reason::UnreadableTagLine);
                 }
-                Err(()) => {
+                TagToken::Unreadable => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unterminated tag",
@@ -68,6 +79,7 @@ pub(super) fn read_entries(
                     }
                 }
                 _ if skipped != 0 => {}
+                Token::Skipped(text) => collector.skip_text(&text),
                 Token::Result(outcome) => {
                     collector.set_result(outcome);
                 }
@@ -99,7 +111,19 @@ pub(super) fn read_entries(
             }
         }
     }
-    Ok(())
+}
+
+/// Text that the scanner passed over, with its range in the source.
+pub(super) struct Skipped<'a> {
+    /// As much of the text as a report can quote.
+    pub(super) text: &'a [u8],
+    pub(super) range: Range<u64>,
+}
+
+enum TagToken<'a> {
+    Tag(Tag),
+    Unreadable,
+    Skipped(Skipped<'a>),
 }
 
 enum Token<'a> {
@@ -110,14 +134,18 @@ enum Token<'a> {
     CommentBreak,
     Open,
     Close,
-    End(EntryEnd),
-    UnclosedComment(EntryEnd),
+    Skipped(Skipped<'a>),
+    /// The end of the entry in the source.
+    End(u64),
+    UnclosedComment(u64),
 }
 
 /// A move fits in 32 bytes. Look a little farther for a promotion like a8(Q) or a result
 /// glued to the move. Only tags can require a larger buffer.
 const WORD_LIMIT: usize = 32;
 const LOOKAHEAD: usize = WORD_LIMIT + "1/2—1/2".len();
+/// More than a report quotes, so that it knows when it cuts a text off.
+const QUOTED_BYTES: usize = 4 * (MAX_QUOTED_CHARACTERS + 1);
 const BOM: &[u8] = "\u{feff}".as_bytes();
 
 struct Scanner<R> {
@@ -129,8 +157,22 @@ struct Scanner<R> {
     failure: Option<io::Error>,
     offset: u64,
     last_non_space: u64,
-    skips_text: bool,
     in_comment: bool,
+    /// The start of the text that the scanner passes over, up to `QUOTED_BYTES`.
+    skipped: Vec<u8>,
+    skipped_from: u64,
+    /// Lines behind `%` in front of the entry.
+    escaped_lines: Option<Range<u64>>,
+    line: Line,
+}
+
+/// What stands earlier on the line in the tag section.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    NoTag,
+    /// A tag whose bracket is still missing.
+    OpenTag,
+    Tag,
 }
 
 impl<R: Read> Scanner<R> {
@@ -144,11 +186,16 @@ impl<R: Read> Scanner<R> {
             failure: None,
             offset: 0,
             last_non_space: 0,
-            skips_text: false,
             in_comment: false,
+            skipped: Vec::new(),
+            skipped_from: 0,
+            escaped_lines: None,
+            line: Line::NoTag,
         }
     }
 
+    /// The next bytes, no more than needed. What else the buffer holds depends on how the
+    /// source hands out its bytes and must not change what is read.
     fn peek(&mut self, needed: usize) -> io::Result<&[u8]> {
         if self.end - self.first < needed && !self.eof {
             if self.first != 0 {
@@ -182,7 +229,7 @@ impl<R: Read> Scanner<R> {
         {
             return Err(error);
         }
-        Ok(&self.buffer[self.first..self.end])
+        Ok(&self.buffer[self.first..self.end.min(self.first + needed)])
     }
 
     fn take(&mut self, length: usize) -> &[u8] {
@@ -195,33 +242,79 @@ impl<R: Read> Scanner<R> {
         bytes
     }
 
-    fn skip_until(&mut self, delimiter: fn(u8) -> bool) -> io::Result<()> {
+    /// How many bytes in the buffer come before the delimiter or a marked tag line.
+    fn length_until(&mut self, delimiter: fn(u8) -> bool) -> io::Result<usize> {
+        let bytes = self.peek(MARKED_TAG_LINE.len())?;
+        if bytes.is_empty() || delimiter(bytes[0]) || bytes.starts_with(MARKED_TAG_LINE.as_bytes())
+        {
+            return Ok(0);
+        }
+        let bytes = &self.buffer[self.first..self.end];
+        Ok(bytes[1..]
+            .iter()
+            .position(|byte| delimiter(*byte) || *byte == BOM[0])
+            .map_or(bytes.len(), |index| index + 1))
+    }
+
+    fn take_until(&mut self, delimiter: fn(u8) -> bool) -> io::Result<()> {
         loop {
-            let bytes = self.peek(MARKED_TAG_LINE.len())?;
-            if bytes.is_empty()
-                || delimiter(bytes[0])
-                || bytes.starts_with(MARKED_TAG_LINE.as_bytes())
-            {
-                return Ok(());
+            match self.length_until(delimiter)? {
+                0 => return Ok(()),
+                length => self.take(length),
+            };
+        }
+    }
+
+    /// Starts a new stretch of text that the reader leaves out.
+    fn skip(&mut self, length: usize) {
+        self.skipped.clear();
+        self.skipped_from = self.offset;
+        self.skip_more(length);
+    }
+
+    fn skip_more(&mut self, length: usize) {
+        let quoted = length.min(QUOTED_BYTES - self.skipped.len());
+        let bytes = &self.buffer[self.first..self.first + quoted];
+        self.skipped.extend_from_slice(bytes);
+        self.take(length);
+    }
+
+    fn skip_more_until(&mut self, delimiter: fn(u8) -> bool) -> io::Result<()> {
+        loop {
+            match self.length_until(delimiter)? {
+                0 => return Ok(()),
+                length => self.skip_more(length),
             }
-            let length = bytes[1..]
-                .iter()
-                .position(|byte| delimiter(*byte) || *byte == BOM[0])
-                .map_or(bytes.len(), |index| index + 1);
-            self.take(length);
+        }
+    }
+
+    fn skip_line(&mut self) -> io::Result<()> {
+        self.skip(0);
+        self.skip_more_until(|byte| byte == b'\n')
+    }
+
+    fn skipped(&self) -> Skipped<'_> {
+        Skipped {
+            text: &self.skipped,
+            range: self.skipped_from..self.last_non_space,
         }
     }
 
     fn start(&mut self) -> io::Result<Option<u64>> {
-        self.skips_text = false;
+        self.line = Line::NoTag;
         loop {
             let bytes = self.peek(BOM.len())?;
             match bytes.first() {
                 None => return Ok(None),
                 Some(byte) if is_space(*byte) => {
-                    self.skip_until(|byte| !is_space(byte))?;
+                    self.take_until(|byte| !is_space(byte))?;
                 }
-                Some(b'%') => self.skip_until(|byte| byte == b'\n')?,
+                Some(b'%') => {
+                    let start = self.offset;
+                    self.take_until(|byte| byte == b'\n')?;
+                    let lines = self.escaped_lines.get_or_insert(start..start);
+                    lines.end = self.last_non_space;
+                }
                 Some(_) if bytes.starts_with(BOM) => {
                     self.take(BOM.len());
                 }
@@ -230,28 +323,37 @@ impl<R: Read> Scanner<R> {
         }
     }
 
-    fn entry_end(&self) -> EntryEnd {
-        EntryEnd {
-            source_offset: self.last_non_space,
-            skips_text: self.skips_text,
-        }
-    }
-
     /// The tag section may itself contain blank lines. Only the first move-text token
-    /// leaves it. A damaged tag line is consumed without swallowing the next tag.
-    fn tag(&mut self) -> io::Result<Option<Result<Tag, ()>>> {
+    /// leaves it, but not a word that cannot be read on the line of a tag. A damaged tag line
+    /// is consumed without swallowing the next tag.
+    fn tag(&mut self) -> io::Result<Option<TagToken<'_>>> {
+        if self.line == Line::OpenTag {
+            self.line = Line::Tag;
+            if let Some(length) = self.length_until_bracket()? {
+                self.skip(length);
+                self.take(1);
+                return Ok(Some(TagToken::Skipped(self.skipped())));
+            }
+        }
         let mut line_start = false;
-        'tags: loop {
+        loop {
+            let behind_tag = self.line == Line::Tag;
             let bytes = self.peek(MARKED_TAG_LINE.len())?;
             match bytes {
                 [b'[', ..] => {}
                 [b'%', ..] if line_start => {
-                    self.skips_text = true;
-                    self.skip_until(|byte| byte == b'\n')?;
-                    continue;
+                    self.skip_line()?;
+                    return Ok(Some(TagToken::Skipped(self.skipped())));
+                }
+                [b';', ..] if behind_tag => {
+                    self.skip_line()?;
+                    return Ok(Some(TagToken::Skipped(self.skipped())));
                 }
                 [byte, ..] if is_space(*byte) => {
-                    line_start |= *byte == b'\n';
+                    if *byte == b'\n' {
+                        line_start = true;
+                        self.line = Line::NoTag;
+                    }
                     self.take(1);
                     continue;
                 }
@@ -259,9 +361,15 @@ impl<R: Read> Scanner<R> {
                     self.take(BOM.len());
                     continue;
                 }
+                _ if behind_tag => {
+                    let Some(length) = unreadable_word(self.peek(LOOKAHEAD)?) else {
+                        return Ok(None);
+                    };
+                    self.skip_word(length)?;
+                    return Ok(Some(TagToken::Skipped(self.skipped())));
+                }
                 _ => return Ok(None),
             }
-            line_start = false;
             let mut index = 1;
             let mut quote = None;
             let mut escaped = false;
@@ -276,10 +384,13 @@ impl<R: Read> Scanner<R> {
                 let byte = if marked { b'\n' } else { byte };
                 match (quote, byte) {
                     (None, b'\n' | b']') => {
-                        self.skips_text = true;
-                        self.take(index + usize::from(!marked));
+                        self.skip(index + usize::from(byte == b']'));
+                        if byte == b'\n' && !marked {
+                            self.take(1);
+                        }
                         self.tag_bracket()?;
-                        continue 'tags;
+                        self.line = if byte == b']' { Line::Tag } else { Line::NoTag };
+                        return Ok(Some(TagToken::Skipped(self.skipped())));
                     }
                     (None, b'"') => quote = Some(index),
                     (Some(_), _) if escaped => escaped = false,
@@ -291,41 +402,61 @@ impl<R: Read> Scanner<R> {
                             value: tag_value(&line[open + 1..index]),
                         };
                         if byte == b'"' {
-                            self.tag_bracket()?;
+                            self.line = if self.tag_bracket()? {
+                                Line::Tag
+                            } else {
+                                Line::OpenTag
+                            };
                         }
                         let fits =
                             written_tag_length(&tag.name, &tag.value) <= SUPPORTED_TAG_LINE_LENGTH;
-                        return Ok(Some(if fits { Ok(tag) } else { Err(()) }));
+                        return Ok(Some(if fits {
+                            TagToken::Tag(tag)
+                        } else {
+                            TagToken::Unreadable
+                        }));
                     }
                     _ => {}
                 }
                 index += 1;
             }
-            // Recovery starts a new stretch of source text for the same game.
-            self.skips_text = false;
             self.take(index);
-            self.skip_until(|byte| byte == b'\n')?;
-            return Ok(Some(Err(())));
+            self.take_until(|byte| byte == b'\n')?;
+            return Ok(Some(TagToken::Unreadable));
         }
     }
 
-    fn tag_bracket(&mut self) -> io::Result<()> {
-        self.skip_until(|byte| !matches!(byte, b' ' | b'\t' | b'\r'))?;
-        if self.peek(1)?.starts_with(b"]") {
+    fn tag_bracket(&mut self) -> io::Result<bool> {
+        self.take_until(|byte| !matches!(byte, b' ' | b'\t' | b'\r'))?;
+        let closed = self.peek(1)?.starts_with(b"]");
+        if closed {
             self.take(1);
         }
-        Ok(())
+        Ok(closed)
+    }
+
+    /// Looks for the bracket that ends the text behind the value of a tag. Without one on the
+    /// line the text can be the moves of the game.
+    fn length_until_bracket(&mut self) -> io::Result<Option<usize>> {
+        for index in 0..SUPPORTED_TAG_LINE_LENGTH {
+            match self.peek(index + 1)?.get(index) {
+                Some(b']') => return Ok(Some(index)),
+                None | Some(b'\n' | b'[' | b'{') => return Ok(None),
+                Some(_) => {}
+            }
+        }
+        Ok(None)
     }
 
     /// The digits after $ need not fit in the lookahead if they start with zeroes.
     fn symbol_number(&mut self) -> io::Result<Option<AnnotationSymbol>> {
-        self.take(1);
+        self.skip(1);
         let mut number = Some(0_u8);
         let mut started = false;
         while let [digit @ b'0'..=b'9', ..] = self.peek(1)? {
             started = true;
             number = number.and_then(|number| number.checked_mul(10)?.checked_add(digit - b'0'));
-            self.take(1);
+            self.skip_more(1);
         }
         let rest = self.peek(MARKED_TAG_LINE.len())?;
         if started
@@ -334,101 +465,137 @@ impl<R: Read> Scanner<R> {
         {
             return Ok(number.map(AnnotationSymbol));
         }
-        self.skip_until(ends_word)?;
+        self.skip_more_until(ends_word)?;
         Ok(None)
     }
 
     /// The end of a word like Qh4#0-1 is a result only when the prefix names a move.
-    /// A number like 71/2-1/2 is one damaged word, not a result after a move number.
-    fn skip_non_move(&mut self, length: usize) -> io::Result<()> {
-        // A leading zero or an incomplete 1- leaves the following score intact.
-        if matches!(self.take(length), b"0" | b"0-" | b"1-") {
-            return Ok(());
-        }
+    fn skip_word(&mut self, length: usize) -> io::Result<()> {
+        self.skip(length);
         let rest = &self.buffer[self.first..self.end];
         if length > WORD_LIMIT || (!rest.starts_with(b"*") && result(rest).is_some()) {
-            self.skip_until(ends_word)?;
+            self.skip_more_until(ends_word)?;
         }
         Ok(())
     }
 
-    /// The last digit of a multi-digit move number cannot start a second token.
-    /// In particular, 10-0 is not castling and 71/2-1/2 is not a draw.
-    fn move_number(&mut self) -> io::Result<()> {
-        self.take(1);
-        while matches!(self.peek(2)?, [_, b'0'..=b'9', ..]) {
-            self.take(1);
-        }
-        let bytes = self.peek(LOOKAHEAD)?;
-        let rest = match bytes {
-            [b'1', b'/', b'2', rest @ ..] => rest,
-            [b'0' | b'1', rest @ ..] if after_dash(rest).is_some() => rest,
+    /// Passes a move number of one digit or a damaged score, and tells whether it left out text.
+    /// A number like 71/2-1/2 is one damaged word, not a result after a move number.
+    fn short_number(&mut self, length: usize) -> io::Result<bool> {
+        let bytes = &self.buffer[self.first..self.end];
+        let (number, rest) = bytes.split_at(length);
+        match number {
+            // A leading zero leaves the following score intact.
+            b"0" => {}
+            [b'0'..=b'9'] if result(rest).is_none() || rest.starts_with(b"*") => {}
+            // The dash can join a number to its move.
+            b"0-" | b"1-" if rest.first().is_some_and(|byte| !ends_word(*byte)) => {}
+            b"0-" | b"1-" => {
+                self.skip(length);
+                return Ok(true);
+            }
+            [b'0'..=b'9'] => {
+                self.skip(length);
+                self.skip_more_until(ends_word)?;
+                return Ok(true);
+            }
             _ => {
-                self.take(1);
-                return Ok(());
-            }
-        };
-        let suffix = after_dash(rest).unwrap_or(rest);
-        let length = bytes.len() - suffix.len();
-        self.take(length);
-        // A broken score still reports any unrecognised text after its numbers.
-        loop {
-            let tail = self.peek(LOOKAHEAD)?;
-            match tail {
-                [b'1', b'/', b'2', ..] => {
-                    self.take(3);
+                self.skip_word(length)?;
+                let rest = self.peek(LOOKAHEAD)?;
+                let digits = rest
+                    .iter()
+                    .take_while(|byte| matches!(byte, b'0'..=b'9' | b'/'))
+                    .count();
+                if rest.get(digits).is_none_or(|byte| ends_word(*byte)) {
+                    self.skip_more_until(ends_word)?;
                 }
-                [b'0'..=b'9', ..] => {
-                    self.take(1);
-                }
-                [] => return Ok(()),
-                [byte, ..] if ends_word(*byte) => return Ok(()),
-                _ => {
-                    let (length, word) = move_word(tail);
-                    self.skips_text |=
-                        word.is_none() && !matches!(&tail[..length], b"e" | b"p" | b"ep");
-                    return self.skip_until(ends_word);
-                }
+                return Ok(true);
             }
         }
+        self.take(length);
+        Ok(false)
+    }
+
+    /// Passes a move number of several digits, and tells whether it left out text. The last
+    /// digit cannot start a second token. In particular, 10-0 is not castling and 71/2-1/2 is
+    /// not a draw.
+    fn long_number(&mut self) -> io::Result<bool> {
+        let mut length = 2;
+        while length <= WORD_LIMIT
+            && self
+                .peek(length + 1)?
+                .get(length)
+                .is_some_and(u8::is_ascii_digit)
+        {
+            length += 1;
+        }
+        let damaged = match &self.peek(length + LOOKAHEAD)?[length - 1..] {
+            _ if length > WORD_LIMIT => true,
+            [b'1', b'/', b'2', ..] => true,
+            [b'0' | b'1', rest @ ..] => after_dash(rest).is_some(),
+            _ => false,
+        };
+        if damaged {
+            self.skip(length);
+            self.skip_more_until(ends_word)?;
+        } else {
+            self.take(length);
+        }
+        Ok(damaged)
+    }
+
+    fn comment(&mut self) -> io::Result<Token<'_>> {
+        let bytes = self.peek(MARKED_TAG_LINE.len())?;
+        if bytes.is_empty() {
+            self.in_comment = false;
+            return Ok(Token::UnclosedComment(self.last_non_space));
+        }
+        if bytes.starts_with(MARKED_TAG_LINE.as_bytes()) {
+            self.take(BOM.len());
+            return Ok(Token::CommentBreak);
+        }
+        let length = bytes
+            .iter()
+            .enumerate()
+            .position(|(index, byte)| *byte == b'}' || (index > 0 && *byte == BOM[0]))
+            .unwrap_or(bytes.len());
+        if bytes.get(length) == Some(&b'}') {
+            self.in_comment = false;
+            return Ok(Token::Comment(&self.take(length + 1)[..length], true));
+        }
+        Ok(Token::Comment(self.take(length), false))
     }
 
     fn next(&mut self) -> io::Result<Token<'_>> {
         loop {
             if self.in_comment {
-                let bytes = self.peek(MARKED_TAG_LINE.len())?;
-                if bytes.is_empty() {
-                    self.in_comment = false;
-                    return Ok(Token::UnclosedComment(self.entry_end()));
-                }
-                if bytes.starts_with(MARKED_TAG_LINE.as_bytes()) {
-                    self.take(BOM.len());
-                    return Ok(Token::CommentBreak);
-                }
-                let length = bytes
-                    .iter()
-                    .enumerate()
-                    .position(|(index, byte)| *byte == b'}' || (index > 0 && *byte == BOM[0]))
-                    .unwrap_or(bytes.len());
-                if bytes.get(length) == Some(&b'}') {
-                    self.in_comment = false;
-                    return Ok(Token::Comment(&self.take(length + 1)[..length], true));
-                }
-                return Ok(Token::Comment(self.take(length), false));
+                return self.comment();
             }
             let bytes = self.peek(LOOKAHEAD)?;
             match bytes {
                 [] | [b'\n', b'\n' | b'[', ..] | [b'\n', b'\r', b'\n', ..] => {
-                    return Ok(Token::End(self.entry_end()));
+                    return Ok(Token::End(self.last_non_space));
                 }
                 _ if bytes.starts_with(MARKED_TAG_LINE.as_bytes()) => {
-                    return Ok(Token::End(self.entry_end()));
+                    return Ok(Token::End(self.last_non_space));
                 }
-                [b'1'..=b'9', b'0'..=b'9', ..] => self.move_number()?,
-                [b';', ..] | [b'\n', b'%', ..] => {
-                    self.skips_text = true;
+                [b'1'..=b'9', b'0'..=b'9', ..] => {
+                    if self.long_number()? {
+                        return Ok(Token::Skipped(self.skipped()));
+                    }
+                }
+                [b';', ..] => {
+                    self.skip_line()?;
+                    return Ok(Token::Skipped(self.skipped()));
+                }
+                [b'\n', b'%', ..] => {
                     self.take(1);
-                    self.skip_until(|byte| byte == b'\n')?;
+                    self.skip_line()?;
+                    return Ok(Token::Skipped(self.skipped()));
+                }
+                // A game can follow without a line break.
+                [b'[', ..] if starts_tag(bytes) => {
+                    return Ok(Token::End(self.last_non_space));
                 }
                 [b'{', ..] => {
                     self.take(1);
@@ -459,7 +626,7 @@ impl<R: Read> Scanner<R> {
                     if let Some(symbol) = self.symbol_number()? {
                         return Ok(Token::Symbol(symbol));
                     }
-                    self.skips_text = true;
+                    return Ok(Token::Skipped(self.skipped()));
                 }
                 [b' ' | b'\t' | b'\r' | b'\n' | b'.', ..] => {
                     self.take(1);
@@ -471,26 +638,25 @@ impl<R: Read> Scanner<R> {
                     }
                     if let Some((length, castling)) = number_or_castling(bytes) {
                         if let Some(wing) = castling {
-                            // Digit castling historically marked the suffix as skipped
-                            // text. Only short castling with check drops that mark.
-                            let suffix = bytes[length - 1];
-                            self.skips_text |=
-                                suffix == b'#' || (suffix == b'+' && wing == Wing::QueenSide);
                             return Ok(Token::Move(
                                 MoveWord::Written(WrittenMove::Castling(wing)),
                                 self.take(length),
                             ));
                         }
-                        self.skip_non_move(length)?;
+                        if self.short_number(length)? {
+                            return Ok(Token::Skipped(self.skipped()));
+                        }
                         continue;
                     }
                     let (length, word) = move_word(bytes);
-                    let silent = matches!(&bytes[..length], b"e" | b"p" | b"ep");
                     if let Some(word) = word {
                         return Ok(Token::Move(word, self.take(length)));
                     }
-                    self.skips_text |= !silent;
-                    self.skip_non_move(length)?;
+                    let en_passant = is_en_passant(&bytes[..length]);
+                    self.skip_word(length)?;
+                    if !en_passant {
+                        return Ok(Token::Skipped(self.skipped()));
+                    }
                 }
             }
         }
@@ -513,6 +679,26 @@ fn tag_value(value: &[u8]) -> String {
         }
     }
     decode_utf8_or_latin1(&decoded)
+}
+
+fn starts_tag(bytes: &[u8]) -> bool {
+    let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let name = bytes[1..].iter().take_while(|byte| is_name(byte)).count();
+    name > 0 && bytes[1 + name..].trim_ascii_start().starts_with(b"\"")
+}
+
+/// The parts of `e.p.` behind a capture.
+fn is_en_passant(word: &[u8]) -> bool {
+    matches!(word, b"e" | b"p" | b"ep")
+}
+
+/// The length of the first word if nothing in the moves of a game starts like it.
+fn unreadable_word(bytes: &[u8]) -> Option<usize> {
+    if bytes.first().is_none_or(|byte| ends_word(*byte)) || number_or_castling(bytes).is_some() {
+        return None;
+    }
+    let (length, word) = move_word(bytes);
+    (word.is_none() && !is_en_passant(&bytes[..length])).then_some(length)
 }
 
 fn is_space(byte: u8) -> bool {
