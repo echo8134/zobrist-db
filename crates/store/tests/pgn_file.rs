@@ -221,7 +221,6 @@ fn a_game_that_cannot_be_written_leaves_the_target_intact() -> io::Result<()> {
     fs::remove_file(path)
 }
 
-#[cfg(unix)]
 #[test]
 fn a_change_by_another_program_during_an_append_stays_in_the_file() -> io::Result<()> {
     let root = target("change-during-append");
@@ -274,6 +273,7 @@ fn a_file_created_or_deleted_during_an_append_stays_so() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+#[cfg(unix)]
 #[test]
 fn adding_through_a_symbolic_link_preserves_it_and_updates_its_destination() -> io::Result<()> {
     let directory = target("symbolic-link");
