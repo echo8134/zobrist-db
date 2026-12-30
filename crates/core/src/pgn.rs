@@ -298,11 +298,11 @@ pub struct Problem {
     pub reason: Reason,
 }
 
-/// What the reader left out of a game apart from its first problem: a comment behind `;`, a line
-/// that starts with `%`, a tag line without quotes, a word in the moves that is not a move, or the
-/// moves behind a further problem. A problem stands for everything that it costs, except for a
-/// comment that is never closed. `Display` names the first five pieces and gives the number of
-/// the others.
+/// What the reader left out of a game apart from its first problem: a line that starts with `%`,
+/// a tag line without quotes, a word in the moves that is not a move, a comment behind `;` with a
+/// closing brace in it, or the moves behind a further problem. A problem stands for everything
+/// that it costs, except for a comment that is never closed. `Display` names the first five
+/// pieces and gives the number of the others.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeftOut {
     named: Vec<Reason>,
@@ -436,6 +436,8 @@ struct Collector<F> {
     /// Where the last skipped text ends in the source.
     skipped_to: u64,
     result: Option<Outcome>,
+    /// A lone `1/2` or `½` behind the last move so far. It is a draw if the game ends there.
+    half_point: Option<&'static str>,
     invalid_ending: bool,
     /// Whether the entry holds more than words that cannot be read, so that it is a game and not
     /// stray text.
@@ -486,6 +488,7 @@ impl<F: FnMut(Entry)> Collector<F> {
             left_out: LeftOut::default(),
             skipped_to: 0,
             result: None,
+            half_point: None,
             invalid_ending: false,
             holds_more_than_words: false,
             comment: Vec::new(),
@@ -551,6 +554,23 @@ impl<F: FnMut(Entry)> Collector<F> {
         self.left_out.push(Reason::SkippedText(text));
     }
 
+    fn half_point(&mut self, text: &'static str) {
+        self.leave_out_half_point();
+        self.half_point = Some(text);
+        if self.in_variation() || self.result.is_some() {
+            self.leave_out_half_point();
+        }
+    }
+
+    /// A half point in front of something else does not end the game.
+    fn leave_out_half_point(&mut self) {
+        if let Some(text) = self.half_point.take()
+            && self.unfrozen_builder().is_some()
+        {
+            self.left_out.push(Reason::SkippedText(text.to_owned()));
+        }
+    }
+
     fn stray_text(&mut self, range: Range<u64>, escaped: bool) {
         (self.each)(Entry::StrayText {
             after_game: self.games,
@@ -578,6 +598,7 @@ impl<F: FnMut(Entry)> Collector<F> {
     }
 
     fn unclosed_comment(&mut self, end: u64) {
+        self.holds_more_than_words = true;
         let text = decode_utf8_or_latin1(&self.comment).trim().to_owned();
         if let Some(builder) = self.unfrozen_builder() {
             builder.comment(text);
@@ -587,7 +608,6 @@ impl<F: FnMut(Entry)> Collector<F> {
     }
 
     fn collect_comment(&mut self, bytes: &[u8]) {
-        self.holds_more_than_words = true;
         if self.unfrozen_builder().is_none() {
             return;
         }
@@ -621,8 +641,12 @@ impl<F: FnMut(Entry)> Collector<F> {
             Phase::Moves(builder) => *builder,
             Phase::Tags(tags, _) => self.start_moves(tags),
         };
+        let holds_more_than_words = mem::take(&mut self.holds_more_than_words);
         let marker = self.result.take();
+        let half_point = self.half_point.take();
+        let draw = half_point.filter(|_| holds_more_than_words || !builder.tags.is_empty());
         let result = marker
+            .or_else(|| draw.map(|_| Outcome::Draw))
             .or_else(|| result_tag(&builder.tags))
             .unwrap_or(Outcome::Unknown);
         let game = builder.finish(result);
@@ -630,13 +654,13 @@ impl<F: FnMut(Entry)> Collector<F> {
         self.reading = Reading::Moves;
         let left_out = mem::take(&mut self.left_out);
         self.comment.clear();
-        let holds_more_than_words = mem::take(&mut self.holds_more_than_words);
         let holds_nothing = marker.is_none()
             && problem.as_ref().is_none_or(|problem| {
                 matches!(problem.reason, Reason::UnreadableMove(_)) && !holds_more_than_words
             })
             && game.tags().is_empty()
-            && matches!(game.main_line(), MainLine::Empty { comments } if comments.is_empty());
+            && matches!(game.main_line(), MainLine::Empty { comments }
+                if comments.is_empty() || !holds_more_than_words);
         match range {
             // An entry without a range has a tag, so it is never stray text.
             Some(range) if holds_nothing => self.stray_text(range, false),
@@ -679,6 +703,9 @@ impl<F: FnMut(Entry)> Collector<F> {
     }
 
     fn play(&mut self, word: MoveWord, quote: impl FnOnce() -> String) {
+        if !self.in_variation() {
+            self.leave_out_half_point();
+        }
         self.invalid_ending |= self.result.is_some();
         self.plies_left = self.plies_left.and_then(|left| left.checked_sub(1));
         self.holds_more_than_words |= !matches!(word, MoveWord::Unreadable);
@@ -725,7 +752,26 @@ impl<F: FnMut(Entry)> Collector<F> {
         self.limit_size();
     }
 
+    /// The writer has no place for a closing brace in a comment, so the reader leaves out such
+    /// a line. Without a move or a tag the lines are stray text, not a game.
+    fn end_line_comment(&mut self) {
+        if self.comment.contains(&b'}') {
+            let text = quoted(&[b";", self.comment.as_slice()].concat());
+            self.left_out.push(Reason::SkippedText(text));
+            self.comment.clear();
+            return;
+        }
+        if self.comment.trim_ascii().is_empty() {
+            self.comment.clear();
+            return;
+        }
+        let holds_more_than_words = self.holds_more_than_words;
+        self.end_comment();
+        self.holds_more_than_words = holds_more_than_words;
+    }
+
     fn end_comment(&mut self) {
+        self.holds_more_than_words = true;
         let comment = decode_utf8_or_latin1(&self.comment);
         let comment = comment.trim();
         // Behind a marker the text has an edge of its own, and a comment never starts with a space.
@@ -775,6 +821,7 @@ impl<F: FnMut(Entry)> Collector<F> {
     }
 
     fn set_result(&mut self, outcome: Outcome) {
+        self.leave_out_half_point();
         self.invalid_ending |= self.result.is_some() || self.in_variation();
         self.result = Some(outcome);
     }

@@ -1078,9 +1078,9 @@ fn reports_text_that_the_reader_leaves_out_of_a_game() -> io::Result<()> {
              skipped text \"Nx6\"",
         ),
         (
-            "1. e4 ; the best move\ne5 White is better *",
-            "game 1 (? - ?): skipped text \"; the best move\", \
-             skipped text \"White is better\"",
+            "1. e4 {best} White is better e5 novelty *",
+            "game 1 (? - ?): skipped text \"White is better\", \
+             skipped text \"novelty\"",
         ),
         (
             "1. e4 e5\n% a line of a program\n2. Nf3 $300 *",
@@ -1098,7 +1098,7 @@ fn reports_text_that_the_reader_leaves_out_of_a_game() -> io::Result<()> {
             "[White \"A\"] strong\n[Black \"B\"] ; weak\n[Round \"1\"]\n\n1. e4 *",
             r#"game 1 (A - B): skipped text "strong", skipped text "; weak""#,
         ),
-        ("1. e4 e5 1/2", r#"game 1 (? - ?): skipped text "1/2""#),
+        ("1. e4 e5 1/2-", r#"game 1 (? - ?): skipped text "1/2-""#),
         (
             "1. Ke3 {never closed",
             "game 1 (? - ?): illegal move \"Ke3\" at White's move 1, 0 moves kept, \
@@ -1132,12 +1132,39 @@ fn reads_a_tag_line_behind_a_game_on_the_same_line() -> io::Result<()> {
 #[test]
 fn the_list_of_a_file_counts_games_with_text_that_was_left_out() -> io::Result<()> {
     let path = target("list-left-out");
-    fs::write(
-        &path,
-        "1. e4 ; best\n*\n\n1. d4 *\n\n% note\n\n1. c4 Ke3 *\n",
-    )?;
+    fs::write(&path, "1. e4 best *\n\n1. d4 *\n\n% note\n\n1. c4 Ke3 *\n")?;
     let (rows, problems, _) = list_pgn_games(&path)?;
     assert_eq!((rows.len(), problems), (3, 2));
+    fs::remove_file(path)
+}
+
+#[test]
+fn saves_over_a_game_with_a_line_comment_and_a_short_draw() -> io::Result<()> {
+    let path = target("replace-line-comment");
+    for (original, saved) in [
+        (
+            "1. e4 ; the best move\ne5 *\n",
+            "1. e4 {the best move} 1... e5 *\n",
+        ),
+        ("1. e4 e5 1/2\n", "1. e4 e5 1/2-1/2\n"),
+    ] {
+        fs::write(&path, original)?;
+        let read = game(original.as_bytes())?;
+        replace_pgn_game(&path, number(1)?, &read, Some(&read), None)?;
+        assert_eq!(fs::read_to_string(&path)?, saved);
+    }
+
+    let original = "1. e4 novelty e5 1-\n";
+    fs::write(&path, original)?;
+    let read = game(original.as_bytes())?;
+    let error = replace_pgn_game(&path, number(1)?, &read, Some(&read), None).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .ends_with(r#"Problem: skipped text "novelty", skipped text "1-"."#),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&path)?, original);
     fs::remove_file(path)
 }
 

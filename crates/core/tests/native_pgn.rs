@@ -327,7 +327,7 @@ fn a_mark_before_a_tag_acts_as_a_line_break_even_inside_text() {
 #[test]
 fn reports_a_damaged_score_as_a_whole() {
     for word in [
-        "71/2-1/2", "1/2-91/2", "11/2-/2", "21/2-1/", "10-0", "1/2", "1-",
+        "71/2-1/2", "1/2-91/2", "11/2-/2", "21/2-1/", "10-0", "1/2-", "1-",
     ] {
         let source = format!("1. e4 {word}");
         let entries = read(source.as_bytes()).unwrap();
