@@ -905,6 +905,8 @@ pub(super) struct IndexPiece {
     blocks: Vec<u64>,
     buckets: Vec<u64>,
     years: OnceLock<Vec<u16>>,
+    calendar_days: OnceLock<Vec<u32>>,
+    lower_ratings: OnceLock<Vec<u16>>,
     years_offset: u64,
     years_checksum: u32,
     pub lists: ListTables,
@@ -1087,6 +1089,8 @@ impl IndexPiece {
             blocks: numbers(blocks),
             buckets: numbers(buckets),
             years: OnceLock::new(),
+            calendar_days: OnceLock::new(),
+            lower_ratings: OnceLock::new(),
             years_offset,
             years_checksum,
             lists,
@@ -1474,14 +1478,46 @@ impl IndexPiece {
         }))
     }
 
-    /// Counts the next moves of a list, in several runs if only some years count. These come with
-    /// the years of all games.
+    /// Read a column only when a limit first needs it. Both passes over a common position
+    /// test the same games without reading their individual cards.
+    pub(super) fn result_filter<'a>(
+        &'a self,
+        database: &Database,
+        years: Option<&'a RangeInclusive<u16>>,
+        dates: Option<&'a RangeInclusive<u32>>,
+        minimum_rating: Option<u16>,
+    ) -> io::Result<Option<ResultFilter<'a>>> {
+        if years.is_none() && dates.is_none() && minimum_rating.is_none() {
+            return Ok(None);
+        }
+        let packed = self.years(database)?;
+        let dates = dates
+            .map(|range| {
+                cached_column(&self.calendar_days, || self.game_dates(database))
+                    .map(|values| (range, values))
+            })
+            .transpose()?;
+        let ratings = minimum_rating
+            .map(|minimum| {
+                cached_column(&self.lower_ratings, || self.lower_ratings(packed))
+                    .map(|values| (minimum, values))
+            })
+            .transpose()?;
+        Ok(Some(ResultFilter {
+            packed,
+            years,
+            dates,
+            ratings,
+        }))
+    }
+
+    /// Counts the next moves of a list, in several runs when only some games count.
     pub(super) fn runs(
         &self,
         list: &List,
-        years: Option<(&[u16], &RangeInclusive<u16>)>,
+        filter: Option<&ResultFilter<'_>>,
     ) -> io::Result<Vec<Run>> {
-        let Some((packed, years)) = years else {
+        let Some(filter) = filter else {
             return Ok(vec![Run {
                 ranks: 0..list.count,
                 counts: list.counts.clone(),
@@ -1491,8 +1527,7 @@ impl IndexPiece {
         read_together(&ranks, |&rank| {
             let mut counts = vec![[0; 4]; list.moves.len()];
             self.visit_listed(list, rank, SCAN, |game| {
-                if let Some(result) = result_within(packed, game.number - self.before.games, years)?
-                {
+                if let Some(result) = filter.result(game.number - self.before.games)? {
                     add_result(&mut counts[game.next], result);
                 }
                 Ok(())
@@ -1504,14 +1539,14 @@ impl IndexPiece {
         })
     }
 
-    /// The games at these ranks among those that match the years and, if any, the next moves.
+    /// The games at these ranks among those that match the limits and, if any, the next moves.
     /// The `hidden` numbers, in ascending order, have no rank.
     pub(super) fn page(
         &self,
         list: &List,
         runs: &[Run],
         selected: Option<&[bool]>,
-        years: Option<(&[u16], &RangeInclusive<u16>)>,
+        filter: Option<&ResultFilter<'_>>,
         hidden: &[u64],
         wanted: Range<usize>,
     ) -> io::Result<Vec<ListedGame>> {
@@ -1519,7 +1554,7 @@ impl IndexPiece {
         if wanted.start >= list.count {
             return Ok(page);
         }
-        if selected.is_none() && years.is_none() && hidden.is_empty() {
+        if selected.is_none() && filter.is_none() && hidden.is_empty() {
             self.visit_listed(list, wanted.start, wanted.len(), |game| {
                 if page.len() < wanted.len() {
                     page.push(game);
@@ -1543,8 +1578,8 @@ impl IndexPiece {
                     if selected.is_some_and(|selected| !selected[game.next]) {
                         return Ok(());
                     }
-                    if let Some((packed, years)) = years
-                        && result_within(packed, game.number - self.before.games, years)?.is_none()
+                    if let Some(filter) = filter
+                        && filter.result(game.number - self.before.games)?.is_none()
                     {
                         return Ok(());
                     }
@@ -1777,18 +1812,40 @@ fn location_bytes(location: Location) -> [[u8; 8]; 3] {
     [location.games, location.move_index, location.annotations].map(u64::to_le_bytes)
 }
 
-/// The stored code of the result, unless the game was played in other years.
-fn result_within(
-    packed: &[u16],
-    game: u64,
-    years: &RangeInclusive<u16>,
-) -> io::Result<Option<usize>> {
-    let packed = usize::try_from(game)
-        .ok()
-        .and_then(|game| packed.get(game))
-        .ok_or_else(damaged)?;
-    let year = packed & UNKNOWN_YEAR;
-    Ok((year != UNKNOWN_YEAR && years.contains(&year)).then_some(usize::from(packed >> 14)))
+fn cached_column<T>(
+    cache: &OnceLock<Vec<T>>,
+    read: impl FnOnce() -> io::Result<Vec<T>>,
+) -> io::Result<&[T]> {
+    if let Some(values) = cache.get() {
+        return Ok(values);
+    }
+    let values = read()?;
+    Ok(cache.get_or_init(|| values))
+}
+
+pub(super) struct ResultFilter<'a> {
+    packed: &'a [u16],
+    years: Option<&'a RangeInclusive<u16>>,
+    dates: Option<(&'a RangeInclusive<u32>, &'a [u32])>,
+    ratings: Option<(u16, &'a [u16])>,
+}
+
+impl ResultFilter<'_> {
+    /// The stored result code for an eligible game, including unfinished games.
+    fn result(&self, game: u64) -> io::Result<Option<usize>> {
+        let game = usize::try_from(game).map_err(|_| damaged())?;
+        let packed = *self.packed.get(game).ok_or_else(damaged)?;
+        let matches = self
+            .years
+            .is_none_or(|years| known_year(packed).is_some_and(|year| years.contains(&year)))
+            && self
+                .dates
+                .is_none_or(|(range, dates)| dates[game] != 0 && range.contains(&dates[game]))
+            && self
+                .ratings
+                .is_none_or(|(minimum, ratings)| ratings[game] != 0 && ratings[game] >= minimum);
+        Ok(matches.then_some(usize::from(packed >> 14)))
+    }
 }
 
 /// Counts one more game with the stored code of its result.

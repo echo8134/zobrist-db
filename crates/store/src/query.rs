@@ -28,6 +28,33 @@ pub fn pgn_year(date: &str) -> Option<u16> {
         .and_then(|year| year.parse().ok())
 }
 
+/// A complete date with dots or dashes, with no unknown or impossible days.
+pub(super) fn pgn_date(date: &str) -> Option<u32> {
+    let separator = if date.contains('-') { '-' } else { '.' };
+    let mut parts = date.split(separator);
+    let mut number = |length| {
+        let part = parts.next()?;
+        (part.len() == length && part.bytes().all(|digit| digit.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())?
+    };
+    let year = number(4)?;
+    let month = number(2)?;
+    let day = number(2)?;
+    if year == 0 || parts.next().is_some() {
+        return None;
+    }
+    let last = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(400) || year.is_multiple_of(4) && !year.is_multiple_of(100) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    (1..=last)
+        .contains(&day)
+        .then_some(year * 10_000 + month * 100 + day)
+}
+
 /// The rating in a PGN tag. Zero stands for a player without one.
 #[must_use]
 pub fn pgn_rating(elo: &str) -> Option<u16> {
@@ -232,6 +259,14 @@ pub struct PositionComparison {
     pub total: usize,
 }
 
+impl PositionComparison {
+    fn sorted(mut self) -> Self {
+        self.moves
+            .sort_unstable_by(|a, b| a.order().cmp(&b.order()));
+        self
+    }
+}
+
 const SAVED_PAGES: usize = 32;
 const PAGE_TAG_BYTES: usize = 64 * 1024;
 
@@ -358,12 +393,34 @@ impl ComparisonMove {
     }
 }
 
+struct Limits {
+    dates: Option<RangeInclusive<u32>>,
+    minimum_rating: Option<u16>,
+}
+
+impl Limits {
+    fn admits(&self, row: &PgnGameRow) -> bool {
+        self.dates
+            .as_ref()
+            .is_none_or(|dates| pgn_date(&row.date).is_some_and(|date| dates.contains(&date)))
+            && self.minimum_rating.is_none_or(|minimum| {
+                [&row.white_elo, &row.black_elo].into_iter().all(|rating| {
+                    rating
+                        .as_deref()
+                        .and_then(pgn_rating)
+                        .is_some_and(|rating| rating >= minimum)
+                })
+            })
+    }
+}
+
 /// What a single collection is asked for.
 #[derive(Clone, Copy)]
 struct Request<'a> {
     target: &'a ChessPosition,
     san: Option<&'a str>,
     years: Option<&'a RangeInclusive<u16>>,
+    limits: Option<&'a Limits>,
     /// The rank of the first game to show.
     offset: usize,
     /// The numbers of games in ascending order that another collection shows. They count for
@@ -443,6 +500,34 @@ impl Database {
         Self::compare_position_by_source(sources, target, source, san, page, |_| years)
     }
 
+    /// Compares one collection, restricting counts and games to complete PGN dates in the
+    /// inclusive `YYYYMMDD` range and to games where both players meet the minimum rating.
+    /// Missing or invalid values exclude a game only when their limit is set.
+    /// Pages of 100 start at one and retain the original game numbers.
+    pub fn compare_position_with_limits(
+        &self,
+        target: &ChessPosition,
+        page: NonZeroUsize,
+        dates: Option<RangeInclusive<u32>>,
+        minimum_rating: Option<u16>,
+    ) -> Result<PositionComparison, OpenError> {
+        if dates.is_none() && minimum_rating.is_none() {
+            return Self::compare_position(std::slice::from_ref(self), target, None, None, page);
+        }
+        self.compare_alone(Request {
+            target,
+            san: None,
+            years: None,
+            limits: Some(&Limits {
+                dates,
+                minimum_rating,
+            }),
+            offset: (page.get() - 1).saturating_mul(PAGE_SIZE),
+            hidden: &[],
+        })
+        .map(PositionComparison::sorted)
+    }
+
     /// Like [`Self::compare_position_filtered`], choosing a range for each zero-based
     /// source index. Only eligible copies contribute to a matching game's origins.
     pub fn compare_position_by_source<'a>(
@@ -458,21 +543,19 @@ impl Database {
         }
         let years: Vec<_> = (0..sources.len()).map(years).collect();
         let offset = (page.get() - 1).saturating_mul(PAGE_SIZE);
-        let mut found = match sources {
+        let found = match sources {
             [] => PositionComparison::default(),
             [database] => database.compare_alone(Request {
                 target,
                 san,
                 years: years[0],
+                limits: None,
                 offset,
                 hidden: &[],
             })?,
             _ => Self::compare_together(sources, target, source, san, offset, &years)?,
         };
-        found
-            .moves
-            .sort_unstable_by(|a, b| a.order().cmp(&b.order()));
-        Ok(found)
+        Ok(found.sorted())
     }
 
     /// Joins the answers of several collections. Of the copies of a game only the first is
@@ -523,6 +606,7 @@ impl Database {
                 target,
                 san,
                 years: years[index],
+                limits: None,
                 offset: if shows {
                     offset.saturating_sub(total)
                 } else {
@@ -574,7 +658,8 @@ impl Database {
     fn compare_alone(&self, request: Request<'_>) -> Result<PositionComparison, OpenError> {
         let Request { target, offset, .. } = request;
         let (covered, found) = self.compare_indexed(request).unwrap_or_default();
-        let every_game = request.san.is_none() && request.hidden.is_empty();
+        let every_game =
+            request.san.is_none() && request.hidden.is_empty() && request.limits.is_none();
         let PositionComparison {
             moves: counted,
             mut rows,
@@ -599,6 +684,13 @@ impl Database {
             tag_rows.as_ref(),
             request.years,
             |number, record, found| {
+                let row = || PgnGameRow::from_tags(number, &record.tags, record.result);
+                let checked = request.limits.map(|limits| (limits, row()));
+                if let Some((limits, row)) = &checked
+                    && !limits.admits(row)
+                {
+                    return;
+                }
                 let next = found
                     .next
                     .map(|played| count_move(&mut moves, played, target, record.result));
@@ -607,7 +699,7 @@ impl Database {
                 }
                 if total >= offset && rows.len() < PAGE_SIZE {
                     rows.push(ComparisonGame {
-                        row: PgnGameRow::from_tags(number, &record.tags, record.result),
+                        row: checked.map_or_else(row, |(_, row)| row),
                         origins: vec![(0, number)],
                         ply: found.ply,
                         san: next.map(str::to_owned),
@@ -659,7 +751,10 @@ impl Database {
         request: Request<'_>,
     ) -> io::Result<PositionComparison> {
         let target = request.target;
-        let cards = self.with_dates(index.cards(games)?)?;
+        let mut cards = self.with_dates(index.cards(games)?)?;
+        if let Some(limits) = request.limits {
+            cards.retain(|card| limits.admits(&card.row));
+        }
         let found = index_file::read_together(&cards, |card| self.replay_card(card, target))?;
         let mut moves = HashMap::new();
         let mut rows = Vec::new();
@@ -713,14 +808,17 @@ impl Database {
         let name = |next: usize| moves[next].as_ref().map(|(_, san)| san.as_str());
         let selected = list.selected(target, request.san)?;
         let selected = selected.as_deref();
-        let years = years
-            .map(|years| index.years(self).map(|packed| (packed, years)))
-            .transpose()?;
-        let runs = index.runs(list, years)?;
+        let filter = index.result_filter(
+            self,
+            years,
+            request.limits.and_then(|limits| limits.dates.as_ref()),
+            request.limits.and_then(|limits| limits.minimum_rating),
+        )?;
+        let runs = index.runs(list, filter.as_ref())?;
         let total: usize = runs.iter().map(|run| run.matching(selected)).sum();
         let total = total.checked_sub(hidden.len()).ok_or_else(codec::damaged)?;
         let wanted = request.offset..request.offset.saturating_add(PAGE_SIZE);
-        let page = index.page(list, &runs, selected, years, hidden, wanted)?;
+        let page = index.page(list, &runs, selected, filter.as_ref(), hidden, wanted)?;
         let numbers: Vec<_> = page.iter().map(|game| game.number).collect();
         let mut rows = Vec::with_capacity(page.len());
         for (card, game) in self

@@ -32,7 +32,7 @@ use crate::index_file::{
     write_table,
 };
 use crate::pgn_file::row_text;
-use crate::query::{RESULTS, pgn_eco, pgn_rating, pgn_year};
+use crate::query::{RESULTS, pgn_date, pgn_eco, pgn_rating, pgn_year};
 use crate::writer::Output;
 use crate::{Database, OpenError, PgnGameRow, read_bytes};
 
@@ -614,7 +614,22 @@ impl IndexPiece {
 
     /// Reads what the tables say about each game beside its texts.
     pub(super) fn game_facts(&self, database: &Database) -> io::Result<Vec<GameFacts>> {
-        let years = self.years(database)?;
+        self.read_ratings(self.years(database)?, |year, ratings| GameFacts {
+            year,
+            ratings,
+        })
+    }
+
+    /// The lower of the two ratings, zero if either one is missing.
+    pub(super) fn lower_ratings(&self, years: &[u16]) -> io::Result<Vec<u16>> {
+        self.read_ratings(years, |_, [white, black]| white.min(black))
+    }
+
+    fn read_ratings<T>(
+        &self,
+        years: &[u16],
+        entry: impl Fn(u16, [u16; 2]) -> T,
+    ) -> io::Result<Vec<T>> {
         let mut facts = Vec::with_capacity(years.len());
         let mut offset = self.lists.ratings;
         for years in years.chunks(GROUP_GAMES) {
@@ -622,12 +637,27 @@ impl IndexPiece {
             offset += bytes.len() as u64;
             let (ratings, _) = unseal(&bytes)?.as_chunks();
             let games = years.iter().zip(ratings);
-            facts.extend(games.map(|(year, [a, b, c, d])| GameFacts {
-                year: *year,
-                ratings: [u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d])],
+            facts.extend(games.map(|(year, [a, b, c, d])| {
+                entry(
+                    *year,
+                    [u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d])],
+                )
             }));
         }
         Ok(facts)
+    }
+
+    /// Complete dates in game order. Zero marks an unknown or invalid day.
+    pub(super) fn game_dates(&self, database: &Database) -> io::Result<Vec<u32>> {
+        let mut dates = vec![0; usize::try_from(self.games()).map_err(|_| damaged())?];
+        let mut texts = self.ordered(database, DATE)?;
+        while texts.advance()? {
+            let text = str::from_utf8(&texts.text).map_err(|_| damaged())?;
+            if let Some(date) = pgn_date(text) {
+                texts.visit(|game| dates[game] = date)?;
+            }
+        }
+        Ok(dates)
     }
 
     /// Adds the years that an index of an earlier version lacks, which are those of dates with
