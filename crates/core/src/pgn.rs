@@ -609,7 +609,12 @@ impl<F: FnMut(Entry)> Collector<F> {
     }
 
     fn end_comment(&mut self) {
-        let text = decode_utf8_or_latin1(&self.comment).trim().to_owned();
+        let comment = decode_utf8_or_latin1(&self.comment);
+        let comment = comment.trim();
+        // Behind a marker the text has an edge of its own, and a comment never starts with a space.
+        let text = crate::comment::without_marker(comment);
+        let marker = &comment[..comment.len() - text.len()];
+        let text = [marker, text.trim_start()].concat();
         self.comment.clear();
         if let Some(builder) = self.unfrozen_builder() {
             builder.movetext_comment(text);

@@ -1684,6 +1684,25 @@ fn refuses_comment_text_that_cannot_roundtrip() {
 }
 
 #[test]
+fn comments_behind_a_marker_and_more_spaces_can_be_written_again() {
+    for (read, written) in [
+        ("1. e4 {[%zobrist literal]  x} *", "1. e4 {x} *"),
+        ("1. e4 {[%zobrist before]  x} *", "1. e4 {x} *"),
+        (
+            "1. e4 {[%zobrist before] \t x} 1... e5 *",
+            "1. e4 {[%zobrist before] x} 1... e5 *",
+        ),
+        (
+            "1. e4 {[%zobrist literal]  [%zobrist before] x} *",
+            "1. e4 {[%zobrist literal] [%zobrist before] x} *",
+        ),
+        ("{[%zobrist literal]\u{20}\n\u{a0}x} *", "{x} *"),
+    ] {
+        assert_written(read.as_bytes(), &format!("{written}\n")).unwrap();
+    }
+}
+
+#[test]
 fn refuses_tags_that_would_change_or_split_a_built_game() {
     for tags in [
         vec![tag("Event", "One"), tag("Event", "Two")],
