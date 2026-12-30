@@ -35,7 +35,7 @@ pub(super) fn read_entries(
                 TagToken::Tag(tag) => collector.add_tag(tag),
                 TagToken::Skipped(skipped) => collector.skip_text(&skipped),
                 TagToken::Unreadable if matches!(input, Input::File) => {
-                    collector.record_first_problem(Reason::UnreadableTagLine);
+                    collector.end_game(Reason::UnreadableTagLine);
                 }
                 TagToken::Unreadable => {
                     return Err(io::Error::new(

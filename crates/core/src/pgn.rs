@@ -1,8 +1,9 @@
 //! Reads and writes PGN at the boundary of the game model.
 //!
-//! No game is dropped. A game that cannot be read completely keeps every move before its first
-//! problem, and the [`Problem`] travels next to it in an [`Entry::Game`]. Text that the reader
-//! passes over travels there too, as [`LeftOut`].
+//! No game is dropped. A problem in the main line costs the rest of the game, and a problem in a
+//! variation only the rest of that variation. The first [`Problem`] travels next to the game in an
+//! [`Entry::Game`]. Further ones and text that the reader passes over travel there too, as
+//! [`LeftOut`].
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -266,14 +267,14 @@ pub enum Entry {
     Game {
         /// The number of the game in the source, counting from 1.
         number: u64,
-        /// Every tag, and every move before the first problem.
+        /// Every tag, and in each line every move before its first problem.
         game: Box<Game>,
         /// The first problem, when the game could not be read completely.
         problem: Option<Problem>,
         /// Where the game stands in the source, as [`read_games`] counts it. `None` for a game
         /// with only tags and the game that follows it, which share one tag section.
         range: Option<Range<u64>>,
-        /// What the game lacks besides, although its moves could be read on.
+        /// What the game lacks besides.
         left_out: LeftOut,
     },
     /// Text between two games that holds no tag, no move, no comment, and no result marker, or
@@ -298,10 +299,10 @@ pub struct Problem {
 }
 
 /// What the reader left out of a game apart from its first problem: a comment behind `;`, a line
-/// that starts with `%`, a tag line without quotes, a word in the moves that is not a move, or a
-/// comment that is still open behind the first problem. Whatever else follows that problem in the
-/// moves is not counted here. `Display` names the first five pieces and gives the number of the
-/// others.
+/// that starts with `%`, a tag line without quotes, a word in the moves that is not a move, or the
+/// moves behind a further problem. A problem stands for everything that it costs, except for a
+/// comment that is never closed. `Display` names the first five pieces and gives the number of
+/// the others.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LeftOut {
     named: Vec<Reason>,
@@ -424,11 +425,12 @@ impl fmt::Display for MoveText {
     }
 }
 
-/// Builds the game up to its first problem. Only the result can still change after that.
+/// Builds the game without what its problems cost. The result can still change after them.
 struct Collector<F> {
     each: F,
     games: u64,
     phase: Phase,
+    reading: Reading,
     problem: Option<Problem>,
     left_out: LeftOut,
     /// Where the last skipped text ends in the source.
@@ -444,6 +446,14 @@ struct Collector<F> {
     /// How many more moves the source may hold. `None` once it held one too many, and from
     /// then on no game grows.
     plies_left: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Moves,
+    /// A problem in the open variation. The line that it replaces a move of goes on behind it.
+    EndOfVariation,
+    EndOfGame,
 }
 
 enum Phase {
@@ -471,6 +481,7 @@ impl<F: FnMut(Entry)> Collector<F> {
             each,
             games: 0,
             phase: Phase::default(),
+            reading: Reading::Moves,
             problem: None,
             left_out: LeftOut::default(),
             skipped_to: 0,
@@ -485,25 +496,45 @@ impl<F: FnMut(Entry)> Collector<F> {
 
     fn unfrozen_builder(&mut self) -> Option<&mut GameBuilder> {
         match &mut self.phase {
-            Phase::Moves(builder) if self.problem.is_none() && self.plies_left.is_some() => {
+            Phase::Moves(builder)
+                if self.reading == Reading::Moves && self.plies_left.is_some() =>
+            {
                 Some(builder)
             }
             Phase::Moves(_) | Phase::Tags(..) => None,
         }
     }
 
-    fn record_first_problem(&mut self, reason: Reason) {
+    fn report(&mut self, reason: Reason) {
         if self.problem.is_none() {
             self.problem = Some(Problem {
                 game_number: self.games + 1,
                 reason,
             });
+        } else {
+            self.left_out.push(reason);
+        }
+    }
+
+    fn end_game(&mut self, reason: Reason) {
+        self.reading = Reading::EndOfGame;
+        self.report(reason);
+    }
+
+    fn end_line(&mut self, reason: Reason) {
+        if self.in_variation() {
+            // A complete game has no broken variation.
+            self.invalid_ending = true;
+            self.reading = Reading::EndOfVariation;
+            self.report(reason);
+        } else {
+            self.end_game(reason);
         }
     }
 
     fn skip_text(&mut self, skipped: &Skipped<'_>) {
-        // The report of a problem in the moves covers all of them that follow.
-        if matches!(self.phase, Phase::Moves(_)) && self.problem.is_some() {
+        // The report of a problem in the moves covers what it costs.
+        if matches!(self.phase, Phase::Moves(_)) && self.reading != Reading::Moves {
             return;
         }
         let continues = skipped.range.start <= self.skipped_to + 1;
@@ -534,13 +565,13 @@ impl<F: FnMut(Entry)> Collector<F> {
             .unfrozen_builder()
             .is_some_and(|builder| builder.size() > MAX_GAME_SIZE)
         {
-            self.record_first_problem(Reason::GameTooLong);
+            self.end_game(Reason::GameTooLong);
         }
     }
 
     fn start_moves(&mut self, tags: Vec<Tag>) -> GameBuilder {
         let start = start_position(&tags).unwrap_or_else(|| {
-            self.record_first_problem(Reason::InvalidFen);
+            self.end_game(Reason::InvalidFen);
             ChessPosition::default()
         });
         GameBuilder::new(tags, start)
@@ -551,11 +582,7 @@ impl<F: FnMut(Entry)> Collector<F> {
         if let Some(builder) = self.unfrozen_builder() {
             builder.comment(text);
         }
-        if self.problem.is_none() {
-            self.record_first_problem(Reason::UnclosedComment);
-        } else {
-            self.left_out.push(Reason::UnclosedComment);
-        }
+        self.report(Reason::UnclosedComment);
         self.finish(Some(end));
     }
 
@@ -566,7 +593,7 @@ impl<F: FnMut(Entry)> Collector<F> {
         }
         if self.comment.len() + bytes.len() > MAX_COMMENT_LENGTH {
             self.comment.clear();
-            self.record_first_problem(Reason::CommentTooLong);
+            self.end_line(Reason::CommentTooLong);
             return;
         }
         self.comment.extend_from_slice(bytes);
@@ -600,6 +627,7 @@ impl<F: FnMut(Entry)> Collector<F> {
             .unwrap_or(Outcome::Unknown);
         let game = builder.finish(result);
         let problem = self.problem.take();
+        self.reading = Reading::Moves;
         let left_out = mem::take(&mut self.left_out);
         self.comment.clear();
         let holds_more_than_words = mem::take(&mut self.holds_more_than_words);
@@ -633,11 +661,12 @@ impl<F: FnMut(Entry)> Collector<F> {
             self.finish(None);
         }
         if let Phase::Tags(tags, size) = &mut self.phase {
+            let fitted = *size <= MAX_GAME_SIZE;
             *size += tag.size();
             if *size <= MAX_GAME_SIZE {
                 tags.push(tag);
-            } else {
-                self.record_first_problem(Reason::GameTooLong);
+            } else if fitted {
+                self.end_game(Reason::GameTooLong);
             }
         }
     }
@@ -661,7 +690,7 @@ impl<F: FnMut(Entry)> Collector<F> {
                 let position = builder.position();
                 let (number, side) = (position.fullmoves(), position.turn());
                 let text = quote();
-                self.record_first_problem(Reason::UnreadableMove(MoveText { text, number, side }));
+                self.end_line(Reason::UnreadableMove(MoveText { text, number, side }));
                 return;
             }
 
@@ -678,7 +707,7 @@ impl<F: FnMut(Entry)> Collector<F> {
                 number: position.fullmoves(),
                 side: position.turn(),
             };
-            self.record_first_problem(match error {
+            self.end_line(match error {
                 MoveError::IllegalMove => Reason::IllegalMove(move_text),
                 MoveError::AmbiguousMove => Reason::AmbiguousMove(move_text),
             });
@@ -691,7 +720,7 @@ impl<F: FnMut(Entry)> Collector<F> {
         if let Some(builder) = self.unfrozen_builder()
             && builder.annotate(symbol).is_err()
         {
-            self.record_first_problem(Reason::AnnotationWithoutMove(symbol));
+            self.end_line(Reason::AnnotationWithoutMove(symbol));
         }
         self.limit_size();
     }
@@ -723,7 +752,7 @@ impl<F: FnMut(Entry)> Collector<F> {
                 Err(VariationError::NoMove) => Reason::VariationWithoutMove,
                 Err(VariationError::TooDeep) => Reason::VariationTooDeep,
             };
-            self.record_first_problem(reason);
+            self.end_line(reason);
         }
         // A discarded variation after an illegal main-line move can still precede
         // the final result of a complete game.
@@ -733,8 +762,11 @@ impl<F: FnMut(Entry)> Collector<F> {
 
     fn end_variation(&mut self) {
         self.invalid_ending |= !self.in_variation();
-        if let Some(builder) = self.unfrozen_builder() {
+        if let Phase::Moves(builder) = &mut self.phase
+            && self.reading != Reading::EndOfGame
+        {
             builder.end_variation();
+            self.reading = Reading::Moves;
         }
     }
 
