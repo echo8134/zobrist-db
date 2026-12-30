@@ -346,7 +346,8 @@ pub fn replace_pgn_game(
     let mut found = None;
     let mut expected_matches = expected_game.is_none();
     let mut unread = None;
-    pgn::read_games(&old, |entry| {
+    let mut reader = VersionReader::new(&target.path, &old);
+    pgn::read_games(&mut reader, |entry| {
         if let Entry::Game {
             range,
             game: held,
@@ -367,6 +368,7 @@ pub fn replace_pgn_game(
             }
         }
     })?;
+    let version = reader.version();
     if !expected_matches {
         return Err(PgnWriteConflict::GameChanged.into());
     }
@@ -389,7 +391,8 @@ pub fn replace_pgn_game(
     };
     // Staging beside a file would otherwise bypass its write permissions.
     drop(File::options().write(true).open(&target.path)?);
-    let staged = Staged::beside(&target.path, Some(&old))?;
+    let mut staged = Staged::beside(&target.path, Some(&old))?;
+    staged.replaces = Some(version);
     let mut output = BufWriter::new(&staged.file);
     old.rewind()?;
     io::copy(&mut (&old).take(range.start), &mut output)?;
@@ -807,6 +810,8 @@ pub(super) struct Staged {
     pub(super) file: File,
     path: PathBuf,
     destination: PathBuf,
+    /// The version of the destination that this one was made from. `None` if there was no file.
+    replaces: Option<String>,
     _directory: Arc<StagingDirectory>,
 }
 
@@ -819,8 +824,10 @@ impl Staged {
         };
         let mut staged = Staged::beside_for_task(target, old.as_ref(), write)?;
         let mut separator: &[u8] = b"";
-        if let Some(mut old) = old {
+        if let Some(old) = old {
+            let mut old = VersionReader::new(target, old);
             let length = io::copy(&mut old, &mut staged.file)?;
+            staged.replaces = Some(old.version());
             if length > 0 {
                 let mut tail = [0; 3];
                 let start = length.saturating_sub(3);
@@ -859,13 +866,31 @@ impl Staged {
                 file,
                 path,
                 destination: destination.to_owned(),
+                replaces: None,
                 _directory: directory,
             })
         })
     }
 
-    pub(super) fn publish(self) -> io::Result<()> {
-        self.publish_if(|| Ok(()))
+    /// Refuses when the destination is no longer the file that this version was made from, so a
+    /// change that another program made in the meantime stays.
+    pub(super) fn publish(mut self) -> io::Result<()> {
+        let destination = self.destination.clone();
+        let replaces = self.replaces.take();
+        self.publish_if(|| {
+            let current = match File::open(&destination) {
+                Ok(mut file) => Some(content_version(&destination, &mut file)?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if current == replaces {
+                Ok(())
+            } else {
+                Err(io::Error::other(
+                    "The file changed while it was being saved. Try again.",
+                ))
+            }
+        })
     }
 
     pub(super) fn publish_if(
