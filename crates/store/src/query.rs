@@ -751,7 +751,7 @@ impl Database {
         request: Request<'_>,
     ) -> io::Result<PositionComparison> {
         let target = request.target;
-        let mut cards = index.cards(games)?;
+        let mut cards = self.with_dates(index.cards(games)?)?;
         if let Some(limits) = request.limits {
             cards.retain(|card| limits.admits(&card.row));
         }
@@ -809,6 +809,7 @@ impl Database {
         let selected = list.selected(target, request.san)?;
         let selected = selected.as_deref();
         let filter = index.result_filter(
+            self,
             years,
             request.limits.and_then(|limits| limits.dates.as_ref()),
             request.limits.and_then(|limits| limits.minimum_rating),
@@ -820,7 +821,11 @@ impl Database {
         let page = index.page(list, &runs, selected, filter.as_ref(), hidden, wanted)?;
         let numbers: Vec<_> = page.iter().map(|game| game.number).collect();
         let mut rows = Vec::with_capacity(page.len());
-        for (card, game) in index.cards(&numbers)?.into_iter().zip(page) {
+        for (card, game) in self
+            .with_dates(index.cards(&numbers)?)?
+            .into_iter()
+            .zip(page)
+        {
             let ply = match game.ply {
                 Some(ply) => ply,
                 None => {
@@ -941,7 +946,7 @@ impl Database {
     ) -> io::Result<Vec<PgnGameRow>> {
         let covered = index.covered;
         let numbers: Vec<_> = (games.start..games.end.min(covered.games)).collect();
-        let cards = index.cards(&numbers)?;
+        let cards = self.with_dates(index.cards(&numbers)?)?;
         let mut rows: Vec<_> = cards.into_iter().map(|card| card.row).collect();
         if games.end > covered.games {
             let mut decoder = self.decoder_after(covered)?;
@@ -970,8 +975,8 @@ impl Database {
             let mut take = |part| join(&mut indexed, part);
             let mut pieces = index.pieces.iter();
             let visited = pieces.try_for_each(|piece| {
-                let every_game = piece.select(&[])?;
-                piece.visit_rows(&every_game, &select, &mut take)
+                let every_game = piece.every_game()?;
+                piece.visit_rows(&every_game, self.dates(piece)?, &select, &mut take)
             });
             if visited.is_ok() {
                 all = indexed;
@@ -998,7 +1003,7 @@ impl Database {
     ) -> io::Result<GameList> {
         let mut later = self.rows_after(index.covered)?;
         later.retain(|row| test.admits(row));
-        let pieces = index.select(test)?;
+        let pieces = index.select(self, test)?;
         let selected = pieces.iter().map(|(_, selection)| selection.count);
         let total = selected.sum::<usize>() + later.len();
         let page = page.start.min(total)..page.end.min(total);
@@ -1008,12 +1013,12 @@ impl Database {
             let later = later.iter().map(|row| row.number - 1);
             selected_games(&pieces).chain(later).collect()
         } else {
-            games_on_page(query, &pieces, &later, page, total)?
+            games_on_page(self, query, &pieces, &later, page, total)?
         };
         numbers.sort_unstable();
         let covered = numbers.partition_point(|number| *number < index.covered.games);
         let (covered, behind) = numbers.split_at(covered);
-        let cards = index.cards(covered)?;
+        let cards = self.with_dates(index.cards(covered)?)?;
         let mut rows: Vec<_> = cards.into_iter().map(|card| card.row).collect();
         let on_page = |row: &PgnGameRow| behind.binary_search(&(row.number - 1)).is_ok();
         rows.extend(later.into_iter().filter(on_page));
@@ -1026,7 +1031,7 @@ impl Database {
         let mut numbers = Vec::new();
         let mut covered = Covered::default();
         if let Some(index) = &self.index
-            && let Ok(pieces) = index.select(test)
+            && let Ok(pieces) = index.select(self, test)
         {
             numbers.extend(selected_games(&pieces).map(|number| number + 1));
             covered = index.covered;
@@ -1070,10 +1075,14 @@ impl Database {
 
 impl PositionIndex {
     /// The games that pass the test, for each part of the index.
-    fn select(&self, test: &GameTest) -> io::Result<Vec<(&IndexPiece, Selection)>> {
+    fn select(
+        &self,
+        database: &Database,
+        test: &GameTest,
+    ) -> io::Result<Vec<(&IndexPiece, Selection)>> {
         let pieces = self.pieces.iter();
         pieces
-            .map(|piece| Ok((piece, piece.select(&test.0)?)))
+            .map(|piece| Ok((piece, piece.select(database, &test.0)?)))
             .collect()
     }
 }
@@ -1090,6 +1099,7 @@ fn selected_games<'a>(
 
 /// The zero-based numbers of the games on a page, which ends at or before the last match.
 fn games_on_page(
+    database: &Database,
     query: &GameQuery,
     pieces: &[(&IndexPiece, Selection)],
     later: &[PgnGameRow],
@@ -1117,7 +1127,7 @@ fn games_on_page(
             for code in results {
                 let mut with_result = Vec::with_capacity(pieces.len());
                 for (piece, selection) in pieces {
-                    with_result.push((*piece, piece.select_result(selection, code)?));
+                    with_result.push((*piece, piece.select_result(database, selection, code)?));
                 }
                 let later = later
                     .iter()
@@ -1145,6 +1155,7 @@ fn games_on_page(
         .collect::<Vec<_>>();
     later.sort_unstable();
     let search = PageSearch {
+        database,
         column,
         descending: query.descending,
         page,

@@ -11,6 +11,7 @@ use zobrist_core::game::{Game, move_number};
 use zobrist_core::rules::ChessPosition;
 
 use crate::index_file::Covered;
+use crate::pgn_file::played_on;
 use crate::{Database, OpenError, PgnGameRow, pgn_year};
 
 /// Where a game left the games that were played before it.
@@ -57,7 +58,7 @@ impl Database {
         let mut slots = Vec::<Vec<Slot>>::new();
         let mut lines = Vec::with_capacity(games.len());
         for game in games {
-            let line = game.tag("Date").and_then(days).map(|days| {
+            let line = played_on(|name| game.tag(name)).and_then(days).map(|days| {
                 let day = *days.start();
                 let start = game.start_position().clone();
                 let after = game.steps().map(|step| step.position_after());

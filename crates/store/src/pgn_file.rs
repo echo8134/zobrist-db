@@ -12,6 +12,7 @@ use zobrist_core::pgn::{self, Entry};
 use std::sync::Arc;
 
 use crate::pgn_history::{PgnHistory, SaveTarget};
+use crate::pgn_year;
 use crate::{PendingWrite, StagingDirectory};
 
 /// A PGN change refused before publication.
@@ -346,7 +347,8 @@ pub fn replace_pgn_game(
     let mut found = None;
     let mut expected_matches = expected_game.is_none();
     let mut unread = None;
-    pgn::read_games(&old, |entry| {
+    let mut reader = VersionReader::new(&target.path, &old);
+    pgn::read_games(&mut reader, |entry| {
         if let Entry::Game {
             range,
             game: held,
@@ -367,6 +369,7 @@ pub fn replace_pgn_game(
             }
         }
     })?;
+    let version = reader.version();
     if !expected_matches {
         return Err(PgnWriteConflict::GameChanged.into());
     }
@@ -389,7 +392,8 @@ pub fn replace_pgn_game(
     };
     // Staging beside a file would otherwise bypass its write permissions.
     drop(File::options().write(true).open(&target.path)?);
-    let staged = Staged::beside(&target.path, Some(&old))?;
+    let mut staged = Staged::beside(&target.path, Some(&old))?;
+    staged.replaces = Some(version);
     let mut output = BufWriter::new(&staged.file);
     old.rewind()?;
     io::copy(&mut (&old).take(range.start), &mut output)?;
@@ -724,6 +728,21 @@ fn copy_separator(
 
 const MAX_FIELD_LENGTH: usize = 1 << 10;
 
+/// The value of a tag as a row holds it.
+pub(super) fn row_text(value: &str) -> String {
+    value[..value.floor_char_boundary(MAX_FIELD_LENGTH)]
+        .replace("\r\n", " ")
+        .replace(['\r', '\n', '\t'], " ")
+}
+
+/// The date of a game with these tags. Lichess wrote only `UTCDate` for years.
+pub(super) fn played_on<'a>(tag: impl Fn(&'static str) -> Option<&'a str>) -> Option<&'a str> {
+    let dated = |name| tag(name).filter(|date| pgn_year(date).is_some());
+    dated("Date")
+        .or_else(|| dated("UTCDate"))
+        .or_else(|| tag("Date"))
+}
+
 /// The numbered fields shown in a game list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PgnGameRow {
@@ -735,7 +754,7 @@ pub struct PgnGameRow {
     pub black: String,
     /// The result of the game, as its result marker gives it.
     pub result: String,
-    /// The `Date` tag.
+    /// The `Date` tag, or the `UTCDate` tag if only that one names a year.
     pub date: String,
     /// The `Event` tag.
     pub event: String,
@@ -756,20 +775,18 @@ impl PgnGameRow {
     }
 
     pub(super) fn from_tags(number: u64, tags: &[Tag], result: Outcome) -> Self {
-        let optional = |name| {
-            tags.iter().find(|tag| tag.name == name).map(|tag| {
-                tag.value[..tag.value.floor_char_boundary(MAX_FIELD_LENGTH)]
-                    .replace("\r\n", " ")
-                    .replace(['\r', '\n', '\t'], " ")
-            })
+        let value = |name| {
+            let tag = tags.iter().find(|tag| tag.name == name);
+            tag.map(|tag| tag.value.as_str())
         };
+        let optional = |name| value(name).map(row_text);
         let tag = |name| optional(name).unwrap_or_else(|| "?".to_owned());
         Self {
             number,
             white: tag("White"),
             black: tag("Black"),
             result: result.to_string(),
-            date: tag("Date"),
+            date: played_on(value).map_or_else(|| "?".to_owned(), row_text),
             event: tag("Event"),
             eco: optional("ECO"),
             white_elo: optional("WhiteElo"),
@@ -807,6 +824,8 @@ pub(super) struct Staged {
     pub(super) file: File,
     path: PathBuf,
     destination: PathBuf,
+    /// The version of the destination that this one was made from. `None` if there was no file.
+    replaces: Option<String>,
     _directory: Arc<StagingDirectory>,
 }
 
@@ -819,8 +838,10 @@ impl Staged {
         };
         let mut staged = Staged::beside_for_task(target, old.as_ref(), write)?;
         let mut separator: &[u8] = b"";
-        if let Some(mut old) = old {
+        if let Some(old) = old {
+            let mut old = VersionReader::new(target, old);
             let length = io::copy(&mut old, &mut staged.file)?;
+            staged.replaces = Some(old.version());
             if length > 0 {
                 let mut tail = [0; 3];
                 let start = length.saturating_sub(3);
@@ -859,13 +880,31 @@ impl Staged {
                 file,
                 path,
                 destination: destination.to_owned(),
+                replaces: None,
                 _directory: directory,
             })
         })
     }
 
-    pub(super) fn publish(self) -> io::Result<()> {
-        self.publish_if(|| Ok(()))
+    /// Refuses when the destination is no longer the file that this version was made from, so a
+    /// change that another program made in the meantime stays.
+    pub(super) fn publish(mut self) -> io::Result<()> {
+        let destination = self.destination.clone();
+        let replaces = self.replaces.take();
+        self.publish_if(|| {
+            let current = match File::open(&destination) {
+                Ok(mut file) => Some(content_version(&destination, &mut file)?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if current == replaces {
+                Ok(())
+            } else {
+                Err(io::Error::other(
+                    "The file changed while it was being saved. Try again.",
+                ))
+            }
+        })
     }
 
     pub(super) fn publish_if(

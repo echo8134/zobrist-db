@@ -13,6 +13,7 @@ use zobrist_core::rules::ChessPosition;
 
 use crate::codec::{self, Dictionary, PositionRecord};
 use crate::index_file::{Games, IndexPiece};
+use crate::pgn_file::played_on;
 use crate::query::notation;
 use crate::{Database, Indexes, OpenError, PgnGameRow, pgn_year};
 
@@ -181,11 +182,14 @@ impl Database {
         self.read_shares(numbers, |games, number| {
             let mut line = Vec::new();
             let record = games.at(number - 1)?.next_main_line(&mut line)?;
-            let date = record.tags.iter().find(|tag| tag.name == "Date");
+            let date = played_on(|name| {
+                let tag = record.tags.iter().find(|tag| tag.name == name);
+                tag.map(|tag| tag.value.as_str())
+            });
             let game = SharedGame {
                 source,
                 number,
-                year: date.and_then(|tag| pgn_year(&tag.value)),
+                year: date.and_then(pgn_year),
             };
             Ok(Some((record.fingerprint(&line, keys), game)))
         })

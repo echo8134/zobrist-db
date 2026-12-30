@@ -8,9 +8,9 @@ use std::sync::PoisonError;
 use zobrist_core::game::Move;
 use zobrist_core::rules::{ChessMove, ChessPosition, Color, Piece};
 
-use crate::codec::{Decoder, Location, Occurrence, PositionRecord, damaged};
+use crate::codec::{Decoder, Location, Occurrence, PositionRecord};
 use crate::index_file::{BLOCK_GAMES, Covered, READERS, read_together};
-use crate::{Database, OpenError, Stopped};
+use crate::{Database, OpenError};
 
 const MAX_REPERTOIRE_POSITIONS: usize = 100_000;
 
@@ -157,13 +157,7 @@ impl Database {
                 .iter()
                 .filter_map(|number| read(&mut games, *number).transpose());
             read.collect::<Result<Vec<_>, _>>()
-                .map_err(|error| match error {
-                    OpenError::Read(error) => error,
-                    OpenError::Stopped => io::Error::other(Stopped),
-                    OpenError::NotDatabase | OpenError::Version { .. } | OpenError::Damaged => {
-                        damaged()
-                    }
-                })
+                .map_err(OpenError::into_io)
         })?;
         Ok(found.into_iter().flatten().collect())
     }
@@ -188,6 +182,11 @@ impl<'a> GameReader<'a> {
     /// exactly this game.
     pub(super) fn at(&mut self, number: u64) -> Result<&mut Decoder<'a>, OpenError> {
         self.reach(number, Decoder::skip_position)
+    }
+
+    /// Like [`Self::at`], for a caller that reads only the row of each game.
+    pub(super) fn row_at(&mut self, number: u64) -> Result<&mut Decoder<'a>, OpenError> {
+        self.reach(number, Decoder::skip_row)
     }
 
     /// Like [`Self::at`], for a caller that also reads the annotations of each game.

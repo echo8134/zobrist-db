@@ -12,7 +12,7 @@
 //! | Region | Content |
 //! | --- | --- |
 //! | Cards | Blocks of 32 games, each followed by its checksum. A block starts with where its first game lies: the `u64` byte offset in Games, the index in Moves and the byte offset in Annotations. Its cards follow, packed as the blocks of a segment are. |
-//! | Years | A `u16` per game. Bits 0–13 are the year of its date or `0x3fff`, which earlier versions also wrote for a date with dashes, bits 14–15 its result as in the games. |
+//! | Years | A `u16` per game. Bits 0–13 are the year of its date or `0x3fff`, which earlier versions also wrote for a date with dashes or in `UTCDate` alone, bits 14–15 its result as in the games. |
 //! | Lists | The tables of `list_tables.rs`. |
 //! | Tag values | The `u64` offset in Tag values of every 32nd string from the first that no earlier index covers, in groups of 512, each followed by its checksum. |
 //! | Positions | For each bucket, the lists it refers to and then the bucket. |
@@ -23,7 +23,8 @@
 //! A card has a byte of flags (bits 0–1 the result, bit 2 a set-up position, bits 3–5 whether
 //! an ECO code, White's and Black's ratings follow), the number of main-line moves, the distance
 //! in Games from the first game of the block if it has a set-up position, and the texts of a game
-//! row: White, Black, date, event, then those named by the flags. A text is one more than its
+//! row: White, Black, date, event, then those named by the flags. Earlier versions left out a date
+//! that only `UTCDate` names. A text is one more than its
 //! number of bytes and its bytes, or a zero if it equals that text of the game before.
 //!
 //! ## Positions
@@ -76,7 +77,7 @@ use crate::codec::{
     Decoder, IndexedGame, Location, damaged, read_number, result_code, result_from_code,
     write_number,
 };
-use crate::list_tables::{ListFields, ListTables, Selection};
+use crate::list_tables::{ListFields, ListTables, Selection, SortedTexts};
 use crate::packing::{self, BitReader, BitWriter};
 use crate::storage::{PartReader, Source, VALUES};
 use crate::writer::Output;
@@ -904,11 +905,13 @@ pub(super) struct IndexPiece {
     blocks: Vec<u64>,
     buckets: Vec<u64>,
     years: OnceLock<Vec<u16>>,
-    dates: OnceLock<Vec<u32>>,
+    calendar_days: OnceLock<Vec<u32>>,
     lower_ratings: OnceLock<Vec<u16>>,
     years_offset: u64,
     years_checksum: u32,
     pub lists: ListTables,
+    /// See [`Database::dates`].
+    pub dates: OnceLock<Option<SortedTexts>>,
     values_offset: u64,
 }
 
@@ -1086,20 +1089,21 @@ impl IndexPiece {
             blocks: numbers(blocks),
             buckets: numbers(buckets),
             years: OnceLock::new(),
-            dates: OnceLock::new(),
+            calendar_days: OnceLock::new(),
             lower_ratings: OnceLock::new(),
             years_offset,
             years_checksum,
             lists,
+            dates: OnceLock::new(),
             values_offset,
         })
     }
 
     /// Reads every region and finds damage. The directories were verified when it was opened.
     pub(super) fn verify(&self) -> io::Result<()> {
-        let mut every_game = self.select(&[])?;
-        self.visit_rows(&every_game, &|(), _| (), &mut |()| ())?;
-        self.years()?;
+        let mut every_game = self.every_game()?;
+        self.visit_rows(&every_game, None, &|(), _| (), &mut |()| ())?;
+        self.stored_years()?;
         self.verify_lists(&mut every_game)?;
         let blocks = self.values().div_ceil(VALUE_STRIDE);
         for block in (0..blocks).step_by(GROUP) {
@@ -1234,10 +1238,11 @@ impl IndexPiece {
     }
 
     /// Runs this work for the rows of adjacent games on several cores and hands over the results
-    /// in the order of the games.
+    /// in the order of the games. The rows get these dates if there are any.
     pub(super) fn visit_rows<T: Default + Send>(
         &self,
         selection: &Selection,
+        dates: Option<&SortedTexts>,
         visit: &(impl Fn(&mut T, &PgnGameRow) + Sync),
         take: &mut impl FnMut(T),
     ) -> io::Result<()> {
@@ -1283,6 +1288,9 @@ impl IndexPiece {
                         stored.read()?;
                         if selection.contains(game) {
                             stored.copy_to(&mut row)?;
+                            if let Some(dates) = dates {
+                                dates.of_game(game).clone_into(&mut row.date);
+                            }
                             visit(&mut visited, &row);
                         }
                     }
@@ -1336,22 +1344,23 @@ impl IndexPiece {
     }
 
     /// The year and result of every game.
-    pub(super) fn years(&self) -> io::Result<&[u16]> {
+    pub(super) fn years(&self, database: &Database) -> io::Result<&[u16]> {
         if let Some(years) = self.years.get() {
             return Ok(years);
         }
+        let mut years = self.stored_years()?;
+        self.add_missing_years(database, &mut years)?;
+        Ok(self.years.get_or_init(|| years))
+    }
+
+    fn stored_years(&self) -> io::Result<Vec<u16>> {
         let length = usize::try_from(self.games() * 2).map_err(|_| damaged())?;
         let bytes = self.bytes(self.years_offset, length)?;
         if crc32fast::hash(&bytes) != self.years_checksum {
             return Err(damaged());
         }
         let (years, _) = bytes.as_chunks();
-        let mut years = years
-            .iter()
-            .map(|year| u16::from_le_bytes(*year))
-            .collect::<Vec<_>>();
-        self.add_years_with_dashes(&mut years)?;
-        Ok(self.years.get_or_init(|| years))
+        Ok(years.iter().map(|year| u16::from_le_bytes(*year)).collect())
     }
 
     pub(super) fn find(&self, target: &ChessPosition) -> io::Result<Games> {
@@ -1473,6 +1482,7 @@ impl IndexPiece {
     /// test the same games without reading their individual cards.
     pub(super) fn result_filter<'a>(
         &'a self,
+        database: &Database,
         years: Option<&'a RangeInclusive<u16>>,
         dates: Option<&'a RangeInclusive<u32>>,
         minimum_rating: Option<u16>,
@@ -1480,15 +1490,16 @@ impl IndexPiece {
         if years.is_none() && dates.is_none() && minimum_rating.is_none() {
             return Ok(None);
         }
-        let packed = self.years()?;
+        let packed = self.years(database)?;
         let dates = dates
             .map(|range| {
-                cached_column(&self.dates, || self.game_dates()).map(|values| (range, values))
+                cached_column(&self.calendar_days, || self.game_dates(database))
+                    .map(|values| (range, values))
             })
             .transpose()?;
         let ratings = minimum_rating
             .map(|minimum| {
-                cached_column(&self.lower_ratings, || self.lower_ratings())
+                cached_column(&self.lower_ratings, || self.lower_ratings(packed))
                     .map(|values| (minimum, values))
             })
             .transpose()?;

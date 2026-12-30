@@ -17,18 +17,24 @@
 //! | Groups | The `u64` offset of each group of the order, and of the end of the last one. |
 
 use std::array;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io;
+use std::iter;
 use std::ops::{Range, RangeInclusive};
+use std::sync::Arc;
 
-use crate::codec::{damaged, read_number, write_number};
+use crate::codec::{Decoder, Dictionary, Location, damaged, read_number, write_number};
 use crate::conditions::{NameTest, Test};
 use crate::index_file::{
-    IndexPiece, add_year, in_order, known_year, packed_year, seal, too_large, unseal, write_table,
+    Card, IndexPiece, add_year, in_order, known_year, packed_year, seal, too_large, unseal,
+    write_table,
 };
+use crate::pgn_file::row_text;
 use crate::query::{RESULTS, pgn_date, pgn_eco, pgn_rating, pgn_year};
 use crate::writer::Output;
-use crate::{PgnGameRow, read_bytes};
+use crate::{Database, OpenError, PgnGameRow, read_bytes};
 
 /// White, Black, the date and the event.
 pub(super) const COLUMNS: usize = 4;
@@ -51,15 +57,35 @@ struct Texts {
     games: Vec<u32>,
 }
 
+/// The distinct texts of a column in ascending order, and which of them each game has.
+#[derive(Debug)]
+pub(super) struct SortedTexts {
+    texts: Vec<String>,
+    games: Vec<u32>,
+    /// The texts as their region holds them.
+    rows: Vec<u8>,
+    /// The games in the order of their texts and then of their numbers.
+    order: Vec<u32>,
+}
+
+impl SortedTexts {
+    pub(super) fn of_game(&self, game: usize) -> &str {
+        &self.texts[self.games[game] as usize]
+    }
+}
+
 impl Texts {
+    fn place(&mut self, text: &str) -> io::Result<u32> {
+        if let Some(place) = self.known.get(text) {
+            return Ok(*place);
+        }
+        let place = u32::try_from(self.known.len()).map_err(|_| too_large())?;
+        self.known.insert(text.to_owned(), place);
+        Ok(place)
+    }
+
     fn add(&mut self, text: &str) -> io::Result<()> {
-        let place = if let Some(place) = self.known.get(text) {
-            *place
-        } else {
-            let place = u32::try_from(self.known.len()).map_err(|_| too_large())?;
-            self.known.insert(text.to_owned(), place);
-            place
-        };
+        let place = self.place(text)?;
         self.games.push(place);
         Ok(())
     }
@@ -75,39 +101,54 @@ impl Texts {
         Ok(())
     }
 
-    /// Writes the three regions. The offsets count from the start of the index.
-    fn write(self, output: &mut Output, index_start: u64) -> io::Result<Column> {
+    fn sorted(self) -> SortedTexts {
         let mut texts = self.known.into_iter().collect::<Vec<_>>();
         texts.sort_unstable();
+        let (texts, places): (Vec<_>, Vec<_>) = texts.into_iter().unzip();
+        let mut sorted = vec![0; places.len()];
+        for (text, place) in (0..).zip(places) {
+            sorted[place as usize] = text;
+        }
+        let mut games = self.games;
         let mut counts = vec![0_usize; texts.len()];
-        for text in &self.games {
+        for text in &mut games {
+            *text = sorted[*text as usize];
             counts[*text as usize] += 1;
         }
-        let texts_offset = output.offset - index_start;
         let mut next = 0;
-        let mut ranks = vec![0; texts.len()];
+        let mut ranks = Vec::with_capacity(texts.len());
+        let mut rows = Vec::new();
         let mut before = "";
-        let rows = texts.iter().map(|(text, place)| {
-            let games = counts[*place as usize];
-            ranks[*place as usize] = next;
-            next += games;
+        for (text, count) in texts.iter().zip(counts) {
+            ranks.push(next);
+            next += count;
             let pairs = text.bytes().zip(before.bytes());
             let shared = pairs.take_while(|(byte, other)| byte == other).count();
             before = text;
-            let mut row = Vec::with_capacity(text.len() + 4);
-            write_number(&mut row, games as u64);
-            write_number(&mut row, shared as u64);
-            write_number(&mut row, (text.len() - shared) as u64);
-            row.extend_from_slice(&text.as_bytes()[shared..]);
-            row
-        });
-        let texts_checksum = write_table(output, rows)?;
-        let mut order = vec![0; self.games.len()];
-        for (game, text) in (0_u32..).zip(&self.games) {
+            write_number(&mut rows, count as u64);
+            write_number(&mut rows, shared as u64);
+            write_number(&mut rows, (text.len() - shared) as u64);
+            rows.extend_from_slice(&text.as_bytes()[shared..]);
+        }
+        let mut order = vec![0; games.len()];
+        for (game, text) in (0..).zip(&games) {
             let rank = &mut ranks[*text as usize];
             order[*rank] = game;
             *rank += 1;
         }
+        SortedTexts {
+            texts,
+            games,
+            rows,
+            order,
+        }
+    }
+
+    /// Writes the three regions. The offsets count from the start of the index.
+    fn write(self, output: &mut Output, index_start: u64) -> io::Result<Column> {
+        let SortedTexts { rows, order, .. } = self.sorted();
+        let texts_offset = output.offset - index_start;
+        let texts_checksum = write_table(output, iter::once(rows))?;
         let order_offset = output.offset - index_start;
         let mut groups = Vec::with_capacity(order.len() / GROUP_RANKS + 2);
         let mut bytes = Vec::new();
@@ -359,9 +400,22 @@ impl Selection {
 }
 
 impl IndexPiece {
+    pub(super) fn every_game(&self) -> io::Result<Selection> {
+        let mut every = Selection::none(usize::try_from(self.games()).map_err(|_| damaged())?);
+        every.words.fill(u64::MAX);
+        if let Some(last) = every.words.last_mut() {
+            *last >>= every.games.next_multiple_of(64) - every.games;
+        }
+        Ok(every)
+    }
+
     /// The games that pass every test of a year or a result. One table holds both, so that a
     /// single pass over it answers all of these tests.
-    fn select_years_and_results(&self, tests: &[Test]) -> io::Result<Selection> {
+    fn select_years_and_results(
+        &self,
+        database: &Database,
+        tests: &[Test],
+    ) -> io::Result<Selection> {
         let mut wanted_years: Option<RangeInclusive<u16>> = None;
         let mut wanted_results = [true; 4];
         for test in tests {
@@ -375,14 +429,9 @@ impl IndexPiece {
             }
         }
         if wanted_years.is_none() && wanted_results == [true; 4] {
-            let mut every = Selection::none(usize::try_from(self.games()).map_err(|_| damaged())?);
-            every.words.fill(u64::MAX);
-            if let Some(last) = every.words.last_mut() {
-                *last >>= every.games.next_multiple_of(64) - every.games;
-            }
-            return Ok(every);
+            return self.every_game();
         }
-        Ok(Selection::of(self.years()?, |packed| {
+        Ok(Selection::of(self.years(database)?, |packed| {
             wanted_results[usize::from(packed >> 14)]
                 && wanted_years.as_ref().is_none_or(|years| {
                     known_year(*packed).is_some_and(|year| years.contains(&year))
@@ -391,8 +440,8 @@ impl IndexPiece {
     }
 
     /// The games that pass every test.
-    pub(super) fn select(&self, tests: &[Test]) -> io::Result<Selection> {
-        let mut selection = self.select_years_and_results(tests)?;
+    pub(super) fn select(&self, database: &Database, tests: &[Test]) -> io::Result<Selection> {
+        let mut selection = self.select_years_and_results(database, tests)?;
         for test in tests {
             match test {
                 Test::Player(player) => {
@@ -442,7 +491,7 @@ impl IndexPiece {
         self.retain(every_game, self.lists.ratings, |_: [u8; 4]| true)?;
         self.retain(every_game, self.lists.codes, |_: [u8; 2]| true)?;
         for column in 0..COLUMNS {
-            let mut texts = self.ordered(column)?;
+            let mut texts = self.stored_texts(column)?;
             while texts.advance()? {
                 texts.visit(|_| ())?;
             }
@@ -451,9 +500,15 @@ impl IndexPiece {
     }
 
     /// The selected games with this stored code of a result.
-    pub(super) fn select_result(&self, selection: &Selection, code: u8) -> io::Result<Selection> {
-        let mut with_result =
-            Selection::of(self.years()?, |packed| packed >> 14 == u16::from(code));
+    pub(super) fn select_result(
+        &self,
+        database: &Database,
+        selection: &Selection,
+        code: u8,
+    ) -> io::Result<Selection> {
+        let mut with_result = Selection::of(self.years(database)?, |packed| {
+            packed >> 14 == u16::from(code)
+        });
         with_result.keep(selection);
         Ok(with_result.counted())
     }
@@ -503,7 +558,7 @@ impl IndexPiece {
     /// The games with such a name in a column.
     fn named(&self, column: usize, name: &NameTest) -> io::Result<Selection> {
         let mut named = Selection::none(usize::try_from(self.games()).map_err(|_| damaged())?);
-        let mut texts = self.ordered(column)?;
+        let mut texts = self.stored_texts(column)?;
         while texts.advance()? {
             if name.may_be_in_name(&texts.text)
                 && name.finds(str::from_utf8(&texts.text).map_err(|_| damaged())?)
@@ -519,13 +574,14 @@ impl IndexPiece {
     /// order. A text without a selected game is left out.
     pub(super) fn fold_texts<const N: usize, T: Send>(
         &self,
+        database: &Database,
         selection: &Selection,
         columns: [usize; N],
         wanted: impl Fn(&str) -> bool,
         fold: impl Fn([GamesOfText<'_>; N]) -> T + Sync,
     ) -> io::Result<Vec<(String, T)>> {
-        let facts = self.game_facts()?;
-        let columns = columns.iter().map(|column| self.ordered(*column));
+        let facts = self.game_facts(database)?;
+        let columns = columns.iter().map(|column| self.stored_texts(*column));
         let mut columns = columns.collect::<io::Result<Vec<_>>>()?;
         let jobs = join_texts::<N>(&mut columns, wanted)?;
         let mut all = Vec::with_capacity(jobs.iter().map(Vec::len).sum());
@@ -557,17 +613,23 @@ impl IndexPiece {
     }
 
     /// Reads what the tables say about each game beside its texts.
-    pub(super) fn game_facts(&self) -> io::Result<Vec<GameFacts>> {
-        self.read_ratings(|year, ratings| GameFacts { year, ratings })
+    pub(super) fn game_facts(&self, database: &Database) -> io::Result<Vec<GameFacts>> {
+        self.read_ratings(self.years(database)?, |year, ratings| GameFacts {
+            year,
+            ratings,
+        })
     }
 
     /// The lower of the two ratings, zero if either one is missing.
-    pub(super) fn lower_ratings(&self) -> io::Result<Vec<u16>> {
-        self.read_ratings(|_, [white, black]| white.min(black))
+    pub(super) fn lower_ratings(&self, years: &[u16]) -> io::Result<Vec<u16>> {
+        self.read_ratings(years, |_, [white, black]| white.min(black))
     }
 
-    fn read_ratings<T>(&self, entry: impl Fn(u16, [u16; 2]) -> T) -> io::Result<Vec<T>> {
-        let years = self.years()?;
+    fn read_ratings<T>(
+        &self,
+        years: &[u16],
+        entry: impl Fn(u16, [u16; 2]) -> T,
+    ) -> io::Result<Vec<T>> {
         let mut facts = Vec::with_capacity(years.len());
         let mut offset = self.lists.ratings;
         for years in years.chunks(GROUP_GAMES) {
@@ -586,9 +648,9 @@ impl IndexPiece {
     }
 
     /// Complete dates in game order. Zero marks an unknown or invalid day.
-    pub(super) fn game_dates(&self) -> io::Result<Vec<u32>> {
+    pub(super) fn game_dates(&self, database: &Database) -> io::Result<Vec<u32>> {
         let mut dates = vec![0; usize::try_from(self.games()).map_err(|_| damaged())?];
-        let mut texts = self.ordered(DATE)?;
+        let mut texts = self.ordered(database, DATE)?;
         while texts.advance()? {
             let text = str::from_utf8(&texts.text).map_err(|_| damaged())?;
             if let Some(date) = pgn_date(text) {
@@ -598,11 +660,17 @@ impl IndexPiece {
         Ok(dates)
     }
 
-    /// Adds the years of dates with dashes, which an index of an earlier version lacks.
-    pub(super) fn add_years_with_dashes(&self, years: &mut [u16]) -> io::Result<()> {
-        let mut dates = self.ordered(DATE)?;
+    /// Adds the years that an index of an earlier version lacks, which are those of dates with
+    /// dashes or in `UTCDate` alone.
+    pub(super) fn add_missing_years(
+        &self,
+        database: &Database,
+        years: &mut [u16],
+    ) -> io::Result<()> {
+        let lacks_dates = database.dates(self)?.is_some();
+        let mut dates = self.ordered(database, DATE)?;
         while dates.advance()? {
-            if dates.text.contains(&b'-')
+            if (lacks_dates || dates.text.contains(&b'-'))
                 && let Some(year) = pgn_year(str::from_utf8(&dates.text).map_err(|_| damaged())?)
             {
                 dates.visit(|game| add_year(&mut years[game], year))?;
@@ -611,8 +679,18 @@ impl IndexPiece {
         Ok(())
     }
 
-    /// Reads the texts of a column in ascending order.
-    fn ordered(&self, column: usize) -> io::Result<OrderedTexts<'_>> {
+    /// The texts of a column in ascending order.
+    fn ordered<'a>(&'a self, database: &Database, column: usize) -> io::Result<OrderedTexts<'a>> {
+        if column == DATE
+            && let Some(dates) = database.dates(self)?
+        {
+            return Ok(OrderedTexts::new(&dates.rows, Order::Known(&dates.order)));
+        }
+        self.stored_texts(column)
+    }
+
+    /// Reads the texts of a column in ascending order as the index holds them.
+    fn stored_texts(&self, column: usize) -> io::Result<OrderedTexts<'_>> {
         let Column {
             offsets: [texts, order, groups],
             checksums: [texts_checksum, groups_checksum],
@@ -630,17 +708,13 @@ impl IndexPiece {
         let groups = read(groups, Some(count * 8), groups_checksum)?;
         let (groups, _) = groups.as_chunks();
         let groups = groups.iter().map(|group| u64::from_le_bytes(*group));
-        Ok(OrderedTexts {
-            bytes: read(texts, order.checked_sub(texts), texts_checksum)?,
-            next: 0,
-            order: Order {
+        Ok(OrderedTexts::new(
+            read(texts, order.checked_sub(texts), texts_checksum)?,
+            Order::Stored {
                 piece: self,
                 groups: groups.collect(),
             },
-            loaded: LoadedGroup::default(),
-            text: Vec::new(),
-            ranks: 0..0,
-        })
+        ))
     }
 
     /// Reads a group of an order that starts and ends at these offsets.
@@ -673,10 +747,117 @@ impl IndexPiece {
     }
 }
 
+impl Database {
+    /// The dates of the games of an index if an earlier version wrote it without those that only
+    /// a `UTCDate` tag names. The first call reads the tags of all its games without a year.
+    pub(super) fn dates<'a>(&self, piece: &'a IndexPiece) -> io::Result<Option<&'a SortedTexts>> {
+        if let Some(dates) = piece.dates.get() {
+            return Ok(dates.as_ref());
+        }
+        let dates = self.read_dates(piece)?;
+        Ok(piece.dates.get_or_init(|| dates).as_ref())
+    }
+
+    fn read_dates(&self, piece: &IndexPiece) -> io::Result<Option<SortedTexts>> {
+        if !Dictionary::on_demand(self)?.has_name("UTCDate") {
+            return Ok(None);
+        }
+        let first = piece.before.games + 1;
+        let mut undated = Vec::new();
+        let mut stored = piece.stored_texts(DATE)?;
+        while stored.advance()? {
+            let date = str::from_utf8(&stored.text).map_err(|_| damaged())?;
+            if pgn_year(date).is_none() {
+                stored.visit(|game| undated.push(first + game as u64))?;
+            }
+        }
+        undated.sort_unstable();
+        let missing = self.utc_dates(&undated)?;
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let games = usize::try_from(piece.games()).map_err(|_| damaged())?;
+        let mut dates = Texts {
+            known: HashMap::new(),
+            games: vec![u32::MAX; games],
+        };
+        for (number, date) in missing {
+            let game = usize::try_from(number - first).map_err(|_| damaged())?;
+            dates.games[game] = dates.place(&date)?;
+        }
+        let mut stored = piece.stored_texts(DATE)?;
+        while stored.advance()? {
+            let mut left = Vec::new();
+            stored.visit(|game| {
+                if dates.games[game] == u32::MAX {
+                    left.push(game);
+                }
+            })?;
+            if !left.is_empty() {
+                let date = str::from_utf8(&stored.text).map_err(|_| damaged())?;
+                let place = dates.place(date)?;
+                for game in left {
+                    dates.games[game] = place;
+                }
+            }
+        }
+        // A damaged order can name one game twice and another never.
+        if dates.games.contains(&u32::MAX) {
+            return Err(damaged());
+        }
+        Ok(Some(dates.sorted()))
+    }
+
+    /// The dates that `UTCDate` gives to those of these games that have one there.
+    fn utc_dates(&self, numbers: &[u64]) -> io::Result<Vec<(u64, Arc<str>)>> {
+        let found = self
+            .read_shares(numbers, |games, number| {
+                let index = games.row_at(number - 1)?.next_utc_date()?;
+                Ok(index.map(|index| (number, index)))
+            })
+            .map_err(OpenError::into_io)?;
+        // Many games share a day.
+        let mut known = HashMap::new();
+        let mut decoder = Decoder::for_few_games(self, 0, Location::default())?;
+        let mut dates = Vec::with_capacity(found.len());
+        for (number, index) in found {
+            let date = match known.entry(index) {
+                Entry::Occupied(date) => date.into_mut(),
+                Entry::Vacant(place) => {
+                    let date = decoder.value(index)?;
+                    place.insert(pgn_year(&date).map(|_| Arc::from(row_text(&date))))
+                }
+            };
+            dates.extend(date.clone().map(|date| (number, date)));
+        }
+        Ok(dates)
+    }
+
+    /// Adds the dates that an index of an earlier version lacks to these cards, which are in the
+    /// order of their games.
+    pub(super) fn with_dates(&self, mut cards: Vec<Card>) -> io::Result<Vec<Card>> {
+        if Dictionary::on_demand(self)?.has_name("UTCDate") {
+            let rows = cards.iter().map(|card| &card.row);
+            let undated = rows.filter(|row| pgn_year(&row.date).is_none());
+            let undated: Vec<_> = undated.map(|row| row.number).collect();
+            let mut missing = self.utc_dates(&undated)?.into_iter().peekable();
+            for card in &mut cards {
+                if let Some((_, date)) = missing.next_if(|(number, _)| *number == card.row.number) {
+                    date.as_ref().clone_into(&mut card.row.date);
+                }
+            }
+        }
+        Ok(cards)
+    }
+}
+
 /// The games of an index in the order of a column.
-struct Order<'a> {
-    piece: &'a IndexPiece,
-    groups: Vec<u64>,
+enum Order<'a> {
+    Stored {
+        piece: &'a IndexPiece,
+        groups: Vec<u64>,
+    },
+    Known(&'a [u32]),
 }
 
 /// The selected games of adjacent texts in the order of a column.
@@ -714,6 +895,13 @@ struct LoadedGroup {
 }
 
 impl Order<'_> {
+    fn games(&self) -> io::Result<usize> {
+        match self {
+            Self::Stored { piece, .. } => usize::try_from(piece.games()).map_err(|_| damaged()),
+            Self::Known(order) => Ok(order.len()),
+        }
+    }
+
     /// Reads the selected games of texts with these ranks.
     fn read_texts(
         &self,
@@ -748,19 +936,22 @@ impl Order<'_> {
         loaded: &mut LoadedGroup,
         mut visit: impl FnMut(usize),
     ) -> io::Result<()> {
+        let (piece, groups) = match self {
+            Self::Stored { piece, groups } => (piece, groups),
+            Self::Known(order) => {
+                order[ranks].iter().for_each(|game| visit(*game as usize));
+                return Ok(());
+            }
+        };
         while !ranks.is_empty() {
             let group = ranks.start / GROUP_RANKS;
             let first = group * GROUP_RANKS;
             if loaded.number != Some(group) {
-                let [start, end] = self.groups[group..]
-                    .first_chunk()
-                    .copied()
-                    .ok_or_else(damaged)?;
-                let games = usize::try_from(self.piece.games()).map_err(|_| damaged())?;
+                let [start, end] = groups[group..].first_chunk().copied().ok_or_else(damaged)?;
+                let games = usize::try_from(piece.games()).map_err(|_| damaged())?;
                 let count = GROUP_RANKS.min(games - first);
                 loaded.number = None;
-                self.piece
-                    .read_order(start..end, count, &mut loaded.games)?;
+                piece.read_order(start..end, count, &mut loaded.games)?;
                 loaded.number = Some(group);
             }
             let end = ranks.end.min(first + loaded.games.len());
@@ -776,7 +967,7 @@ impl Order<'_> {
 /// The distinct texts of a column one after the other, with the games of each.
 struct OrderedTexts<'a> {
     /// All stored texts, and where the one after the current text starts.
-    bytes: Vec<u8>,
+    bytes: Cow<'a, [u8]>,
     next: usize,
     order: Order<'a>,
     loaded: LoadedGroup,
@@ -785,11 +976,22 @@ struct OrderedTexts<'a> {
     ranks: Range<usize>,
 }
 
-impl OrderedTexts<'_> {
+impl<'a> OrderedTexts<'a> {
+    fn new(bytes: impl Into<Cow<'a, [u8]>>, order: Order<'a>) -> Self {
+        Self {
+            bytes: bytes.into(),
+            next: 0,
+            order,
+            loaded: LoadedGroup::default(),
+            text: Vec::new(),
+            ranks: 0..0,
+        }
+    }
+
     /// Goes to the next text. After the last one it returns false.
     fn advance(&mut self) -> io::Result<bool> {
         let mut input = &self.bytes[self.next..];
-        let games = usize::try_from(self.order.piece.games()).map_err(|_| damaged())?;
+        let games = self.order.games()?;
         if input.is_empty() {
             let is_whole = self.ranks.end == games;
             self.ranks = games..games;
@@ -861,6 +1063,7 @@ fn join_texts<const N: usize>(
 /// Finds the games of one page in the order of a column. Its texts can lie in several indexes, and
 /// in later games without one.
 pub(super) struct PageSearch<'a> {
+    pub database: &'a Database,
     pub column: usize,
     pub descending: bool,
     /// The ranks of the wanted games among all selected ones.
@@ -877,7 +1080,7 @@ impl PageSearch<'_> {
     pub(super) fn games(&self) -> io::Result<Vec<u64>> {
         let mut sources = Vec::with_capacity(self.pieces.len());
         for (piece, selection) in self.pieces {
-            let mut texts = piece.ordered(self.column)?;
+            let mut texts = piece.ordered(self.database, self.column)?;
             if texts.advance()? {
                 sources.push((texts, piece.before.games, selection));
             }

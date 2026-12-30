@@ -221,6 +221,58 @@ fn a_game_that_cannot_be_written_leaves_the_target_intact() -> io::Result<()> {
     fs::remove_file(path)
 }
 
+#[test]
+fn a_change_by_another_program_during_an_append_stays_in_the_file() -> io::Result<()> {
+    let root = target("change-during-append");
+    fs::create_dir(&root)?;
+    let path = root.join("Club.pgn");
+    let changed = b"1. c4 {From another program} *\n";
+    for history in [None, Some(history(&root))] {
+        fs::write(&path, OLD_GAME)?;
+        let error = add_pgn_games(&path, history, |append| {
+            append(&game(NEW_GAME)?)?;
+            fs::write(&path, changed)
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The file changed while it was being saved. Try again."
+        );
+        assert_eq!(fs::read(&path)?, changed);
+        assert_eq!(pgn_states(&path, &root)?, []);
+
+        let (added, warning) = add_pgn_games(&path, history, |append| append(&game(NEW_GAME)?))?;
+        assert_eq!((added, warning), (1, None));
+        assert_eq!(
+            fs::read(&path)?,
+            [&changed[..], b"\n", NEW_GAME, b"\n"].concat()
+        );
+    }
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn a_file_created_or_deleted_during_an_append_stays_so() -> io::Result<()> {
+    let root = target("creation-during-append");
+    fs::create_dir(&root)?;
+    let path = root.join("Club.pgn");
+    for history in [None, Some(history(&root))] {
+        add_pgn_games(&path, history, |append| {
+            append(&game(NEW_GAME)?)?;
+            fs::write(&path, OLD_GAME)
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&path)?, OLD_GAME);
+        add_pgn_games(&path, history, |append| {
+            append(&game(NEW_GAME)?)?;
+            fs::remove_file(&path)
+        })
+        .unwrap_err();
+        assert!(!path.try_exists()?);
+    }
+    fs::remove_dir_all(root)
+}
+
 #[cfg(unix)]
 #[test]
 fn adding_through_a_symbolic_link_preserves_it_and_updates_its_destination() -> io::Result<()> {
