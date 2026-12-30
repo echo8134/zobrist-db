@@ -24,7 +24,9 @@ mod scanner;
 use scanner::read_entries;
 
 const MARKED_TAG_LINE: &str = "\u{feff}[";
-const SUPPORTED_TAG_LINE_LENGTH: usize = 1 << 16;
+/// Applies to a tag line in a file and to its written form, which takes up to twice the bytes.
+/// Earlier versions accepted 64 KiB in a file, so every tag that they stored can be written.
+const SUPPORTED_TAG_LINE_LENGTH: usize = 1 << 17;
 
 const MAX_COMMENT_LENGTH: usize = 1 << 20;
 
@@ -172,15 +174,24 @@ pub(super) fn escaped_tag_value(name: &str, value: &str) -> io::Result<String> {
             format!("PGN tag {name} contains a line break"),
         ));
     }
-    let value = value.replace('\\', "\\\\").replace('"', "\\\"");
-    // The reader needs the bytes from '[' through the closing quote in one buffer.
-    if name.len() + value.len() + 4 > SUPPORTED_TAG_LINE_LENGTH {
+    if written_tag_length(name, value) > SUPPORTED_TAG_LINE_LENGTH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("PGN tag {name} exceeds the supported UTF-8 tag length"),
         ));
     }
-    Ok(value)
+    Ok(value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The bytes from `[` through the closing quote of a written tag. The reader needs them in one
+/// buffer. It also refuses a tag that would not fit once it is written, because Latin-1 letters
+/// and lone backslashes take more bytes then.
+fn written_tag_length(name: &str, value: &str) -> usize {
+    let escapes = value
+        .bytes()
+        .filter(|byte| matches!(byte, b'\\' | b'"'))
+        .count();
+    name.len() + value.len() + escapes + 4
 }
 
 fn write_line(steps: Steps<'_>, output: &mut impl Write) -> io::Result<()> {
@@ -297,8 +308,9 @@ pub enum Reason {
     /// square that the board rules out are left out instead. The game starts from the
     /// standard position and keeps no moves. The tag stays in the tag list as written.
     InvalidFen,
-    /// A tag line is longer than the reader accepts, or the source ends inside it. The game
-    /// keeps its other tags.
+    /// A tag line is longer than the reader accepts, as it stands in the source or as
+    /// [`write_game`] would write it, or the source ends inside it. The game keeps its other
+    /// tags.
     UnreadableTagLine,
     /// A comment is still open at the end of the source.
     UnclosedComment,
