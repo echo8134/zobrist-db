@@ -13,7 +13,7 @@ use zobrist_core::editor::{
     MoveSymbol, NoSuchPlace, Place, PlayError, PositionSymbol, TagError,
 };
 use zobrist_core::ending::Ending;
-use zobrist_core::game::{Game, MAX_VARIATION_DEPTH, Outcome, Tag};
+use zobrist_core::game::{Game, GameBuilder, MAX_VARIATION_DEPTH, Outcome, Tag};
 use zobrist_core::openings::Opening;
 use zobrist_core::pgn::{self, Entry};
 use zobrist_core::rules::{
@@ -276,14 +276,14 @@ fn following_a_line_adds_its_missing_moves_in_one_edit_and_undo_returns_to_the_o
     let before = "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. c3 {Alapin})) (1... e6) 2. Nf3 {Main} *\n";
     for (line, place, after) in [
         (
-            "c7c5 g1f3 d7d6 d2d4",
-            vec![0, 1, 0, 0, 0],
-            "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. c3 {Alapin}) 2... d6 3. d4) (1... e6) 2. Nf3 {Main} *\n",
-        ),
-        (
             "c7c5 b1c3 b8c6",
             vec![0, 1, 2, 0],
             "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. c3 {Alapin}) (2. Nc3 Nc6)) (1... e6) 2. Nf3 {Main} *\n",
+        ),
+        (
+            "c7c5 g1f3 d7d6 d2d4",
+            vec![0, 1, 0, 0, 0],
+            "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. c3 {Alapin}) 2... d6 3. d4) (1... e6) 2. Nf3 {Main} *\n",
         ),
         (
             "e7e5 g1f3 b8c6",
@@ -327,6 +327,32 @@ fn following_a_line_finds_it_behind_another_copy_of_its_first_moves() -> io::Res
         &[0, 2, 0, 1],
         "1. e4 c5 (1... e5 2. Nf3) (1... e5 2. Nc3 Nf6 (2... Nc6)) *\n",
     )
+}
+
+#[test]
+fn following_a_line_reaches_the_end_of_a_very_long_game() -> io::Result<()> {
+    let known = uci_line(&"g1f3 g8f6 f3g1 f6g8 ".repeat(2_500))?;
+    let mut builder = GameBuilder::new(Vec::new(), ChessPosition::default());
+    for &coordinates in &known {
+        builder.play_uci(coordinates).unwrap();
+    }
+    let game = builder.finish(Outcome::Unknown);
+    let mut editor = GameEditor::new(game.clone());
+    assert_eq!(editor.follow_line(&known), Ok(false));
+    assert_eq!(editor.place(), &Place(vec![0; known.len()]));
+    assert!(!editor.can_undo());
+
+    editor.go_to(Place::default()).unwrap();
+    let longer = [known, uci_line("e2e4 e7e5")?].concat();
+    assert_eq!(editor.follow_line(&longer), Ok(true));
+    assert_eq!(editor.place(), &Place(vec![0; longer.len()]));
+    let end = editor.position().clone();
+    editor.go_to(Place(vec![0; longer.len()])).unwrap();
+    assert_eq!(editor.position(), &end);
+    assert!(editor.undo());
+    assert_eq!(editor.place(), &Place::default());
+    assert_eq!(editor.game(), &game);
+    Ok(())
 }
 
 #[test]
