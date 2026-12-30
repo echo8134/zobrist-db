@@ -5,7 +5,7 @@ use std::io::{self, Read};
 
 use super::{
     Collector, Entry, EntryEnd, Input, MARKED_TAG_LINE, MoveWord, Reason,
-    SUPPORTED_TAG_LINE_LENGTH, decode_utf8_or_latin1,
+    SUPPORTED_TAG_LINE_LENGTH, decode_utf8_or_latin1, written_tag_length,
 };
 use crate::game::{AnnotationSymbol, Outcome, Tag};
 use crate::rules::{Piece, PieceMove, Square, Wing, WrittenMove};
@@ -293,7 +293,9 @@ impl<R: Read> Scanner<R> {
                         if byte == b'"' {
                             self.tag_bracket()?;
                         }
-                        return Ok(Some(Ok(tag)));
+                        let fits =
+                            written_tag_length(&tag.name, &tag.value) <= SUPPORTED_TAG_LINE_LENGTH;
+                        return Ok(Some(if fits { Ok(tag) } else { Err(()) }));
                     }
                     _ => {}
                 }

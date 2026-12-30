@@ -1430,7 +1430,7 @@ fn refused_tag_edits_preserve_the_game_and_its_history() -> io::Result<()> {
             assert_eq!(editor.set_tag(tag, value), Err(TagError::LineBreak));
         }
     }
-    let too_long_once_escaped = "\\".repeat(32_764);
+    let too_long_once_escaped = "\\".repeat(65_532);
     for value in ["A\u{feff}[B", &too_long_once_escaped] {
         assert_eq!(
             editor.set_tag(EditableTag::White, value),
