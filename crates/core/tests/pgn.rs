@@ -802,6 +802,83 @@ fn keeps_text_between_games_that_names_a_square_as_stray_text() {
 }
 
 #[test]
+fn keeps_the_text_behind_a_semicolon_as_a_comment() {
+    let source = "[White \"A\"]\n\n; (before)\n1. e4 ;the best move\r\ne5 ;\n\
+        2. Nf3 (2. f4 ; not 2. f3)\n) ; {solid\n; [Event \"x\"]\nNc6 1-0 ; the end";
+    let (entries, result) = read_source(OneByteAtATime(source.as_bytes()));
+    result.unwrap();
+    assert_eq!(entries, read(source.as_bytes()).unwrap());
+
+    let (game, problem) = split(&entries[0]).unwrap();
+    assert_eq!((entries.len(), problem), (1, None));
+    assert!(matches!(&entries[0], Entry::Game { left_out, .. } if left_out.is_empty()));
+    let mut text = Vec::new();
+    pgn::write_game(game, &mut text).unwrap();
+    assert_eq!(
+        String::from_utf8(text.clone()).unwrap(),
+        "[White \"A\"]\n\n{(before)} 1. e4 {the best move} 1... e5 2. Nf3 \
+         (2. f4 {not 2. f3)}) {{solid} {[Event \"x\"]} 2... Nc6 {the end} 1-0\n"
+    );
+    let again = read(&text).unwrap();
+    assert_eq!(split(&again[0]).unwrap(), (game, None));
+}
+
+#[test]
+fn reports_a_comment_behind_a_semicolon_that_no_file_could_hold() {
+    let entries = read(b"1. e4 ; a {good} move\ne5 *\n").unwrap();
+
+    let (game, _) = split(&entries[0]).unwrap();
+    assert_eq!(notation(game), ["e4", "e5"]);
+    let e4 = game.steps().next().unwrap();
+    assert_eq!(e4.node().comments_after(), [""; 0]);
+    assert!(matches!(&entries[0], Entry::Game { left_out, .. }
+        if left_out.to_string() == r#"skipped text "; a {good} move""#));
+}
+
+#[test]
+fn keeps_lines_behind_a_semicolon_between_games_as_stray_text() {
+    let entries = read(b"; My games\n\n[White \"A\"]\n\n1. e4 *\n").unwrap();
+
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0],
+        Entry::StrayText {
+            after_game: 0,
+            range: 0..10,
+            escaped: false
+        }
+    );
+}
+
+#[test]
+fn reads_half_a_point_behind_the_last_move_as_a_draw() {
+    for ending in ["1/2", "½", "1/2 {agreed}", "1/2 (1... c5)"] {
+        let entries = read(format!("1. e4 e5 {ending}\n").as_bytes()).unwrap();
+        assert!(
+            matches!(entries.as_slice(), [Entry::Game { game, problem: None, left_out, .. }]
+                if game.result() == Outcome::Draw && left_out.is_empty()),
+            "{entries:?}"
+        );
+    }
+    for source in [
+        "1. e4 1/2 e5 *",
+        "1. e4 e5 1/2 *",
+        "1. e4 e5 * 1/2",
+        "1. e4 (1. d4 1/2) e5 *",
+    ] {
+        let entries = read(source.as_bytes()).unwrap();
+        assert!(
+            matches!(entries.as_slice(), [Entry::Game { game, left_out, .. }]
+                if game.result() == Outcome::Unknown
+                    && left_out.to_string() == r#"skipped text "1/2""#),
+            "{entries:?}"
+        );
+    }
+    let entries = read(b"1. e4 *\n\n1/2\n\n1. d4 *\n").unwrap();
+    assert!(matches!(entries[1], Entry::StrayText { .. }));
+}
+
+#[test]
 fn reports_words_that_do_not_look_like_a_move() {
     let entries = read(b"1. e4 = e5 novelty 2. Nf3 +- *\n").unwrap();
 
@@ -816,7 +893,7 @@ fn reports_words_that_do_not_look_like_a_move() {
 #[test]
 fn tells_which_games_hold_text_that_the_reader_skipped() {
     let cases: [(&[u8], &[bool]); 14] = [
-        (b"1. e4 ; the best move\ne5 *\n\n1. d4 *\n", &[true, false]),
+        (b"1. e4 White is better e5 *\n\n1. d4 *\n", &[true, false]),
         (
             b"1. d4 *\n\n1. e4 e5\n% a line of a program\n2. Nf3 *\n",
             &[false, true],
@@ -830,7 +907,7 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
         (b"1. e4 e5 +- *\n", &[true]),
         (b"1. e4 averyveryverylongwordthatisnotamove *\n", &[true]),
         (b"1. e4 $ e5 $300 *\n", &[true]),
-        (b"1. e4 (1. d4 ; solid\n) *\n", &[true]),
+        (b"1. e4 (1. d4 solid) *\n", &[true]),
         // Text between two games stays in the file when one of them is replaced.
         (
             b"% first\n1. e4 *\n\n% second\n\n1. d4 *\n",
@@ -849,7 +926,7 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
             &[false],
         ),
         (
-            b"[White \"A\"]\n\n[White \"B\"]\n\n1. e4 ; the best move\n*\n",
+            b"[White \"A\"]\n\n[White \"B\"]\n\n1. e4 White is better *\n",
             &[false, true],
         ),
     ];
@@ -868,7 +945,7 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
 
 #[test]
 fn tells_skipped_text_in_the_right_one_of_many_games_much_longer_than_the_buffers() {
-    let noted = "; the best move\n".repeat(100_000);
+    let noted = "White is better\n".repeat(100_000);
     let source = format!("1. d4 *\n\n1. e4 {noted}e5 *\n\n1. c4 *\n");
     let skips: Vec<bool> = read(source.as_bytes())
         .unwrap()

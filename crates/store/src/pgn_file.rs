@@ -363,9 +363,7 @@ pub fn replace_pgn_game(
                 expected_matches = expected_game.is_none_or(|game| *held == *game);
                 unread = match problem {
                     Some(problem) => Some(format!("Problem: {}.", problem.reason)),
-                    None => (!left_out.is_empty()).then(|| {
-                        "Not read: text such as a comment behind \";\" or a word that is not a move.".to_owned()
-                    }),
+                    None => (!left_out.is_empty()).then(|| format!("Problem: {left_out}.")),
                 };
             }
         }

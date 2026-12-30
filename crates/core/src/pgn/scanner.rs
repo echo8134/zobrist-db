@@ -80,6 +80,7 @@ pub(super) fn read_entries(
                 }
                 _ if skipped != 0 => {}
                 Token::Skipped(text) => collector.skip_text(&text),
+                Token::HalfPoint(text) => collector.half_point(text),
                 Token::Result(outcome) => {
                     collector.set_result(outcome);
                 }
@@ -95,6 +96,7 @@ pub(super) fn read_entries(
                         collector.end_comment();
                     }
                 }
+                Token::LineCommentEnd => collector.end_line_comment(),
                 Token::Move(word, text) => {
                     let quote = || match word {
                         MoveWord::Written(written) => {
@@ -132,6 +134,10 @@ enum Token<'a> {
     Symbol(AnnotationSymbol),
     Comment(&'a [u8], bool),
     CommentBreak,
+    /// The end of a comment behind a semicolon.
+    LineCommentEnd,
+    /// A lone `1/2` or `½`.
+    HalfPoint(&'static str),
     Open,
     Close,
     Skipped(Skipped<'a>),
@@ -158,6 +164,7 @@ struct Scanner<R> {
     offset: u64,
     last_non_space: u64,
     in_comment: bool,
+    in_line_comment: bool,
     /// The start of the text that the scanner passes over, up to `QUOTED_BYTES`.
     skipped: Vec<u8>,
     skipped_from: u64,
@@ -187,6 +194,7 @@ impl<R: Read> Scanner<R> {
             offset: 0,
             last_non_space: 0,
             in_comment: false,
+            in_line_comment: false,
             skipped: Vec::new(),
             skipped_from: 0,
             escaped_lines: None,
@@ -566,10 +574,22 @@ impl<R: Read> Scanner<R> {
         Ok(Token::Comment(self.take(length), false))
     }
 
+    fn line_comment(&mut self) -> io::Result<Token<'_>> {
+        let length = self.length_until(|byte| byte == b'\n')?;
+        self.in_line_comment = length > 0;
+        if length == 0 {
+            return Ok(Token::LineCommentEnd);
+        }
+        Ok(Token::Comment(self.take(length), false))
+    }
+
     fn next(&mut self) -> io::Result<Token<'_>> {
         loop {
             if self.in_comment {
                 return self.comment();
+            }
+            if self.in_line_comment {
+                return self.line_comment();
             }
             let bytes = self.peek(LOOKAHEAD)?;
             match bytes {
@@ -585,8 +605,8 @@ impl<R: Read> Scanner<R> {
                     }
                 }
                 [b';', ..] => {
-                    self.skip_line()?;
-                    return Ok(Token::Skipped(self.skipped()));
+                    self.take(1);
+                    return self.line_comment();
                 }
                 [b'\n', b'%', ..] => {
                     self.take(1);
@@ -642,6 +662,10 @@ impl<R: Read> Scanner<R> {
                                 MoveWord::Written(WrittenMove::Castling(wing)),
                                 self.take(length),
                             ));
+                        }
+                        if let Some(half) = half_point(bytes) {
+                            self.take(length);
+                            return Ok(Token::HalfPoint(half));
                         }
                         if self.short_number(length)? {
                             return Ok(Token::Skipped(self.skipped()));
@@ -742,6 +766,14 @@ fn result(bytes: &[u8]) -> Option<(usize, Outcome)> {
     };
     let rest = after_dash(bytes.strip_prefix(first)?)?.strip_prefix(last)?;
     Some((bytes.len() - rest.len(), outcome))
+}
+
+fn half_point(bytes: &[u8]) -> Option<&'static str> {
+    ["1/2", "½"].into_iter().find(|half| {
+        bytes
+            .strip_prefix(half.as_bytes())
+            .is_some_and(|rest| rest.first().is_none_or(|byte| ends_word(*byte)))
+    })
 }
 
 /// Move numbers and incomplete result markers are ignored. A zero followed by a dash
