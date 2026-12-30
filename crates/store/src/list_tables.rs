@@ -32,7 +32,7 @@ use crate::index_file::{
     write_table,
 };
 use crate::pgn_file::row_text;
-use crate::query::{RESULTS, pgn_date, pgn_eco, pgn_rating, pgn_year};
+use crate::query::{Chosen, RESULTS, pgn_date, pgn_eco, pgn_rating, pgn_year};
 use crate::writer::Output;
 use crate::{Database, OpenError, PgnGameRow, read_bytes};
 
@@ -328,7 +328,7 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    fn none(games: usize) -> Self {
+    pub(super) fn none(games: usize) -> Self {
         Self {
             words: vec![0; games.div_ceil(64)],
             games,
@@ -347,8 +347,12 @@ impl Selection {
         word.is_some_and(|word| word >> (first % 64) & 0xffff_ffff != 0)
     }
 
-    fn insert(&mut self, game: usize) {
+    pub(super) fn insert(&mut self, game: usize) {
         self.words[game / 64] |= 1 << (game % 64);
+    }
+
+    pub(super) fn remove(&mut self, game: usize) {
+        self.words[game / 64] &= !(1 << (game % 64));
     }
 
     fn is_every_game(&self) -> bool {
@@ -378,7 +382,7 @@ impl Selection {
         }
     }
 
-    fn counted(mut self) -> Self {
+    pub(super) fn counted(mut self) -> Self {
         let ones = self.words.iter().map(|word| word.count_ones() as usize);
         self.count = ones.sum();
         self
@@ -1060,39 +1064,60 @@ fn join_texts<const N: usize>(
     Ok(parts)
 }
 
-/// Finds the games of one page in the order of a column. Its texts can lie in several indexes, and
-/// in later games without one.
+/// Finds the games of one page in the order of a column. Its texts can lie in several indexes of
+/// several collections, and in later games without one.
 pub(super) struct PageSearch<'a> {
-    pub database: &'a Database,
     pub column: usize,
     pub descending: bool,
-    /// The ranks of the wanted games among all selected ones.
+    /// The ranks of the wanted games among all chosen ones.
     pub page: Range<usize>,
     pub total: usize,
-    /// The selected games of each index.
-    pub pieces: &'a [(&'a IndexPiece, Selection)],
-    /// The texts and zero-based numbers of selected games without an index, in ascending order.
-    pub later: &'a [(&'a [u8], u64)],
+    pub chosen: &'a [Chosen<'a>],
 }
 
 impl PageSearch<'_> {
-    /// Returns the zero-based numbers of the games on the page, in no particular order.
+    /// Returns the places of the games on the page in their order.
     pub(super) fn games(&self) -> io::Result<Vec<u64>> {
-        let mut sources = Vec::with_capacity(self.pieces.len());
-        for (piece, selection) in self.pieces {
-            let mut texts = piece.ordered(self.database, self.column)?;
-            if texts.advance()? {
-                sources.push((texts, piece.before.games, selection));
+        let mut found = Vec::with_capacity(self.page.len());
+        self.visit(|games| {
+            if self.descending {
+                found.extend(games.iter().rev());
+            } else {
+                found.extend(games);
             }
+            Ok(())
+        })?;
+        if self.descending {
+            found.reverse();
         }
-        let mut later = self.later;
+        Ok(found)
+    }
+
+    /// Visits the places of the games on the page, those with the same text at once. The texts
+    /// always ascend, and so do the places for each.
+    pub(super) fn visit(&self, mut visit: impl FnMut(&[u64]) -> io::Result<()>) -> io::Result<()> {
+        let mut sources = Vec::new();
+        let mut later = Vec::new();
+        for chosen in self.chosen {
+            for (piece, selection) in &chosen.pieces {
+                let mut texts = piece.ordered(chosen.database, self.column)?;
+                if texts.advance()? {
+                    sources.push((texts, chosen.first + piece.before.games, selection));
+                }
+            }
+            later.extend(chosen.later.iter().map(|row| {
+                let texts = [&row.white, &row.black, &row.date, &row.event];
+                (texts[self.column].as_bytes(), chosen.place(row))
+            }));
+        }
+        later.sort_unstable();
+        let mut later = later.as_slice();
         // The page as ranks in ascending order of the texts.
         let wanted = if self.descending {
             self.total - self.page.end..self.total - self.page.start
         } else {
             self.page.clone()
         };
-        let mut found = Vec::with_capacity(wanted.len());
         let mut before = 0;
         let mut text = Vec::new();
         let mut games = Vec::new();
@@ -1127,7 +1152,11 @@ impl PageSearch<'_> {
                 })?;
                 count += games.len() - known;
             }
-            games.extend(later[..of_text].iter().map(|(_, number)| *number));
+            if of_text > 0 {
+                games.extend(later[..of_text].iter().map(|(_, place)| *place));
+                // Another collection can follow these games.
+                games.sort_unstable();
+            }
             count += of_text;
             later = &later[of_text..];
             let end = before + count;
@@ -1138,7 +1167,7 @@ impl PageSearch<'_> {
                 } else {
                     wanted.start.saturating_sub(before)..wanted.end.min(end) - before
                 };
-                found.extend_from_slice(&games[ranks]);
+                visit(&games[ranks])?;
             }
             before = end;
             let mut advanced = Ok(());
@@ -1151,6 +1180,6 @@ impl PageSearch<'_> {
             });
             advanced?;
         }
-        Ok(found)
+        Ok(())
     }
 }

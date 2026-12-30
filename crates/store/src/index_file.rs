@@ -1597,6 +1597,38 @@ impl IndexPiece {
         Ok(page)
     }
 
+    /// All games of a list that match the limits and, if any, the next moves.
+    pub(super) fn matches(
+        &self,
+        list: &List,
+        selected: Option<&[bool]>,
+        filter: Option<&ResultFilter<'_>>,
+    ) -> io::Result<Selection> {
+        if selected.is_none() && filter.is_none() && list.count as u64 == self.games() {
+            return self.every_game();
+        }
+        let mut matches = Selection::none(usize::try_from(self.games()).map_err(|_| damaged())?);
+        for rank in (0..list.count).step_by(SCAN) {
+            self.visit_listed(list, rank, SCAN, |game| {
+                let number = game.number - self.before.games;
+                if number >= self.games() {
+                    return Err(damaged());
+                }
+                if selected.is_some_and(|selected| !selected[game.next]) {
+                    return Ok(());
+                }
+                if let Some(filter) = filter
+                    && filter.result(number)?.is_none()
+                {
+                    return Ok(());
+                }
+                matches.insert(usize::try_from(number).map_err(|_| damaged())?);
+                Ok(())
+            })?;
+        }
+        Ok(matches)
+    }
+
     /// Visits every game of a list in ascending order.
     pub(super) fn visit_all(
         &self,

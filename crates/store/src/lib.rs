@@ -101,6 +101,7 @@ mod pending_write;
 mod pgn_file;
 mod pgn_history;
 mod placement;
+mod position_order;
 mod positions;
 mod preparation;
 mod query;
@@ -126,6 +127,7 @@ pub use pgn_file::{
     read_listed_pgn_games, read_pgn_game, replace_pgn_game,
 };
 pub use placement::PlacementQuery;
+pub use position_order::PositionQuery;
 
 pub use pgn_history::{
     PgnHistory, PgnState, PgnStateDetails, delete_pgn_game, pgn_states, prepare_pgn_restore,
@@ -140,7 +142,7 @@ pub use preparation::{
     OpeningLine, PlayerRecord, Preparation, PreparedOpening, PreparedSide, PreparedVariation,
 };
 pub use query::{
-    ComparisonGame, ComparisonMove, DatabaseMove, GameColumn, GameList, GameQuery,
+    ComparisonGame, ComparisonMove, DatabaseMove, GameColumn, GameList, GameOrder, GameQuery,
     PositionComparison, PositionMatches, pgn_eco, pgn_rating, pgn_year,
 };
 pub use reference::ReferenceCount;
@@ -261,6 +263,7 @@ impl Error for Stopped {}
 #[derive(Debug, Default)]
 struct Indexes {
     position_pages: query::PositionPages,
+    position_orders: position_order::PositionOrders,
     dictionary: OnceLock<codec::Dictionary>,
     loading_dictionary: Mutex<()>,
     /// The dictionary for reading single games, which knows most tag values only by their place.
