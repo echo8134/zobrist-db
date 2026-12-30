@@ -1303,52 +1303,49 @@ fn reports_a_tag_line_that_is_too_long_and_keeps_the_game() {
 }
 
 #[test]
-fn reports_a_tag_that_only_becomes_too_long_when_it_is_written() {
-    // Both values fit in the source. An é takes two bytes in UTF-8, and a lone backslash
-    // is written as two.
-    for value in [vec![0xe9; 40_000], b"\\a".repeat(25_000)] {
+fn keeps_a_game_whose_tag_grows_beyond_64_kib_when_it_is_written() {
+    // An é in Latin-1 takes two bytes in UTF-8, and a lone backslash is written as two.
+    for (piece, count, written) in [(b"\xe9".as_slice(), 40_000, "é"), (br"\a", 25_000, r"\\a")] {
         let mut source = b"[White \"A\"]\n[Black \"".to_vec();
-        source.extend(value);
-        source.extend_from_slice(b"\"]\n[Round \"2\"]\n\n1. e4 *\n\n[White \"C\"]\n\n1. d4 *\n");
-        let entries = read(&source).unwrap();
-
-        assert_eq!(entries.len(), 2);
-        let (first, problem) = split(&entries[0]).unwrap();
-        assert_eq!(
-            problem,
-            Some(&Problem {
-                game_number: 1,
-                reason: Reason::UnreadableTagLine
-            })
-        );
-        assert_eq!(first.tags(), [tag("White", "A"), tag("Round", "2")]);
-        let mut written = Vec::new();
-        pgn::write_game(first, &mut written).unwrap();
-        assert_eq!(written, b"[White \"A\"]\n[Round \"2\"]\n\n*\n");
-        let (second, problem) = split(&entries[1]).unwrap();
-        assert_eq!(problem, None);
-        assert_eq!(second.tag("White"), Some("C"));
-        assert_eq!(notation(second), ["d4"]);
+        source.extend(piece.repeat(count));
+        source.extend_from_slice(b"\"]\n\n1. e4 *\n");
+        let written = written.repeat(count);
+        assert_written(
+            &source,
+            &format!("[White \"A\"]\n[Black \"{written}\"]\n\n1. e4 *\n"),
+        )
+        .unwrap();
     }
 }
 
 #[test]
-fn keeps_a_latin1_tag_up_to_the_length_that_can_be_written() {
+fn reports_a_tag_that_would_be_too_long_once_it_is_written() {
     // The name and tag punctuation through the closing quote take five bytes.
     let mut source = b"[X \"a".to_vec();
-    source.extend(vec![0xe9; ((1 << 16) - 6) / 2]);
-    source.extend_from_slice(b"\"] *");
-    let value = format!("a{}", "é".repeat(((1 << 16) - 6) / 2));
-    assert_written(&source, &format!("[X \"{value}\"]\n\n*\n")).unwrap();
+    source.extend(vec![0xe9; ((1 << 17) - 6) / 2]);
+    source.extend_from_slice(b"\"]\n[Round \"2\"]\n\n1. e4 *\n\n[White \"C\"]\n\n1. d4 *\n");
+    let entries = read(&source).unwrap();
+    let (first, problem) = split(&entries[0]).unwrap();
+    assert_eq!(problem, None);
+    let mut written = Vec::new();
+    pgn::write_game(first, &mut written).unwrap();
+    assert_eq!(split(&read(&written).unwrap()[0]), Some((first, None)));
 
     source.insert(b"[X \"".len(), b'a');
     let entries = read(&source).unwrap();
-    let (game, problem) = split(&entries[0]).unwrap();
-    assert_eq!(game.tags(), []);
+    assert_eq!(entries.len(), 2);
+    let (first, problem) = split(&entries[0]).unwrap();
     assert_eq!(
-        problem.map(|problem| &problem.reason),
-        Some(&Reason::UnreadableTagLine)
+        problem,
+        Some(&Problem {
+            game_number: 1,
+            reason: Reason::UnreadableTagLine
+        })
     );
+    assert_eq!(first.tags(), [tag("Round", "2")]);
+    let (second, problem) = split(&entries[1]).unwrap();
+    assert_eq!(problem, None);
+    assert_eq!(notation(second), ["d4"]);
 }
 
 #[test]
@@ -1653,7 +1650,7 @@ fn writes_every_variation_at_the_depth_limit() {
 fn writes_the_largest_supported_tag_and_comment_in_utf8() {
     // The name and tag punctuation through the closing quote take five bytes. The
     // escaped quote in the value takes two more.
-    let value = "a".repeat((1 << 16) - 7);
+    let value = "a".repeat((1 << 17) - 7);
     let text = "ü".repeat(1 << 19);
     let game = format!("[X \"{value}\\\"\"]\n\n{{{text}}} *\n");
     assert_written(game.as_bytes(), &game).unwrap();
