@@ -24,16 +24,26 @@ impl Database {
     pub fn file_identity(&self) -> io::Result<[u64; 2]> {
         file_identity(&self.source.file)
     }
+
+    /// Whether the games of the earlier collection come first in this one, with the same bytes.
+    pub(super) fn starts_with_games_of(&self, earlier: &Self) -> io::Result<bool> {
+        for (part, length) in earlier.state.lengths().into_iter().enumerate() {
+            if !same_bytes(earlier, self, part, 0..length, 0)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File) -> io::Result<[u64; 2]> {
+pub(super) fn file_identity(file: &File) -> io::Result<[u64; 2]> {
     let info = winapi_util::file::information(file)?;
     Ok([info.volume_serial_number(), info.file_index()])
 }
 
 #[cfg(unix)]
-fn file_identity(file: &File) -> io::Result<[u64; 2]> {
+pub(super) fn file_identity(file: &File) -> io::Result<[u64; 2]> {
     use std::os::unix::fs::MetadataExt as _;
     let info = file.metadata()?;
     Ok([info.dev(), info.ino()])

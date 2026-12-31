@@ -143,6 +143,26 @@ impl Place {
     pub(super) fn end(self) -> u64 {
         self.offset + u64::from(self.length)
     }
+
+    /// The bytes of the state, if they are still those that were saved here.
+    pub(super) fn read(self, source: &Source) -> Result<Vec<u8>, OpenError> {
+        let size = source.file.metadata()?.len();
+        let length = usize::try_from(self.length).map_err(|_| OpenError::Damaged)?;
+        if self.offset < HEADER
+            || self
+                .offset
+                .checked_add(u64::from(self.length))
+                .is_none_or(|end| end > size)
+        {
+            return Err(OpenError::Damaged);
+        }
+        let mut bytes = vec![0; length];
+        source.read(&mut bytes, self.offset)?;
+        if crc32fast::hash(&bytes) != self.checksum || length < STATE_START {
+            return Err(OpenError::Damaged);
+        }
+        Ok(bytes)
+    }
 }
 
 /// Five parts that lie back to back in packed blocks, followed by the table of these blocks.
@@ -387,21 +407,7 @@ impl State {
         } else {
             (UNPACKED_SEGMENT_ENTRY, 4)
         };
-        let size = source.file.metadata()?.len();
-        let length = usize::try_from(place.length).map_err(|_| OpenError::Damaged)?;
-        if place.offset < HEADER
-            || place
-                .offset
-                .checked_add(u64::from(place.length))
-                .is_none_or(|end| end > size)
-        {
-            return Err(OpenError::Damaged);
-        }
-        let mut bytes = vec![0; length];
-        source.read(&mut bytes, place.offset)?;
-        if crc32fast::hash(&bytes) != place.checksum || length < STATE_START {
-            return Err(OpenError::Damaged);
-        }
+        let bytes = place.read(source)?;
         let mut input = bytes.as_slice();
         let save = Save::from_bytes(&mut input)?;
         let values = u64::from_le_bytes(read_bytes(&mut input)?);
