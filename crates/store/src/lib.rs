@@ -98,9 +98,11 @@ mod names;
 mod novelty;
 mod packing;
 mod pending_write;
+mod pgn_export;
 mod pgn_file;
 mod pgn_history;
 mod placement;
+mod position_order;
 mod positions;
 mod preparation;
 mod query;
@@ -121,11 +123,13 @@ pub use material::{BishopSquares, MaterialQuery, SideMaterial};
 pub use names::{NameColumn, NameKind, NameList, NameQuery, NameRow};
 pub use novelty::Novelty;
 pub use pending_write::PendingWrite;
+pub use pgn_export::{PgnExport, PgnExportReport, export_pgn};
 pub use pgn_file::{
     PgnBatch, PgnGameRow, PgnWriteConflict, add_pgn_game, add_pgn_games, list_pgn_games,
     read_listed_pgn_games, read_pgn_game, replace_pgn_game,
 };
 pub use placement::PlacementQuery;
+pub use position_order::PositionQuery;
 
 pub use pgn_history::{
     PgnHistory, PgnState, PgnStateDetails, delete_pgn_game, pgn_states, prepare_pgn_restore,
@@ -139,15 +143,17 @@ pub use compose::{
 pub use preparation::{
     OpeningLine, PlayerRecord, Preparation, PreparedOpening, PreparedSide, PreparedVariation,
 };
+pub use query::GameOrder;
 pub use query::{
     ComparisonGame, ComparisonMove, DatabaseMove, GameColumn, GameList, GameQuery,
-    PositionComparison, PositionMatches, pgn_eco, pgn_rating, pgn_year,
+    PositionComparison, PositionMatches, pgn_eco, pgn_rating,
 };
 pub use reference::ReferenceCount;
 pub use search_text::{PlayerSearch, SearchText};
 
 pub use upgrade::upgrade_database;
 pub use writer::{DatabaseWriter, publish_new};
+pub use zobrist_core::game::pgn_year;
 
 use std::error::Error;
 use std::fmt;
@@ -261,6 +267,7 @@ impl Error for Stopped {}
 #[derive(Debug, Default)]
 struct Indexes {
     position_pages: query::PositionPages,
+    position_orders: position_order::PositionOrders,
     dictionary: OnceLock<codec::Dictionary>,
     loading_dictionary: Mutex<()>,
     /// The dictionary for reading single games, which knows most tag values only by their place.

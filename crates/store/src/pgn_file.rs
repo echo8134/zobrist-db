@@ -6,13 +6,12 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use zobrist_core::game::{Game, Outcome, Tag};
+use zobrist_core::game::{Game, Outcome, Tag, played_on};
 use zobrist_core::pgn::{self, Entry};
 
 use std::sync::Arc;
 
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::pgn_year;
 use crate::{PendingWrite, StagingDirectory};
 
 /// A PGN change refused before publication.
@@ -743,14 +742,6 @@ pub(super) fn row_text(value: &str) -> String {
         .replace(['\r', '\n', '\t'], " ")
 }
 
-/// The date of a game with these tags. Lichess wrote only `UTCDate` for years.
-pub(super) fn played_on<'a>(tag: impl Fn(&'static str) -> Option<&'a str>) -> Option<&'a str> {
-    let dated = |name| tag(name).filter(|date| pgn_year(date).is_some());
-    dated("Date")
-        .or_else(|| dated("UTCDate"))
-        .or_else(|| tag("Date"))
-}
-
 /// The numbered fields shown in a game list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PgnGameRow {
@@ -794,7 +785,7 @@ impl PgnGameRow {
             white: tag("White"),
             black: tag("Black"),
             result: result.to_string(),
-            date: played_on(value).map_or_else(|| "?".to_owned(), row_text),
+            date: played_on(tags).map_or_else(|| "?".to_owned(), row_text),
             event: tag("Event"),
             eco: optional("ECO"),
             white_elo: optional("WhiteElo"),

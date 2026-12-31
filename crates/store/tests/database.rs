@@ -15,9 +15,9 @@ use zobrist_core::pgn::{self, Entry};
 use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenPosition};
 use zobrist_store::{
     AddedGames, Condition, Database, DatabaseMove, DatabaseWriter, GameColumn, GameQuery,
-    ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite, PgnWriteConflict,
-    PositionMatches, append_database_game, copy_games, import_pgn, import_pgn_for_task,
-    replace_database_game, upgrade_database, zip_pgns,
+    ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite, PgnExport,
+    PgnExportReport, PgnWriteConflict, PositionMatches, append_database_game, copy_games,
+    export_pgn, import_pgn, import_pgn_for_task, replace_database_game, upgrade_database, zip_pgns,
 };
 #[cfg(target_os = "linux")]
 use zobrist_store::{GameKey, PgnBatch, compose_collection};
@@ -358,6 +358,110 @@ fn every_game_of_an_import_with_a_long_latin1_tag_can_be_written() {
         zobrist_core::pgn::write_game(&game, &mut written).unwrap();
     }
     assert!(written == collection("é".repeat(40_000).as_bytes()));
+}
+
+#[test]
+fn a_whole_collection_becomes_a_new_pgn_file_or_none() -> io::Result<()> {
+    const GAMES: &str = "[White \"Ada\"]\n[Black \"Ben\"]\n[Result \"1-0\"]\n\n1. e4 {Best.} (1. d4 d5) 1... e5 1-0\n\n\
+        [White \"Cora\"]\n[Black \"Dan\"]\n[Result \"*\"]\n\n1. Nf3 *\n";
+    let directory = Directory::new("export-pgn")?;
+    let source = directory.0.join("source.pgn");
+    fs::write(&source, GAMES)?;
+    let path = directory.0.join("games");
+    import_pgn(&source, &path, |_| Ok(())).unwrap();
+    let folder = directory.0.join("exports");
+    fs::create_dir(&folder)?;
+    let target = folder.join("games.pgn");
+    let export = |collection: &Path, task: &PendingWrite| {
+        let mut database = Database::open(collection).unwrap();
+        export_pgn(&mut database, &target, task)
+    };
+
+    let given_up = PendingWrite::default();
+    given_up.abandon();
+    let stopped = export(&path, &given_up).unwrap_err();
+    assert_eq!(stopped.kind(), io::ErrorKind::Interrupted);
+    let mut damaged = fs::read(&path)?;
+    damaged[28] ^= 1;
+    let copy = directory.0.join("damaged");
+    fs::write(&copy, damaged)?;
+    let refused = export(&copy, &PendingWrite::default()).unwrap_err();
+    assert_eq!(refused.to_string(), "damaged zobrist database");
+    assert_eq!(fs::read_dir(&folder)?.count(), 0);
+
+    let report = export(&path, &PendingWrite::default())?;
+    assert_eq!(
+        report,
+        PgnExportReport {
+            games: 2,
+            problems: 0,
+            first_problem: None
+        }
+    );
+    assert_eq!(fs::read_to_string(&target)?, GAMES);
+    fs::write(&target, "mine")?;
+    let refused = export(&path, &PendingWrite::default()).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(&target)?, "mine");
+    assert_eq!(fs::read_dir(&folder)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_export_goes_on_behind_a_game_that_pgn_cannot_hold() -> io::Result<()> {
+    let directory = Directory::new("export-unwritable")?;
+    let path = directory.0.join("games");
+    let mut games = Vec::new();
+    let game = |black: &str, start: ChessPosition, comment: &str| {
+        let tags = vec![tag("White", "A"), tag("Black", black)];
+        let mut builder = GameBuilder::new(tags, start);
+        builder.play("e4".parse().unwrap()).unwrap();
+        builder.comment(comment.to_owned());
+        builder.finish(Outcome::Unknown)
+    };
+    let elsewhere = "4k3/8/8/8/8/8/4P3/4K3 w - - 0 37"
+        .parse::<WrittenPosition>()
+        .unwrap()
+        .check(CastlingRules::Standard, &[])
+        .unwrap();
+    // No tag gives the start of the first game.
+    games.push(game("1", elsewhere, ""));
+    games.push(game("2", ChessPosition::default(), "good"));
+    games.push(game(
+        "3\n4",
+        ChessPosition::default(),
+        &"x".repeat((1 << 20) + 1),
+    ));
+    games.push(game("5", ChessPosition::default(), "last"));
+    store(&path, &games)?;
+
+    let target = directory.0.join("games.pgn");
+    let mut database = Database::open(&path).unwrap();
+    let report = export_pgn(&mut database, &target, &PendingWrite::default())?;
+    assert_eq!(
+        report,
+        PgnExportReport {
+            games: 3,
+            problems: 2,
+            first_problem: Some(
+                "game 1 (A - 1): left out, because PGN cannot hold it: \
+                 PGN tags do not give the game's starting position"
+                    .to_owned()
+            )
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(&target)?,
+        "[White \"A\"]\n[Black \"2\"]\n\n1. e4 {good} *\n\n\
+         [White \"A\"]\n[Black \"3 4\"]\n\n1. e4 *\n\n\
+         [White \"A\"]\n[Black \"5\"]\n\n1. e4 {last} *\n"
+    );
+    let mut export = PgnExport::new(io::sink());
+    assert_eq!(
+        export.push(&games[2])?.as_deref(),
+        Some("game 1 (A - 3 4): PGN comment exceeds 1 MiB in UTF-8, written without it")
+    );
+    Ok(())
 }
 
 #[test]

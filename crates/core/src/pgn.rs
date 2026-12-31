@@ -5,11 +5,13 @@
 //! [`Entry::Game`]. Further ones and text that the reader passes over travel there too, as
 //! [`LeftOut`].
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::mem;
 use std::num::NonZeroU32;
 use std::ops::Range;
+use std::slice;
 use std::str;
 
 use crate::game::{
@@ -110,7 +112,46 @@ enum Input {
 /// Writes a single game as UTF-8 PGN, including a final newline.
 /// The caller separates consecutive games with a blank line. Returns an error if the tags
 /// cannot reproduce the starting position, or the reader cannot retain the tags or comments.
-pub fn write_game(game: &Game, mut output: impl Write) -> io::Result<()> {
+pub fn write_game(game: &Game, output: impl Write) -> io::Result<()> {
+    write_parts(game, output, &mut Unwritable::Refused)
+}
+
+/// Writes a single game like [`write_game`], but leaves out a tag or a comment that PGN cannot
+/// hold instead of refusing the game. White space that PGN cannot hold is only changed. Returns
+/// the reason why the first tag or comment was left out. Still returns an error if the tags cannot
+/// reproduce the starting position, because the moves would mean something else.
+pub fn write_game_partly(game: &Game, output: impl Write) -> io::Result<Option<String>> {
+    let mut unwritable = Unwritable::LeftOut(None);
+    write_parts(game, output, &mut unwritable)?;
+    match unwritable {
+        Unwritable::LeftOut(reason) => Ok(reason),
+        Unwritable::Refused => Ok(None),
+    }
+}
+
+/// What happens to a tag or a comment that PGN cannot hold.
+enum Unwritable {
+    /// The game is not written.
+    Refused,
+    /// The game is written without it. Keeps the first reason.
+    LeftOut(Option<String>),
+}
+
+impl Unwritable {
+    /// The part to write, or `None` if the game goes on without it.
+    fn check<T>(&mut self, part: io::Result<T>) -> io::Result<Option<T>> {
+        match (self, part) {
+            (_, Ok(part)) => Ok(Some(part)),
+            (Self::Refused, Err(error)) => Err(error),
+            (Self::LeftOut(reason), Err(error)) => {
+                reason.get_or_insert_with(|| error.to_string());
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable) -> io::Result<()> {
     let actual = game.start_position();
     // A game whose FEN tag was refused is stored without moves and with the standard position.
     // Earlier versions also refused the tags that `start_position` corrects now.
@@ -118,54 +159,84 @@ pub fn write_game(game: &Game, mut output: impl Write) -> io::Result<()> {
         && actual.written() == WrittenPosition::start()
         && written_position(game.tags(), &[]).is_none();
     if !refused_fen {
-        let start = start_position(game.tags()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid FEN would discard the move text",
-            )
-        })?;
-        if start.written() != actual.written() || start.castling_rules() != actual.castling_rules()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "PGN tags do not give the game's starting position",
-            ));
-        }
+        check_start(game.tags(), actual)?;
     }
 
-    for (index, tag) in game.tags().iter().enumerate() {
-        if index > 0 && game.tags()[0].name == tag.name {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "repeated first PGN tag would start a new game",
-            ));
-        }
-        if tag.name.trim_ascii() != tag.name
-            || tag.name.contains(['"', ']', '\n'])
-            || tag.name.contains(MARKED_TAG_LINE)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "PGN tag cannot be read back unchanged",
-            ));
-        }
-        let value = escaped_tag_value(&tag.name, &tag.value)?;
+    let mut first = None;
+    let mut written_fen = None;
+    let mut fen_left_out = false;
+    for tag in game.tags() {
+        let value = match unwritable {
+            Unwritable::LeftOut(_) => Cow::Owned(tag.value.replace('\n', " ")),
+            Unwritable::Refused => Cow::Borrowed(tag.value.as_str()),
+        };
+        let value = written_tag_value(first, &tag.name, &value);
+        let is_fen = tag.name == "FEN";
+        let Some(value) = unwritable.check(value)? else {
+            fen_left_out |= is_fen;
+            continue;
+        };
         writeln!(output, "[{} \"{value}\"]", tag.name)?;
+        first.get_or_insert(tag.name.as_str());
+        if is_fen {
+            written_fen.get_or_insert(tag);
+        }
     }
-    if !game.tags().is_empty() {
+    if fen_left_out && !refused_fen {
+        check_start(written_fen.map_or(&[], slice::from_ref), actual)?;
+    }
+    if first.is_some() {
         writeln!(output)?;
     }
 
     match game.main_line() {
         MainLine::Empty { comments } => {
-            write_comments(comments, &mut output, "", " ", false)?;
+            write_comments(comments, &mut output, "", " ", false, unwritable)?;
         }
         MainLine::Moves(_) => {
-            write_line(game.steps(), &mut output)?;
+            write_line(game.steps(), &mut output, unwritable)?;
             output.write_all(b" ")?;
         }
     }
     writeln!(output, "{}", game.result())
+}
+
+/// Refuses tags that do not reproduce the start position of the game.
+fn check_start(tags: &[Tag], actual: &ChessPosition) -> io::Result<()> {
+    let start = start_position(tags).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid FEN would discard the move text",
+        )
+    })?;
+    if start.written() != actual.written() || start.castling_rules() != actual.castling_rules() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PGN tags do not give the game's starting position",
+        ));
+    }
+    Ok(())
+}
+
+/// The value as it stands behind the name in a tag line, where `first` is the name of the first
+/// tag of the game.
+fn written_tag_value(first: Option<&str>, name: &str, value: &str) -> io::Result<String> {
+    if first == Some(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "repeated first PGN tag would start a new game",
+        ));
+    }
+    if name.trim_ascii() != name
+        || name.contains(['"', ']', '\n'])
+        || name.contains(MARKED_TAG_LINE)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PGN tag cannot be read back unchanged",
+        ));
+    }
+    escaped_tag_value(name, value)
 }
 
 pub(super) fn escaped_tag_value(name: &str, value: &str) -> io::Result<String> {
@@ -201,7 +272,11 @@ fn written_tag_length(name: &str, value: &str) -> usize {
     name.len() + value.len() + escapes + 4
 }
 
-fn write_line(steps: Steps<'_>, output: &mut impl Write) -> io::Result<()> {
+fn write_line(
+    steps: Steps<'_>,
+    output: &mut impl Write,
+    unwritable: &mut Unwritable,
+) -> io::Result<()> {
     let mut number_black = true;
     let mut uninterrupted = false;
     for (index, step) in steps.enumerate() {
@@ -209,7 +284,14 @@ fn write_line(steps: Steps<'_>, output: &mut impl Write) -> io::Result<()> {
             output.write_all(b" ")?;
         }
         let node = step.node();
-        write_comments(node.comments_before(), output, "", " ", uninterrupted)?;
+        write_comments(
+            node.comments_before(),
+            output,
+            "",
+            " ",
+            uninterrupted,
+            unwritable,
+        )?;
         let position = step.position_before();
         if position.turn() == Color::White {
             write!(output, "{}. ", position.fullmoves())?;
@@ -220,10 +302,10 @@ fn write_line(steps: Steps<'_>, output: &mut impl Write) -> io::Result<()> {
         for AnnotationSymbol(number) in node.annotation_symbols() {
             write!(output, " ${number}")?;
         }
-        write_comments(node.comments_after(), output, " ", "", false)?;
+        write_comments(node.comments_after(), output, " ", "", false, unwritable)?;
         for variation in step.variations() {
             output.write_all(b" (")?;
-            write_line(variation, output)?;
+            write_line(variation, output, unwritable)?;
             output.write_all(b")")?;
         }
         uninterrupted = node.variations().is_empty();
@@ -240,12 +322,19 @@ fn write_comments(
     before: &str,
     after: &str,
     needs_before_marker: bool,
+    unwritable: &mut Unwritable,
 ) -> io::Result<()> {
     for comment in comments {
+        let comment = match unwritable {
+            Unwritable::LeftOut(_) => comment.trim(),
+            Unwritable::Refused => comment,
+        };
         let comment = crate::comment::movetext(comment, needs_before_marker);
-        validate_comment(&comment)
-            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason))?;
-        write!(output, "{before}{{{comment}}}{after}")?;
+        let valid = validate_comment(&comment)
+            .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason));
+        if unwritable.check(valid)?.is_some() {
+            write!(output, "{before}{{{comment}}}{after}")?;
+        }
     }
     Ok(())
 }
@@ -555,18 +644,24 @@ impl<F: FnMut(Entry)> Collector<F> {
     }
 
     fn half_point(&mut self, text: &'static str) {
+        // In a variation or behind the result it says nothing about how the game ends.
+        if self.in_variation() || self.result.is_some() {
+            self.skip_half_point(text);
+            return;
+        }
         self.leave_out_half_point();
         self.half_point = Some(text);
-        if self.in_variation() || self.result.is_some() {
-            self.leave_out_half_point();
-        }
     }
 
     /// A half point in front of something else does not end the game.
     fn leave_out_half_point(&mut self) {
-        if let Some(text) = self.half_point.take()
-            && self.unfrozen_builder().is_some()
-        {
+        if let Some(text) = self.half_point.take() {
+            self.skip_half_point(text);
+        }
+    }
+
+    fn skip_half_point(&mut self, text: &str) {
+        if self.unfrozen_builder().is_some() {
             self.left_out.push(Reason::SkippedText(text.to_owned()));
         }
     }

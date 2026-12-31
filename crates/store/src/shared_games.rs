@@ -9,11 +9,11 @@ use std::hash::{BuildHasher, RandomState};
 use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, PoisonError, Weak};
 
+use zobrist_core::game::played_on;
 use zobrist_core::rules::ChessPosition;
 
 use crate::codec::{self, Dictionary, PositionRecord};
 use crate::index_file::{Games, IndexPiece};
-use crate::pgn_file::played_on;
 use crate::query::notation;
 use crate::{Database, Indexes, OpenError, PgnGameRow, pgn_year};
 
@@ -84,6 +84,11 @@ impl SharedGames {
         });
         *kept = Some(Arc::clone(&shared));
         Ok(shared)
+    }
+
+    /// The copies of each shared game, ordered by collection and number.
+    pub(super) fn copies(&self) -> impl Iterator<Item = &[SharedGame]> {
+        self.copies.iter().map(|copies| &self.games[copies.clone()])
     }
 
     /// The copies of each shared game with this position, followed by this move if one is given.
@@ -182,10 +187,7 @@ impl Database {
         self.read_shares(numbers, |games, number| {
             let mut line = Vec::new();
             let record = games.at(number - 1)?.next_main_line(&mut line)?;
-            let date = played_on(|name| {
-                let tag = record.tags.iter().find(|tag| tag.name == name);
-                tag.map(|tag| tag.value.as_str())
-            });
+            let date = played_on(&record.tags);
             let game = SharedGame {
                 source,
                 number,
