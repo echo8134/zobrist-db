@@ -9,6 +9,7 @@ use std::io::{self, Read, Write};
 use std::mem;
 use std::num::NonZeroU32;
 use std::ops::Range;
+use std::slice;
 use std::str;
 
 use crate::game::{
@@ -151,33 +152,31 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
         && actual.written() == WrittenPosition::start()
         && written_position(game.tags(), &[]).is_none();
     if !refused_fen {
-        let start = start_position(game.tags()).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid FEN would discard the move text",
-            )
-        })?;
-        if start.written() != actual.written() || start.castling_rules() != actual.castling_rules()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "PGN tags do not give the game's starting position",
-            ));
-        }
+        check_start(game.tags(), actual)?;
     }
 
     let mut first = None;
+    let mut written_fen = None;
+    let mut fen_left_out = false;
     for tag in game.tags() {
         let value = match unwritable {
             Unwritable::LeftOut(_) => Cow::Owned(tag.value.replace('\n', " ")),
             Unwritable::Refused => Cow::Borrowed(tag.value.as_str()),
         };
         let value = written_tag_value(first, &tag.name, &value);
+        let is_fen = tag.name == "FEN";
         let Some(value) = unwritable.check(value)? else {
+            fen_left_out |= is_fen;
             continue;
         };
         writeln!(output, "[{} \"{value}\"]", tag.name)?;
         first.get_or_insert(tag.name.as_str());
+        if is_fen {
+            written_fen.get_or_insert(tag);
+        }
+    }
+    if fen_left_out && !refused_fen {
+        check_start(written_fen.map_or(&[], slice::from_ref), actual)?;
     }
     if first.is_some() {
         writeln!(output)?;
@@ -193,6 +192,23 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
         }
     }
     writeln!(output, "{}", game.result())
+}
+
+/// Refuses tags that do not reproduce the start position of the game.
+fn check_start(tags: &[Tag], actual: &ChessPosition) -> io::Result<()> {
+    let start = start_position(tags).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid FEN would discard the move text",
+        )
+    })?;
+    if start.written() != actual.written() || start.castling_rules() != actual.castling_rules() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PGN tags do not give the game's starting position",
+        ));
+    }
+    Ok(())
 }
 
 /// The value as it stands behind the name in a tag line, where `first` is the name of the first

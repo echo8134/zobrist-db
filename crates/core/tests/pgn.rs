@@ -1818,6 +1818,37 @@ fn refuses_to_write_moves_from_another_start_even_partly() {
 }
 
 #[test]
+fn leaves_out_a_fen_tag_only_if_the_moves_keep_their_meaning() {
+    let spaces = " ".repeat(1 << 17);
+    let write = |placement: &str, rest: &str| {
+        let fen = tag("FEN", &format!("{placement}{spaces}{rest}"));
+        let start = fen
+            .value
+            .parse::<WrittenPosition>()
+            .unwrap()
+            .check(CastlingRules::Standard, &[])
+            .unwrap();
+        let mut builder = GameBuilder::new(vec![tag("White", "A"), fen], start);
+        builder.play("e4".parse().unwrap()).unwrap();
+        let mut output = Vec::new();
+        pgn::write_game_partly(&builder.finish(Outcome::Unknown), &mut output)
+            .map(|reason| (String::from_utf8(output).unwrap(), reason.is_some()))
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(
+        write("4k3/8/8/8/8/8/4P3/4K3", "w - - 0 37").unwrap_err(),
+        "PGN tags do not give the game's starting position"
+    );
+    assert_eq!(
+        write(
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
+            "w KQkq - 0 1"
+        ),
+        Ok(("[White \"A\"]\n\n1. e4 *\n".to_owned(), true))
+    );
+}
+
+#[test]
 fn refuses_tags_that_would_change_or_split_a_built_game() {
     for tags in [
         vec![tag("Event", "One"), tag("Event", "Two")],
