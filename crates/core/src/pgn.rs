@@ -524,18 +524,24 @@ impl<F: FnMut(Entry)> Collector<F> {
     }
 
     fn half_point(&mut self, text: &'static str) {
+        // In a variation or behind the result it says nothing about how the game ends.
+        if self.in_variation() || self.result.is_some() {
+            self.skip_half_point(text);
+            return;
+        }
         self.leave_out_half_point();
         self.half_point = Some(text);
-        if self.in_variation() || self.result.is_some() {
-            self.leave_out_half_point();
-        }
     }
 
     /// A half point in front of something else does not end the game.
     fn leave_out_half_point(&mut self) {
-        if let Some(text) = self.half_point.take()
-            && self.unfrozen_builder().is_some()
-        {
+        if let Some(text) = self.half_point.take() {
+            self.skip_half_point(text);
+        }
+    }
+
+    fn skip_half_point(&mut self, text: &str) {
+        if self.unfrozen_builder().is_some() {
             self.left_out.push(Reason::SkippedText(text.to_owned()));
         }
     }

@@ -874,6 +874,14 @@ fn reads_half_a_point_behind_the_last_move_as_a_draw() {
             "{entries:?}"
         );
     }
+    // One in a variation is reported and does not take the result from the main line.
+    let entries = read(b"1. e4 e5 1/2 (1... c5 1/2)\n").unwrap();
+    assert!(
+        matches!(entries.as_slice(), [Entry::Game { game, left_out, .. }]
+            if game.result() == Outcome::Draw
+                && left_out.to_string() == r#"skipped text "1/2""#),
+        "{entries:?}"
+    );
     let entries = read(b"1. e4 *\n\n1/2\n\n1. d4 *\n").unwrap();
     assert!(matches!(entries[1], Entry::StrayText { .. }));
 }
