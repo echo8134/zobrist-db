@@ -1167,3 +1167,22 @@ fn saves_over_a_game_with_a_line_comment_and_a_short_draw() -> io::Result<()> {
     assert_eq!(fs::read_to_string(&path)?, original);
     fs::remove_file(path)
 }
+
+#[test]
+fn refuses_to_save_over_a_variation_that_was_read_in_part() -> io::Result<()> {
+    let path = target("replace-broken-variation");
+    let original = b"1. e4 e5 (1... c5 2. Ke5 a6) 2. Nf3 *\n";
+    fs::write(&path, original)?;
+    let read = game(original)?;
+    assert_eq!(read, game(b"1. e4 e5 (1... c5) 2. Nf3 *")?);
+
+    let error = replace_pgn_game(&path, number(1)?, &read, Some(&read), None).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("illegal move \"Ke5\" at White's move 2"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&path)?, original);
+    fs::remove_file(path)
+}
