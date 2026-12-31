@@ -1749,6 +1749,106 @@ fn comments_behind_a_marker_and_more_spaces_can_be_written_again() {
 }
 
 #[test]
+fn writes_a_game_without_the_text_that_pgn_cannot_hold() {
+    let too_long = "a".repeat(1 << 20);
+    for (tags, comment, written, reason) in [
+        (
+            vec![tag("White", "A"), tag("Black", &too_long)],
+            "good",
+            "[White \"A\"]\n\n1. e4 {good} 1... e5 *\n",
+            Some("PGN tag Black exceeds the supported UTF-8 tag length"),
+        ),
+        (
+            vec![tag("White", "A"), tag("White", "B"), tag("Black", "C")],
+            "good",
+            "[White \"A\"]\n[Black \"C\"]\n\n1. e4 {good} 1... e5 *\n",
+            Some("repeated first PGN tag would start a new game"),
+        ),
+        (
+            vec![tag("White", "A")],
+            &format!("{too_long}a"),
+            "[White \"A\"]\n\n1. e4 1... e5 *\n",
+            Some("PGN comment exceeds 1 MiB in UTF-8"),
+        ),
+        (
+            vec![tag("White", "A")],
+            "note} 0-1 {tail",
+            "[White \"A\"]\n\n1. e4 1... e5 *\n",
+            Some("PGN comment cannot be read back unchanged"),
+        ),
+        // Only the white space changes, so nothing is left out.
+        (
+            vec![tag("White", "A\\\nB")],
+            " good\n",
+            "[White \"A\\\\ B\"]\n\n1. e4 {good} 1... e5 *\n",
+            None,
+        ),
+    ] {
+        let mut builder = GameBuilder::new(tags, ChessPosition::default());
+        builder.play("e4".parse().unwrap()).unwrap();
+        builder.comment(comment.to_owned());
+        builder.play("e5".parse().unwrap()).unwrap();
+        let game = builder.finish(Outcome::Unknown);
+        assert!(pgn::write_game(&game, io::sink()).is_err());
+        let mut output = Vec::new();
+        assert_eq!(
+            pgn::write_game_partly(&game, &mut output)
+                .unwrap()
+                .as_deref(),
+            reason
+        );
+        assert_eq!(String::from_utf8(output).unwrap(), written);
+    }
+}
+
+#[test]
+fn refuses_to_write_moves_from_another_start_even_partly() {
+    let start = "4k3/8/8/8/8/8/8/4K3 b - - 0 37"
+        .parse::<WrittenPosition>()
+        .unwrap()
+        .check(CastlingRules::Standard, &[])
+        .unwrap();
+    let game = GameBuilder::new(vec![tag("White", "A")], start).finish(Outcome::Unknown);
+    assert_eq!(
+        pgn::write_game_partly(&game, io::sink())
+            .unwrap_err()
+            .to_string(),
+        "PGN tags do not give the game's starting position"
+    );
+}
+
+#[test]
+fn leaves_out_a_fen_tag_only_if_the_moves_keep_their_meaning() {
+    let spaces = " ".repeat(1 << 17);
+    let write = |placement: &str, rest: &str| {
+        let fen = tag("FEN", &format!("{placement}{spaces}{rest}"));
+        let start = fen
+            .value
+            .parse::<WrittenPosition>()
+            .unwrap()
+            .check(CastlingRules::Standard, &[])
+            .unwrap();
+        let mut builder = GameBuilder::new(vec![tag("White", "A"), fen], start);
+        builder.play("e4".parse().unwrap()).unwrap();
+        let mut output = Vec::new();
+        pgn::write_game_partly(&builder.finish(Outcome::Unknown), &mut output)
+            .map(|reason| (String::from_utf8(output).unwrap(), reason.is_some()))
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(
+        write("4k3/8/8/8/8/8/4P3/4K3", "w - - 0 37").unwrap_err(),
+        "PGN tags do not give the game's starting position"
+    );
+    assert_eq!(
+        write(
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
+            "w KQkq - 0 1"
+        ),
+        Ok(("[White \"A\"]\n\n1. e4 *\n".to_owned(), true))
+    );
+}
+
+#[test]
 fn refuses_tags_that_would_change_or_split_a_built_game() {
     for tags in [
         vec![tag("Event", "One"), tag("Event", "Two")],
