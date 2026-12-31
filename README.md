@@ -5,7 +5,7 @@ Two Rust libraries for working with chess games offline. Neither needs the Zobri
 - [`zobrist-core`](crates/core/src/lib.rs) reads and writes PGN, edits games and applies chess rules.
 - [`zobrist-store`](crates/store/src/lib.rs) reads, writes and searches local databases. It uses Core's game and position types.
 
-Core reads PGN directly without external dependencies. Store keeps the [version 4 file format](crates/store/src/lib.rs). For cancellable searches, use `Database::stopped_by` with a shared stop flag and handle `OpenError::Stopped` separately from an empty result.
+Core reads PGN directly without external dependencies. Store keeps the [version 4 file format](crates/store/src/lib.rs) (see the [database architecture overview](docs/database.md) for a high-level map). For cancellable searches, use `Database::stopped_by` with a shared stop flag and handle `OpenError::Stopped` separately from an empty result.
 
 ## Try it in another Rust project
 
