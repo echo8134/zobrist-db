@@ -6,13 +6,12 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use zobrist_core::game::{Game, Outcome, Tag};
+use zobrist_core::game::{Game, Outcome, Tag, played_on};
 use zobrist_core::pgn::{self, Entry};
 
 use std::sync::Arc;
 
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::pgn_year;
 use crate::{PendingWrite, StagingDirectory};
 
 /// A PGN change refused before publication.
@@ -353,7 +352,8 @@ pub fn replace_pgn_game(
             range,
             game: held,
             problem,
-            skips_text,
+            left_out,
+            ..
         } = entry
         {
             games += 1;
@@ -362,9 +362,7 @@ pub fn replace_pgn_game(
                 expected_matches = expected_game.is_none_or(|game| *held == *game);
                 unread = match problem {
                     Some(problem) => Some(format!("Problem: {}.", problem.reason)),
-                    None => skips_text.then(|| {
-                        "Not read: text such as a comment behind \";\" or a word that is not a move.".to_owned()
-                    }),
+                    None => (!left_out.is_empty()).then(|| format!("Problem: {left_out}.")),
                 };
             }
         }
@@ -475,16 +473,23 @@ pub fn read_listed_pgn_games(
     Ok(found)
 }
 
-/// Reads the rows, problem count and version of the very same PGN byte stream.
+/// Reads the rows, the number of games that were not read completely and the version of the very
+/// same PGN byte stream.
 pub fn list_pgn_games(path: &Path) -> io::Result<(Vec<PgnGameRow>, usize, String)> {
     let destination = path.canonicalize()?;
     let mut source = VersionReader::new(&destination, File::open(&destination)?);
     let mut rows = Vec::new();
     let mut problems = 0;
     pgn::read_games(&mut source, |entry| {
-        if let Entry::Game { game, problem, .. } = entry {
+        if let Entry::Game {
+            game,
+            problem,
+            left_out,
+            ..
+        } = entry
+        {
             rows.push(PgnGameRow::new(rows.len() as u64 + 1, &game));
-            problems += usize::from(problem.is_some());
+            problems += usize::from(problem.is_some() || !left_out.is_empty());
         }
     })?;
     Ok((rows, problems, source.version()))
@@ -581,6 +586,8 @@ pub(super) fn stage_without_game(
                 }
                 range
             }
+            // Lines behind `%` belong to no entry, so the gap between two games holds them.
+            Entry::StrayText { escaped: true, .. } => return,
             Entry::StrayText { range, .. } => Some(range),
         };
         if games < number.get() {
@@ -735,14 +742,6 @@ pub(super) fn row_text(value: &str) -> String {
         .replace(['\r', '\n', '\t'], " ")
 }
 
-/// The date of a game with these tags. Lichess wrote only `UTCDate` for years.
-pub(super) fn played_on<'a>(tag: impl Fn(&'static str) -> Option<&'a str>) -> Option<&'a str> {
-    let dated = |name| tag(name).filter(|date| pgn_year(date).is_some());
-    dated("Date")
-        .or_else(|| dated("UTCDate"))
-        .or_else(|| tag("Date"))
-}
-
 /// The numbered fields shown in a game list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PgnGameRow {
@@ -786,7 +785,7 @@ impl PgnGameRow {
             white: tag("White"),
             black: tag("Black"),
             result: result.to_string(),
-            date: played_on(value).map_or_else(|| "?".to_owned(), row_text),
+            date: played_on(tags).map_or_else(|| "?".to_owned(), row_text),
             event: tag("Event"),
             eco: optional("ECO"),
             white_elo: optional("WhiteElo"),

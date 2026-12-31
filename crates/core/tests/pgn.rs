@@ -232,6 +232,34 @@ fn reads_a_tag_line_behind_a_byte_order_mark_in_the_middle_of_a_line() {
 }
 
 #[test]
+fn reads_long_damaged_text_the_same_from_a_source_that_hands_out_one_byte_at_a_time() {
+    let spaces = " ".repeat(60);
+    let digits = "2".repeat(60);
+    for (text, skipped) in [
+        (
+            format!("1. e4 * [White{spaces}\"A\"]\n"),
+            r#"skipped text "[White", skipped text ""A"]""#.to_owned(),
+        ),
+        (
+            format!("1. e4 1/2{digits} e5 *\n"),
+            format!("skipped text \"1/2{}…\"", "2".repeat(37)),
+        ),
+    ] {
+        let entries = read(text.as_bytes()).unwrap();
+
+        assert_eq!(entries.len(), 1, "{text}");
+        assert!(
+            matches!(&entries[0], Entry::Game { left_out, .. }
+                if left_out.to_string() == skipped),
+            "{entries:?}"
+        );
+        let (one_byte_at_a_time, result) = read_source(OneByteAtATime(text.as_bytes()));
+        result.unwrap();
+        assert_eq!(one_byte_at_a_time, entries);
+    }
+}
+
+#[test]
 fn reads_the_variation_comment_and_symbol_of_clean_pgn() {
     let entries = read(CLEAN).unwrap();
     let (first, _) = split(&entries[0]).unwrap();
@@ -767,24 +795,113 @@ fn keeps_text_between_games_that_names_a_square_as_stray_text() {
         entries[1],
         Entry::StrayText {
             after_game: 1,
-            range: 22..35
+            range: 22..35,
+            escaped: false
         }
     );
 }
 
 #[test]
-fn known_limit_a_word_that_does_not_look_like_a_move_is_skipped_without_a_report() {
+fn keeps_the_text_behind_a_semicolon_as_a_comment() {
+    let source = "[White \"A\"]\n\n; (before)\n1. e4 ;the best move\r\ne5 ;\n\
+        2. Nf3 (2. f4 ; not 2. f3)\n) ; {solid\n; [Event \"x\"]\nNc6 1-0 ; the end";
+    let (entries, result) = read_source(OneByteAtATime(source.as_bytes()));
+    result.unwrap();
+    assert_eq!(entries, read(source.as_bytes()).unwrap());
+
+    let (game, problem) = split(&entries[0]).unwrap();
+    assert_eq!((entries.len(), problem), (1, None));
+    assert!(matches!(&entries[0], Entry::Game { left_out, .. } if left_out.is_empty()));
+    let mut text = Vec::new();
+    pgn::write_game(game, &mut text).unwrap();
+    assert_eq!(
+        String::from_utf8(text.clone()).unwrap(),
+        "[White \"A\"]\n\n{(before)} 1. e4 {the best move} 1... e5 2. Nf3 \
+         (2. f4 {not 2. f3)}) {{solid} {[Event \"x\"]} 2... Nc6 {the end} 1-0\n"
+    );
+    let again = read(&text).unwrap();
+    assert_eq!(split(&again[0]).unwrap(), (game, None));
+}
+
+#[test]
+fn reports_a_comment_behind_a_semicolon_that_no_file_could_hold() {
+    let entries = read(b"1. e4 ; a {good} move\ne5 *\n").unwrap();
+
+    let (game, _) = split(&entries[0]).unwrap();
+    assert_eq!(notation(game), ["e4", "e5"]);
+    let e4 = game.steps().next().unwrap();
+    assert_eq!(e4.node().comments_after(), [""; 0]);
+    assert!(matches!(&entries[0], Entry::Game { left_out, .. }
+        if left_out.to_string() == r#"skipped text "; a {good} move""#));
+}
+
+#[test]
+fn keeps_lines_behind_a_semicolon_between_games_as_stray_text() {
+    let entries = read(b"; My games\n\n[White \"A\"]\n\n1. e4 *\n").unwrap();
+
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0],
+        Entry::StrayText {
+            after_game: 0,
+            range: 0..10,
+            escaped: false
+        }
+    );
+}
+
+#[test]
+fn reads_half_a_point_behind_the_last_move_as_a_draw() {
+    for ending in ["1/2", "½", "1/2 {agreed}", "1/2 (1... c5)"] {
+        let entries = read(format!("1. e4 e5 {ending}\n").as_bytes()).unwrap();
+        assert!(
+            matches!(entries.as_slice(), [Entry::Game { game, problem: None, left_out, .. }]
+                if game.result() == Outcome::Draw && left_out.is_empty()),
+            "{entries:?}"
+        );
+    }
+    for source in [
+        "1. e4 1/2 e5 *",
+        "1. e4 e5 1/2 *",
+        "1. e4 e5 * 1/2",
+        "1. e4 (1. d4 1/2) e5 *",
+    ] {
+        let entries = read(source.as_bytes()).unwrap();
+        assert!(
+            matches!(entries.as_slice(), [Entry::Game { game, left_out, .. }]
+                if game.result() == Outcome::Unknown
+                    && left_out.to_string() == r#"skipped text "1/2""#),
+            "{entries:?}"
+        );
+    }
+    // One in a variation is reported and does not take the result from the main line.
+    let entries = read(b"1. e4 e5 1/2 (1... c5 1/2)\n").unwrap();
+    assert!(
+        matches!(entries.as_slice(), [Entry::Game { game, left_out, .. }]
+            if game.result() == Outcome::Draw
+                && left_out.to_string() == r#"skipped text "1/2""#),
+        "{entries:?}"
+    );
+    let entries = read(b"1. e4 *\n\n1/2\n\n1. d4 *\n").unwrap();
+    assert!(matches!(entries[1], Entry::StrayText { .. }));
+}
+
+#[test]
+fn reports_words_that_do_not_look_like_a_move() {
     let entries = read(b"1. e4 = e5 novelty 2. Nf3 +- *\n").unwrap();
 
     let (game, problem) = split(&entries[0]).unwrap();
     assert_eq!(notation(game), ["e4", "e5", "Nf3"]);
     assert_eq!(problem, None);
+    assert!(matches!(&entries[0], Entry::Game { left_out, .. }
+        if left_out.to_string()
+            == r#"skipped text "=", skipped text "novelty", skipped text "+-""#));
 }
 
 #[test]
 fn tells_which_games_hold_text_that_the_reader_skipped() {
     let cases: [(&[u8], &[bool]); 14] = [
-        (b"1. e4 ; the best move\ne5 *\n\n1. d4 *\n", &[true, false]),
+        (b"1. e4 White is better e5 *\n\n1. d4 *\n", &[true, false]),
         (
             b"1. d4 *\n\n1. e4 e5\n% a line of a program\n2. Nf3 *\n",
             &[false, true],
@@ -798,7 +915,7 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
         (b"1. e4 e5 +- *\n", &[true]),
         (b"1. e4 averyveryverylongwordthatisnotamove *\n", &[true]),
         (b"1. e4 $ e5 $300 *\n", &[true]),
-        (b"1. e4 (1. d4 ; solid\n) *\n", &[true]),
+        (b"1. e4 (1. d4 solid) *\n", &[true]),
         // Text between two games stays in the file when one of them is replaced.
         (
             b"% first\n1. e4 *\n\n% second\n\n1. d4 *\n",
@@ -817,8 +934,8 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
             &[false],
         ),
         (
-            b"[White \"A\"]\n\n[White \"B\"]\n\n1. e4 ; the best move\n*\n",
-            &[false, false],
+            b"[White \"A\"]\n\n[White \"B\"]\n\n1. e4 White is better *\n",
+            &[false, true],
         ),
     ];
     for (source, expected) in cases {
@@ -826,7 +943,7 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
             .unwrap()
             .into_iter()
             .filter_map(|entry| match entry {
-                Entry::Game { skips_text, .. } => Some(skips_text),
+                Entry::Game { left_out, .. } => Some(!left_out.is_empty()),
                 Entry::StrayText { .. } => None,
             })
             .collect();
@@ -836,20 +953,12 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
 
 #[test]
 fn tells_skipped_text_in_the_right_one_of_many_games_much_longer_than_the_buffers() {
-    let noted = "; the best move\n".repeat(100_000);
+    let noted = "White is better\n".repeat(100_000);
     let source = format!("1. d4 *\n\n1. e4 {noted}e5 *\n\n1. c4 *\n");
     let skips: Vec<bool> = read(source.as_bytes())
         .unwrap()
         .into_iter()
-        .map(|entry| {
-            matches!(
-                entry,
-                Entry::Game {
-                    skips_text: true,
-                    ..
-                }
-            )
-        })
+        .map(|entry| matches!(entry, Entry::Game { left_out, .. } if !left_out.is_empty()))
         .collect();
     assert_eq!(skips, [false, true, false]);
 }
@@ -1079,7 +1188,8 @@ fn reports_stray_text_between_games_and_after_the_last_game() {
         entries[1],
         Entry::StrayText {
             after_game: 1,
-            range: 22..40
+            range: 22..40,
+            escaped: false
         }
     );
     let (second, problem) = split(&entries[2]).unwrap();
@@ -1089,9 +1199,33 @@ fn reports_stray_text_between_games_and_after_the_last_game() {
         entries[3],
         Entry::StrayText {
             after_game: 2,
-            range: 74..88
+            range: 74..88,
+            escaped: false
         }
     );
+}
+
+#[test]
+fn reports_escaped_lines_in_front_of_between_and_behind_games_once_each() {
+    let source = b"% one\n% two\n1. e4 *\n\n% three\n\n% four \n1. d4 *\n\n%";
+    let entries = read(source).unwrap();
+    let escaped: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::StrayText {
+                after_game,
+                range,
+                escaped: true,
+            } => Some((*after_game, range.clone())),
+            Entry::Game { .. } | Entry::StrayText { .. } => None,
+        })
+        .collect();
+
+    assert_eq!(entries.len(), 5);
+    assert_eq!(escaped, [(0, 0..11), (1, 21..36), (2, 47..48)]);
+    let (one_byte_at_a_time, result) = read_source(OneByteAtATime(source));
+    result.unwrap();
+    assert_eq!(one_byte_at_a_time, entries);
 }
 
 #[test]
@@ -1463,7 +1597,8 @@ fn counts_ranges_in_the_bytes_of_the_source_around_marks_blank_lines_and_stray_t
         entries[1],
         Entry::StrayText {
             after_game: 1,
-            range: 27..37
+            range: 27..37,
+            escaped: false
         }
     );
     assert_eq!(&MARKS_BLANK_LINES_AND_STRAY_TEXT[27..37], b"not a game");
@@ -1814,6 +1949,37 @@ fn refuses_to_write_moves_from_another_start_even_partly() {
             .unwrap_err()
             .to_string(),
         "PGN tags do not give the game's starting position"
+    );
+}
+
+#[test]
+fn leaves_out_a_fen_tag_only_if_the_moves_keep_their_meaning() {
+    let spaces = " ".repeat(1 << 17);
+    let write = |placement: &str, rest: &str| {
+        let fen = tag("FEN", &format!("{placement}{spaces}{rest}"));
+        let start = fen
+            .value
+            .parse::<WrittenPosition>()
+            .unwrap()
+            .check(CastlingRules::Standard, &[])
+            .unwrap();
+        let mut builder = GameBuilder::new(vec![tag("White", "A"), fen], start);
+        builder.play("e4".parse().unwrap()).unwrap();
+        let mut output = Vec::new();
+        pgn::write_game_partly(&builder.finish(Outcome::Unknown), &mut output)
+            .map(|reason| (String::from_utf8(output).unwrap(), reason.is_some()))
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(
+        write("4k3/8/8/8/8/8/4P3/4K3", "w - - 0 37").unwrap_err(),
+        "PGN tags do not give the game's starting position"
+    );
+    assert_eq!(
+        write(
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR",
+            "w KQkq - 0 1"
+        ),
+        Ok(("[White \"A\"]\n\n1. e4 *\n".to_owned(), true))
     );
 }
 
