@@ -1,4 +1,4 @@
-# Zobrist DB
+# Zobrist Library
 
 Two Rust libraries for working with chess games offline. Neither needs the Zobrist application, an account or a server.
 
@@ -13,8 +13,8 @@ With the two projects side by side, add these dependencies to your project's `Ca
 
 ```toml
 [dependencies]
-zobrist-core = { path = "../zobrist-db/crates/core" }
-zobrist-store = { path = "../zobrist-db/crates/store" }
+zobrist-core = { path = "../zobrist-library/crates/core" }
+zobrist-store = { path = "../zobrist-library/crates/store" }
 ```
 
 Save this as `src/main.rs`. It creates a new file, opens it and checks the first game. The writer refuses to overwrite an existing file.

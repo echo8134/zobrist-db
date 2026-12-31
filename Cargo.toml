@@ -6,7 +6,7 @@ members = ["crates/core", "crates/store"]
 version = "0.6.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/echo8134/zobrist-db"
+repository = "https://github.com/echo8134/zobrist-library"
 publish = false
 
 [workspace.lints.rust]
