@@ -448,6 +448,32 @@ fn main() {
             }
             return;
         }
+        "batch" => {
+            let mut batch = PgnBatch::new().unwrap();
+            pgn::read_complete_games(File::open(&args[3]).unwrap(), |entry| {
+                let Entry::Game {
+                    game,
+                    problem: None,
+                    ..
+                } = entry
+                else {
+                    panic!("bad batch game")
+                };
+                batch.push_game(&game).unwrap();
+            })
+            .unwrap();
+            let id = Database::open(path).unwrap().id();
+            let report = batch
+                .add_new_to_database(
+                    path,
+                    Some(id),
+                    GameKey(&[("Event", |s| Some(s.into()))]),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            println!("{} {} {}", report.added, report.skipped, report.left_out);
+            return;
+        }
         "copy" | "download" => {
             let report = if command == "copy" {
                 let games: Vec<_> = Database::open(Path::new(&args[3]))

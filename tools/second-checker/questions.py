@@ -544,8 +544,7 @@ def exercise(t, rng, stage, databases, paths):
         coverage(counts, minimum)
 
 
-def questions(t, seed):
-    rng = random.Random(seed)
+def setup(t, rng):
     records = list(collection(rng, 404, 1))
     entries = list(map(Entry, read(t, records)))
     shared = entries[:20]
@@ -555,6 +554,12 @@ def questions(t, seed):
         rng.shuffle(games)
         databases.append(games)
         paths.append(create(t, i, games))
+    return entries, databases, paths
+
+
+def questions(t, seed):
+    rng = random.Random(seed)
+    entries, databases, paths = setup(t, rng)
     exercise(t, rng, "original", databases, paths)
     change = t.path / "edit.pgn"
     for stage in ["append", "replace"]:
