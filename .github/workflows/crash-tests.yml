@@ -48,7 +48,9 @@ jobs:
           - import/large
           - append/* two-names/*
           - batch/* copy-games/*
-          - replace/*
+          - replace/small replace/no-exchange
+          - replace/index
+          - replace/large
           - copy/* merge/* backup/*
           - upgrade/*
           - export/* pgn-create/* pgn-add/small pgn-add/no-exchange pgn-add-many/* pgn-batch/*
