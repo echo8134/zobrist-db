@@ -558,6 +558,9 @@ fn read_bytes<const N: usize>(source: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// The name of the lock while its folder can hold a file of another program.
+const KEPT_LOCK: &str = "kept-lock";
+
 /// A folder for unfinished files, with the lock that says its program still runs.
 struct StagingDirectory(PathBuf, Once, Mutex<Option<File>>);
 
@@ -601,7 +604,8 @@ impl StagingDirectory {
         }
     }
 
-    /// Removes the folders beside the target whose programs were killed before they finished.
+    /// Removes the folders beside the target whose programs were killed before they finished. Only
+    /// what another program saved stays.
     fn sweep(target: &Path) {
         let entries = target.parent().and_then(|parent| fs::read_dir(parent).ok());
         for entry in entries.into_iter().flatten().flatten() {
@@ -609,39 +613,80 @@ impl StagingDirectory {
             let numbers = name
                 .to_str()
                 .and_then(|name| name.strip_prefix(".zobrist-")?.split_once('-'));
+            let path = entry.path();
+            let is_left = |lock: &str| {
+                // Network folders lock only files that are open for writing.
+                let lock = File::options().write(true).open(path.join(lock));
+                lock.is_ok_and(|lock| lock.try_lock().is_ok())
+            };
             if let Some((process, number)) = numbers
                 && process.parse::<u32>().is_ok()
                 && number.parse::<u64>().is_ok()
-                // Network folders lock only files that are open for writing.
-                && let Ok(lock) = File::options().write(true).open(entry.path().join("lock"))
-                && lock.try_lock().is_ok()
+                && (is_left("lock") || is_left(KEPT_LOCK) && Self::holds_only_its_own(&path))
             {
-                drop(lock);
-                Self::delete(&entry.path());
+                Self::delete(&path);
             }
         }
     }
 
-    /// Whether other programs may remove the folder once this one has stopped. They look for the
-    /// lock by its name. Without support for locks there is none, and they leave the folder alone.
+    /// Lets other programs remove the folder from now on only if it holds no other file than these
+    /// once this program has stopped. They look for the lock by its name. Without support for locks
+    /// there is none, and they leave the folder alone.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn set_disposable(&self, disposable: bool) -> io::Result<()> {
-        let [lock, kept] = ["lock", "kept-lock"].map(|name| self.0.join(name));
-        let renamed = if disposable {
-            fs::rename(kept, lock)
-        } else {
-            fs::rename(lock, kept)
-        };
-        match renamed {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            renamed => renamed,
+    fn keep_others(&self, own: [&fs::Metadata; 2]) -> io::Result<()> {
+        use std::io::Write as _;
+        let lock = self.2.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut lock) = lock.as_ref() {
+            lock.write_all(own.map(Self::version).concat().as_bytes())?;
+            fs::rename(self.0.join("lock"), self.0.join(KEPT_LOCK))?;
         }
+        Ok(())
+    }
+
+    /// Lets other programs remove the folder once this one has stopped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn keep_nothing(&self) {
+        fs::rename(self.0.join(KEPT_LOCK), self.0.join("lock")).ok();
     }
 
     /// Leaves the folder in its place for good.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn keep(&self) {
-        self.1.call_once(|| {});
+        self.1.call_once(|| {
+            if let Some(lock) = &*self.2.lock().unwrap_or_else(PoisonError::into_inner) {
+                lock.set_len(0).ok();
+            }
+        });
+    }
+
+    /// A line that tells a version of a file from all others in its folder, also after a rename.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn version(file: &fs::Metadata) -> String {
+        use std::os::unix::fs::MetadataExt as _;
+        let [number, length] = [file.ino(), file.len()];
+        format!("{number} {length} {} {}\n", file.mtime(), file.mtime_nsec())
+    }
+
+    /// Whether the folder holds only files that its program named with [`Self::keep_others`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn holds_only_its_own(path: &Path) -> bool {
+        let Ok(own) = fs::read_to_string(path.join(KEPT_LOCK)) else {
+            return false;
+        };
+        let is_own = |entry: io::Result<fs::DirEntry>| {
+            let entry = entry?;
+            let version = Self::version(&entry.metadata()?);
+            let named = own.split_inclusive('\n').any(|line| line == version);
+            io::Result::Ok(named || entry.file_name() == KEPT_LOCK)
+        };
+        fs::read_dir(path)
+            .is_ok_and(|mut entries| entries.all(|entry| is_own(entry).unwrap_or(false)))
+    }
+
+    /// Only the exchange of two files needs such folders.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn holds_only_its_own(_path: &Path) -> bool {
+        false
     }
 
     fn remove(&self) {
@@ -654,7 +699,9 @@ impl StagingDirectory {
 
     fn delete(path: &Path) {
         // The games go first. If this is interrupted, a folder without its lock stays for good.
-        fs::remove_file(path.join(writer::STAGED)).ok();
+        for games in [writer::STAGED, pgn_file::STAGED] {
+            fs::remove_file(path.join(games)).ok();
+        }
         fs::remove_dir_all(path).ok();
     }
 }
