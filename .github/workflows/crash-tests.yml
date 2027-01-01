@@ -57,7 +57,7 @@ jobs:
           - pgn-replace/small pgn-delete/* pgn-restore/* unsynced-folder/*
           - pgn-add/large
           - pgn-replace/large
-          - killed/* several/* full-disk/*
+          - killed/* several/* stopped/* full-disk/*
           - changed-byte/*
           - fault/[a-e]*
           - fault/[f-k]*

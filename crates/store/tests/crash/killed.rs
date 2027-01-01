@@ -16,8 +16,8 @@ use zobrist_store::{
 use crate::crashes::{Verdict, read_file};
 use crate::plan::{self, Action, DATABASE, Files, PGN, Plan, Saved, game};
 use crate::{
-    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, is_full, read_tree, report,
-    saver, write_tree,
+    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, is_full, report, saver,
+    write_tree,
 };
 
 /// The saves of one folder before the next one starts with few games again.
@@ -402,16 +402,9 @@ pub fn fill_disk(name: &str) -> Result<Counts> {
         let folder = Directory::new(name)?;
         let (root, start, end) = (folder.root(), folder.beside("start"), folder.beside("end"));
         fs::create_dir(&start)?;
-        fs::create_dir(root.join("tmp"))?;
         let plan = Plan::named(plan_name)?;
         let expected = plan.expected()?;
-        let mut files = Files::new();
-        for action in &plan.prepare {
-            action.run(&root, &files)?;
-            action.expect(&mut files)?;
-        }
-        let tree = read_tree(&root)?;
-        write_tree(&start, &tree)?;
+        write_tree(&start, &plan.start(&root)?)?;
         write_tree(&root, &crate::Tree::new())?;
         let (mut pages, mut whole) = (1_u64, 0);
         while whole < 3 {

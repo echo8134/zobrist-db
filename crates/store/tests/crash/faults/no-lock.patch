@@ -1,5 +1,5 @@
 Two programs write behind the same games at once.
-Noticed by: several_database
+Noticed by: several_database stopped_append
 
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs

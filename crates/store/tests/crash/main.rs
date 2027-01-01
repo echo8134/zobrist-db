@@ -18,6 +18,7 @@ mod disk;
 mod killed;
 mod plan;
 mod refused;
+mod stopped;
 mod trace;
 
 use std::collections::BTreeMap;
@@ -344,6 +345,19 @@ tests! {
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     refused::refuse_folder_sync {
         unsynced_folder_all "unsynced-folder/all"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::stop_at_each_call {
+        stopped_create "stopped/create"
+        stopped_append "stopped/append"
+        stopped_replace "stopped/replace"
+        stopped_copy "stopped/copy"
+        stopped_open "stopped/open"
+        stopped_open_torn "stopped/open-torn"
+        stopped_pgn_create "stopped/pgn-create"
+        stopped_pgn_add "stopped/pgn-add"
+        stopped_pgn_replace "stopped/pgn-replace"
+        stopped_pgn_delete "stopped/pgn-delete"
     }
     #[cfg(unix)]
     killed::kill {

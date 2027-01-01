@@ -45,8 +45,8 @@ struct Fault {
 /// How much is tried, so that the run ends in time.
 struct Depth {
     effort: Effort,
-    /// So many of the calls are refused besides all syncs, each in a run of its own, and then each
-    /// crash from there on is tried with this effort.
+    /// So many of the calls are refused, each in a run of its own, and then each crash from there
+    /// on is tried with this effort.
     refusals: usize,
     after_refusal: Effort,
     /// Of so many crashes that leave the usual state one is followed by another save, and of so
@@ -65,7 +65,7 @@ impl Depth {
             (true, false, false) => ((64, 200), usize::MAX, (8, 10), [1, 8], 1),
             (true, true, false) => ((24, 60), usize::MAX, (3, 3), [3, 40], 8),
             (true, _, true) => ((16, 30), usize::MAX, (1, 1), [40, 1000], 40),
-            (false, false, false) => ((6, 8), 12, (1, 1), [1, 40], 2),
+            (false, false, false) => ((6, 8), 24, (1, 1), [1, 40], 2),
             (false, _, false) => ((2, 2), 2, (1, 1), [6, 200], 30),
             (false, _, true) => ((2, 2), 2, (1, 1), [60, 3000], 100),
         };
@@ -120,14 +120,8 @@ pub fn explore(name: &str) -> Result<Counts> {
     let plan = Plan::named(name)?;
     let folder = Directory::new(name)?;
     let root = folder.root();
-    fs::create_dir(root.join("tmp"))?;
     let expected = plan.expected()?;
-    let mut files = Files::new();
-    for action in &plan.prepare {
-        action.run(&root, &files)?;
-        action.expect(&mut files)?;
-    }
-    let start = read_tree(&root)?;
+    let start = plan.start(&root)?;
     let mut search = Search {
         depth: Depth::of(name, &expected),
         names: expected
@@ -175,12 +169,15 @@ pub fn explore(name: &str) -> Result<Counts> {
             }
         }
     }
-    let (syncs, mut refusals): (Vec<_>, Vec<_>) =
-        (refusals.into_iter()).partition(|refusal| refusal.call.contains("sync"));
+    // Syncs that fail are kept as long as there are others.
+    let mut refusals: Vec<_> = refusals.into_iter().collect();
+    refusals.sort_by_key(|refusal| refusal.call.contains("sync"));
     while refusals.len() > search.depth.refusals {
-        refusals.swap_remove(search.random.below(refusals.len()));
+        let others = refusals.partition_point(|refusal| !refusal.call.contains("sync"));
+        let among = if others > 0 { others } else { refusals.len() };
+        refusals.remove(search.random.below(among));
     }
-    for refusal in [syncs, refusals].concat() {
+    for refusal in refusals {
         let all = [unknown.clone(), vec![refusal.clone()]].concat();
         let effort = search.depth.after_refusal;
         let (calls, reports) = search.run(name, &start, &all, effort, Some(&refusal))?;
@@ -207,7 +204,9 @@ fn errors(call: &Call) -> &'static [&'static str] {
         "fsync" | "fdatasync" => &["EIO", "ENOSPC"],
         "unlink" | "unlinkat" | "rmdir" => &["EIO"],
         _ if call.changes => &["ENOSPC", "EIO"],
-        _ => &["EIO"],
+        // A read that fails changes nothing.
+        _ if is_full() => &["EIO"],
+        _ => &[],
     };
     if is_full() {
         all

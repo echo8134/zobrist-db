@@ -1,5 +1,5 @@
 A save goes on behind a header that the last one could not sync, without syncing it first.
-Noticed by: append_small append_index
+Noticed by: append_small
 
 diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
 --- a/crates/store/src/writer.rs

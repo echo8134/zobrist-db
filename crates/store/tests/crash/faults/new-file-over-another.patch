@@ -1,5 +1,5 @@
 A new file replaces one that another program created in the meantime.
-Noticed by: several_pgn
+Noticed by: stopped_create stopped_pgn_create
 
 diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
 --- a/crates/store/src/writer.rs

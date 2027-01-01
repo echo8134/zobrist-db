@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use std::fs;
 
 use crate::crashes::{Verdict, read_file};
-use crate::plan::{Action, Files, Plan};
+use crate::plan::{Action, Plan};
 use crate::trace::{Call, Refusal, Replay, Step, record};
-use crate::{Counts, Directory, Result, Tree, fault, read_tree, saver, write_tree};
+use crate::{Counts, Directory, Result, Tree, fault, saver, write_tree};
 
 /// What folders return that do not know the request, and a drive that cannot write.
 const ERRORS: [&str; 3] = ["EINVAL", "EOPNOTSUPP", "EIO"];
@@ -37,14 +37,7 @@ pub fn refuse_folder_sync(name: &str) -> Result<Counts> {
     for plan_name in plans {
         let plan = Plan::named(plan_name)?;
         let folder = Directory::new(name)?;
-        let root = folder.root();
-        fs::create_dir(root.join("tmp"))?;
-        let mut files = Files::new();
-        for action in &plan.prepare {
-            action.run(&root, &files)?;
-            action.expect(&mut files)?;
-        }
-        let start = read_tree(&root)?;
+        let start = plan.start(&folder.root())?;
         let unknown = plan.unknown.map(|(call, error)| Refusal {
             call: call.to_owned(),
             number: None,
@@ -84,7 +77,7 @@ fn syncs_root(call: &Call) -> bool {
 }
 
 /// Lets a program of its own save. Returns its calls and what it said about each save.
-fn save(
+pub fn save(
     plan: &str,
     folder: &Directory,
     start: &Tree,
@@ -99,12 +92,12 @@ fn save(
     Replay::new(&root, &report, start)?.run(&log, |_, step| {
         match step {
             Step::Call(call) => calls.push(call),
+            // Before that the program has only prepared its own list of games.
+            Step::Report(text) if text == "start" => calls.clear(),
             Step::Report(text) => reports.push(text),
         }
         Ok(())
     })?;
-    // The first one says only that the program is ready.
-    reports.remove(0);
     Ok((calls, reports))
 }
 

@@ -1,5 +1,5 @@
-A database that another program saves into does not open if its header changes meanwhile.
-Noticed by: several_database
+A database that another program saves into does not open if a crash has torn its header.
+Noticed by: stopped_open_torn
 
 diff --git a/crates/store/src/lib.rs b/crates/store/src/lib.rs
 --- a/crates/store/src/lib.rs

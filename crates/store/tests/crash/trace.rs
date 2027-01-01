@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use crate::Result;
 use crate::disk::{Disk, Id, ROOT};
@@ -45,20 +47,88 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
         let when = number.map_or(String::new(), |number| format!(":when={number}"));
         strace.args(["-e", &format!("inject={call}:error={error}{when}")]);
     }
-    strace.arg(command.get_program()).args(command.get_args());
-    for (name, value) in command.get_envs() {
-        if let Some(value) = value {
-            strace.env(name, value);
-        }
-    }
     // The command can fail because of a refusal. What it reports about its saves counts.
-    let output = strace
+    let output = wrap(strace, command)
         .output()
         .map_err(|error| format!("These tests need strace: {error}"))?;
     if !log.try_exists()? || log.metadata()?.len() == 0 {
         return Err(format!("no log: {}", String::from_utf8_lossy(&output.stderr)).into());
     }
     Ok(())
+}
+
+/// A program that stands still after one of its calls.
+pub struct Stopped<'a> {
+    log: &'a Path,
+    strace: Child,
+}
+
+impl<'a> Stopped<'a> {
+    /// None if the program has ended without this call.
+    pub fn after(
+        log: &'a Path,
+        call: &str,
+        number: u64,
+        command: &Command,
+    ) -> Result<Option<Self>> {
+        fs::write(log, "")?;
+        let stop = format!("inject={call}:signal=SIGSTOP:when={number}");
+        // With `--seccomp-bpf` strace does not send the signal.
+        let mut strace = Command::new("strace");
+        strace
+            .args(["-f", "-qq", "-s", "0", "-e", "signal=SIGSTOP"])
+            .args(["-e", &format!("trace={call}"), "-e", &stop, "-o"])
+            .arg(log);
+        let strace = wrap(strace, command).stdout(Stdio::null()).spawn()?;
+        let mut stopped = Self { log, strace };
+        while stopped.stops()?.is_empty() {
+            if stopped.strace.try_wait()?.is_some() {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_micros(500));
+        }
+        Ok(Some(stopped))
+    }
+
+    /// The threads that have stopped so far.
+    fn stops(&self) -> Result<Vec<String>> {
+        let log = fs::read_to_string(self.log)?;
+        let stops = log
+            .lines()
+            .filter(|line| line.ends_with("--- stopped by SIGSTOP ---"));
+        let threads = stops.filter_map(|line| line.split(' ').next());
+        Ok(threads.map(str::to_owned).collect())
+    }
+
+    /// Lets the program go on, and waits until it has ended. Each of its threads counts its own
+    /// calls and can stop all of them again.
+    pub fn go_on(mut self) -> Result<()> {
+        let mut seen = 0;
+        while self.strace.try_wait()?.is_none() {
+            let stops = self.stops()?;
+            if stops.len() > seen {
+                seen = stops.len();
+                let go_on = ["-c", "kill -CONT \"$1\"", "sh", &stops[0]];
+                Command::new("sh")
+                    .args(go_on)
+                    .stderr(Stdio::null())
+                    .status()?;
+            }
+            thread::sleep(Duration::from_micros(500));
+        }
+        Ok(())
+    }
+}
+
+/// Lets `strace` run a command.
+fn wrap(mut strace: Command, command: &Command) -> Command {
+    strace.arg(command.get_program()).args(command.get_args());
+    for (name, value) in command.get_envs() {
+        if let Some(value) = value {
+            strace.env(name, value);
+        }
+    }
+    strace
 }
 
 /// A call that had something to do with the folder.

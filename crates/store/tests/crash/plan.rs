@@ -17,10 +17,10 @@ use zobrist_store::{
     upgrade_database,
 };
 
-use crate::{Directory, Random, Result, read_tree, write_tree};
+use crate::{Directory, Random, Result, Tree, read_tree, write_tree};
 
 pub const DATABASE: &str = "games.zobrist";
-const COPY: &str = "copy.zobrist";
+pub const COPY: &str = "copy.zobrist";
 const OTHER: &str = "other.zobrist";
 pub const PGN: &str = "club.pgn";
 /// Where the history of PGN files lies.
@@ -60,12 +60,16 @@ pub enum Action {
     Compose(Vec<&'static str>, &'static str),
     BackUp(&'static str, &'static str),
     Upgrade(&'static str),
+    /// Opens a database and reads all games.
+    Read(&'static str),
     Export(&'static str, &'static str),
     /// Puts a database of an earlier format version there.
     Earlier(&'static str, Vec<u8>, Vec<Game>),
     /// Leaves behind the games what a crash leaves there just before the header names it: a whole
     /// save with all of its checksums.
     Unfinished(&'static str, Game),
+    /// Leaves a header of which a crash has kept one half of the earlier one.
+    Tear(&'static str),
     /// Gives a file a second name.
     Link(&'static str, &'static str),
     PgnAdd(&'static str, Game),
@@ -172,7 +176,7 @@ impl Action {
             Self::Import(from, to) | Self::BackUp(from, to) => {
                 files.insert(to, Content::Database(games(files, from)?));
             }
-            Self::Unfinished(..) => {}
+            Self::Unfinished(..) | Self::Tear(_) | Self::Read(_) => {}
             Self::Link(from, to) => {
                 files.insert(to, files[from].clone());
             }
@@ -258,6 +262,19 @@ impl Action {
                 let mut bytes = fs::read(&path)?;
                 bytes[..before.len()].copy_from_slice(&before);
                 fs::write(path, bytes)?;
+            }
+            Self::Tear(name) => {
+                let mut bytes = fs::read(root.join(name))?;
+                // The file ends with both headers.
+                let earlier = bytes.len() - 32;
+                bytes.copy_within(earlier..earlier + 8, 12);
+                fs::write(root.join(name), bytes)?;
+            }
+            Self::Read(name) => {
+                let found = read_database(&root.join(name))?;
+                if !found.starts_with(files[name].games()) {
+                    return Err("other games".into());
+                }
             }
             Self::Link(from, to) => fs::hard_link(root.join(from), root.join(to))?,
             Self::PgnAdd(name, game) => {
@@ -464,6 +481,10 @@ impl Plan {
                 prepare = vec![earlier(size, many)?];
                 vec![Action::Upgrade(DATABASE)]
             }
+            "open" => {
+                prepare.push(Action::Append(DATABASE, new(3)?));
+                vec![Action::Read(DATABASE)]
+            }
             "export" => vec![Action::Export(DATABASE, PGN)],
             "two-names" => {
                 prepare.push(Action::Link(DATABASE, OTHER));
@@ -496,6 +517,7 @@ impl Plan {
         };
         match size {
             "after-crash" => prepare.push(Action::Unfinished(DATABASE, new(8)?)),
+            "torn" => prepare.push(Action::Tear(DATABASE)),
             "no-exchange" => unknown = Some(("renameat2", "EINVAL")),
             "no-links" => unknown = Some(("linkat", "EPERM")),
             _ => {}
@@ -508,6 +530,17 @@ impl Plan {
     }
 
     /// What the files have to hold before the first save and after each one.
+    /// Puts the files there that the player has before the first save.
+    pub fn start(&self, root: &Path) -> Result<Tree> {
+        fs::create_dir(root.join("tmp"))?;
+        let mut files = Files::new();
+        for action in &self.prepare {
+            action.run(root, &files)?;
+            action.expect(&mut files)?;
+        }
+        read_tree(root)
+    }
+
     pub fn expected(&self) -> Result<Vec<Files>> {
         let mut files = Files::new();
         for action in &self.prepare {

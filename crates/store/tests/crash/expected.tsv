@@ -47,6 +47,16 @@ upgrade/large	states=1	states=1
 pgn-add/large	states=1	states=1
 pgn-replace/large	states=1	states=1
 unsynced-folder/all	operations=18	operations=18
+stopped/create	stops=1	stops=1
+stopped/append	stops=1	stops=1
+stopped/replace	stops=1	stops=1
+stopped/copy	stops=1	stops=1
+stopped/open	stops=1	stops=1
+stopped/open-torn	stops=1	stops=1
+stopped/pgn-create	stops=1	stops=1
+stopped/pgn-add	stops=1	stops=1
+stopped/pgn-replace	stops=1	stops=1
+stopped/pgn-delete	stops=1	stops=1
 killed/database	kills=1	kills=1
 killed/pgn	kills=1	kills=1
 killed/large	kills=1	kills=1

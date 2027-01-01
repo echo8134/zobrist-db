@@ -1,5 +1,5 @@
 A PGN save does not look whether another program has saved in the meantime.
-Noticed by: several_pgn
+Noticed by: several_pgn stopped_pgn_add
 
 diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
 --- a/crates/store/src/pgn_file.rs
