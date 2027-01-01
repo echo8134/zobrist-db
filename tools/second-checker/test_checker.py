@@ -1,4 +1,4 @@
-"""A matrix summary is valid only when all six jobs ran the expected changes."""
+"""A matrix summary is valid only when all jobs ran the expected changes."""
 import json
 from pathlib import Path
 import struct

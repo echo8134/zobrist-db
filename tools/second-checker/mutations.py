@@ -1,19 +1,23 @@
-"""Run a group of source mutations or verify all six reports."""
+"""Run a group of source mutations or verify all reports."""
 import argparse
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 import subprocess as sp
 import tempfile
 
 import edges
+import generated
+import questions
+import sizes
 from check import (HERE, Difference, Trial, build, checker_revision, corpus,
                    require, resolve, snapshot)
 from faults import FAULTS
 
-GROUPS = range(1, 7)
-COUNT = 108
+GROUPS = range(1, 13)
+COUNT = 120
 
 
 def group_numbers(group):
@@ -21,7 +25,22 @@ def group_numbers(group):
 
 
 def exercise(case, trial, root, files):
-    if case == "legacy":
+    # Exercise the same production checks on a fixed, reproducible subset.
+    if case == "questions":
+        rng = random.Random(1)
+        _, databases, paths = questions.setup(trial, rng)
+        questions.exercise(trial, rng, "original", databases, paths)
+    elif case == "trees":
+        generated.trees(trial, 1)
+    elif case == "lengths":
+        sizes.lengths(trial, only="text")
+    elif case == "counts":
+        sizes.counts(trial, thresholds=[4096])
+    elif case == "segments":
+        sizes.segments(trial, thresholds=[sizes.BLOCK])
+    elif case == "rewrites":
+        sizes.rewrites(trial)
+    elif case == "legacy":
         trial.legacy(root)
     elif case == "durability":
         trial.durability()
