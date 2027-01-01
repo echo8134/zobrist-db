@@ -568,7 +568,7 @@ impl Database {
                 task.check()?;
             }
             let tag = key.0.iter().enumerate().find_map(|(place, (name, _))| {
-                let &(_, value) = tags.iter().find(|(tag, _)| tag == name)?;
+                let &(_, _, value) = tags.iter().find(|(_, tag, _)| tag == name)?;
                 Some((place, value))
             });
             known.extend(tag.and_then(|tag| named.get(&tag)).cloned());

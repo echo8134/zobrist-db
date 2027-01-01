@@ -54,27 +54,32 @@ impl Unused {
         if self.0.iter().all(Vec::is_empty) {
             return Ok(());
         }
-        let mut cleared = BTreeSet::new();
-        let mut texts = written.reader(VALUES, 0)?;
-        let mut number = 0;
-        for text in &self.0[VALUES] {
-            while texts.position < text.end {
-                let length = read_number(&mut texts)?;
-                skip(&mut texts, length)?;
-                number += 1;
-            }
-            cleared.insert(number - 1);
-        }
+        let [names, values] = [NAMES, VALUES].map(|part| self.numbers(part, written));
+        let [names, values] = [names?, values?];
         visit_tags(written, |tags| {
-            // No tag name starts with a zero unless it was cleared.
-            let is_cleared =
-                |(name, value): &(&str, u64)| name.starts_with('\0') || cleared.contains(value);
-            if tags.iter().any(is_cleared) {
+            let mut tags = tags.iter();
+            if tags.any(|(name, _, value)| names.contains(name) || values.contains(value)) {
                 let problem = "A name that a game uses did not read back.";
                 return Err(io::Error::new(io::ErrorKind::InvalidData, problem));
             }
             Ok(())
         })
+    }
+
+    /// The numbers of these texts in a part of a collection.
+    fn numbers(&self, part: usize, collection: &Database) -> io::Result<BTreeSet<u64>> {
+        let mut texts = collection.reader(part, 0)?;
+        let mut numbers = BTreeSet::new();
+        let mut passed = 0;
+        for text in &self.0[part] {
+            while texts.position < text.end {
+                let length = read_number(&mut texts)?;
+                skip(&mut texts, length)?;
+                passed += 1;
+            }
+            numbers.insert(passed - 1);
+        }
+        Ok(numbers)
     }
 
     /// Clears these texts in bytes of a part that start at this position.

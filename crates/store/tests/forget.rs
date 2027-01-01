@@ -211,6 +211,25 @@ fn a_text_stays_while_another_game_uses_it() -> Result<()> {
 }
 
 #[test]
+fn a_name_of_zeros_does_not_pass_as_a_cleared_one() -> Result<()> {
+    let directory = Directory::new("zeros")?;
+    let path = directory.0.join("games");
+    let zeros = game(&[("\0\0", "\0\0\0"), ("White", "Anna")], PLAIN_NOTES)?;
+    let mut games = vec![zeros, game(&TAGS, NOTES)?];
+    let mut writer = DatabaseWriter::create(&path)?;
+    for game in &games {
+        writer.push(game)?;
+    }
+    writer.finish()?;
+    replace(&path, &mut games, 1, game(&PLAIN_TAGS, PLAIN_NOTES)?)?;
+    for path in [&path, &back_up(&path)?] {
+        assert!(holds(path, &games)?);
+        assert_eq!(secrets_in(path)?, <[&str; 0]>::default());
+    }
+    Ok(())
+}
+
+#[test]
 fn an_added_game_removes_what_a_stopped_save_left() -> Result<()> {
     let directory = Directory::new("stopped")?;
     let path = directory.0.join("games");

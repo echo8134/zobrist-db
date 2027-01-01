@@ -1116,10 +1116,10 @@ pub(super) fn visit_values(
     Ok(())
 }
 
-/// Passes on the tag names and the numbers of the tag values of each game.
+/// Passes on the tags of each game: the number of each name, the name, and the number of its value.
 pub(super) fn visit_tags(
     database: &Database,
-    mut visit: impl FnMut(&[(&str, u64)]) -> io::Result<()>,
+    mut visit: impl FnMut(&[(u64, &str, u64)]) -> io::Result<()>,
 ) -> io::Result<()> {
     let names = read_dictionary(database.reader(NAMES, 0)?)?;
     let mut games = database.reader(GAMES, 0)?;
@@ -1128,12 +1128,14 @@ pub(super) fn visit_tags(
         Header::read(&mut games)?.skip_start(&mut games)?;
         tags.clear();
         for _ in 0..read_number(&mut games)? {
-            let name = read_reference(&mut games, &names)?;
+            let number = read_number(&mut games)?;
+            let index = usize::try_from(number).map_err(|_| damaged())?;
+            let name = names.get(index).ok_or_else(damaged)?;
             let value = read_number(&mut games)?;
             if value >= database.state.values {
                 return Err(damaged());
             }
-            tags.push((name, value));
+            tags.push((number, name.as_ref(), value));
         }
         visit(&tags)?;
     }
