@@ -4,7 +4,7 @@
 //!
 //! What is new follows what the file holds already, and nothing else changes. So a file also holds
 //! what was replaced, until all that is still needed is written into a new file. That happens when
-//! a game is replaced in a file of at most 12 MiB, and in a larger one once the superseded bytes
+//! a game is replaced in a file of at most 10 MiB, and in a larger one once the superseded bytes
 //! are too many. A backup is a new file as well. A tag name or value that no game uses any more
 //! has zeros in place of its text there, which keeps the numbers and places of all others.
 //!

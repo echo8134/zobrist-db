@@ -33,7 +33,7 @@ const LARGE_INDEX: u64 = 100_000;
 const SMALL: u64 = 1024 * 1024;
 /// A file of at most this many bytes is written again whenever a game is replaced, so that nobody
 /// finds the earlier game in it. A larger one would make the player wait for the disk.
-const FORGETTING: u64 = 12 * 1024 * 1024;
+const FORGETTING: u64 = 10 * 1024 * 1024;
 /// The share of a collection that superseded bytes may add to its file, as one part in this many.
 const SUPERSEDED: u64 = 8;
 
