@@ -12,21 +12,41 @@ import edges
 import generated
 import questions
 import sizes
+import inventory
+import notation
+import sequences
+import studies
+import surface
 from check import (HERE, Difference, Trial, build, checker_revision, corpus,
                    require, resolve, snapshot)
 from faults import FAULTS
 
-GROUPS = range(1, 13)
-COUNT = 120
+GROUPS = range(1, 16)
+COUNT = 141
 
 
 def group_numbers(group):
-    return range(group, COUNT + 1, len(GROUPS))
+    # Keep the original groups stable when adding parallel jobs.
+    if group <= 12:
+        return range(group, 121, 12)
+    return range(121 + group - 13, COUNT + 1, 3)
 
 
 def exercise(case, trial, root, files):
     # Exercise the same production checks on a fixed, reproducible subset.
-    if case == "questions":
+    if case == "inventory":
+        inventory.check(root, dict(os.environ, CARGO_TARGET_DIR=str(root.parent / "target")), release=False)
+    elif case == "spanning":
+        sizes.spanning(trial, [4096])
+    elif case in ("files", "editing", "recovery", "downloads", "imports"):
+        getattr(surface, case)(trial)
+    elif case in ("notation", "comments", "rules"):
+        getattr(notation, case)(trial)
+    elif case == "sequences":
+        sequences.sequences(trial)
+    elif case == "studies":
+        studies.studies(trial)
+    elif case == "questions":
         rng = random.Random(1)
         _, databases, paths = questions.setup(trial, rng)
         questions.exercise(trial, rng, "original", databases, paths)

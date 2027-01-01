@@ -33,6 +33,38 @@ to test recovery. A writer must keep the recovery records if the base writes
 them. A new version or unknown trailer fails the run. Update the independent
 decoder and its examples alongside any layout change.
 
+## Public API and PGN inventory
+
+The comparison generates Rustdoc for both crates from the candidate archive.
+`inventory.txt` lists public paths, including re-exports, inherent methods,
+types, public fields, variants and constants. Trait implementations and
+private modules are outside this count. A new or stale path fails the run.
+When adding an API, list its public items and add a comparison or mark the
+gap. The same file lists PGN input families by hand. Rustdoc cannot discover
+new grammar rules.
+
+Each row names a check area, the kind of item, its parent and one or more
+names. A comparison means at least one independent answer for the named
+item. For example, an editor constructor is checked by observing its initial
+state. It does not imply exhaustive input, error or branch coverage.
+`-indirect` means only consequences are observed, `-error` marks a missing
+comparison for the exact diagnostic, `-unused` marks a missing case and
+`-unsupported` identifies input outside the text reader's dialect.
+The count of functions includes the two public paths to `pgn_year`.
+
+* `surface.py` compares complete games through edits, undo, redo, failed
+  transactions, file history, appends after torn writes, imports and
+  downloads. The expected games and old file bytes come from the fixtures.
+* `notation.py` pairs inputs from other writers with independent canonical
+  PGN and checks chess rules, readings, shapes and board coordinates.
+* `studies.py` specifies a small book by hand, including overlapping dates,
+  the newest ten games, variations and repeated positions.
+* `sequences.py` replays promotions and consecutive material conditions and
+  repeats ordered pages with the index directory removed. It requires the
+  missing index diagnostic on the second copy and checks all stored games.
+* `sizes.py` puts every count boundary inside a longer file, with distinct
+  neighbours in the full rows on the pages touching each boundary.
+
 ## Repeat a generated failure
 
 Each ordinary run prints one seed derived from the candidate commit. The
@@ -60,7 +92,7 @@ by occurrence in each collection and orders the results. Checks include
 
 Only comparisons with a nonempty expected page earn query coverage. Missing
 categories fail the run. The deterministic size sweep counts each completed
-case separately, including game counts through 262,145, the two index merge
+case separately, including game counts through 270,337, the two index merge
 limits, common-position lists, text and move lengths, 16 KiB blocks,
 64 MiB segments and the three thresholds for rewriting a file.
 
@@ -92,7 +124,7 @@ the following after fetching the inputs for the base.
 
 ```sh
 cd tools/second-checker
-for group in {1..12}
+for group in {1..15}
 do
     python3 -B mutations.py --control "$base" --group "$group" \
         --data "$data" --out "$results" || exit 1
@@ -103,7 +135,7 @@ python3 -B mutations.py --control "$base" --complete --out "$results"
 Each group runs its checks on the unmodified source first. It then builds
 a fresh copy for each fault in `faults.py`. A build failure, an edit that
 doesn't apply exactly once or a surviving fault fails the job. The last
-step requires all 120 discrepancies from the same checker and control
+step requires all 141 discrepancies from the same checker and control
 commits. They are counted separately from the ordinary run.
 The generated mutation cases use seed 1. Each size mutation runs the part
 of the sweep that exercises its boundary.

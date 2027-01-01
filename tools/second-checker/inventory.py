@@ -53,7 +53,7 @@ def verify(doc):
         print(f"inventory: {counts[False]}/{counts.total()} {group} compared", flush=True)
 
 
-def check(root, env):
-    sp.run(["cargo", "doc", "--workspace", "--no-deps", "--offline", "--locked", "--release"],
+def check(root, env, release=True):
+    sp.run(["cargo", "doc", "--workspace", "--no-deps", "--offline", "--locked", *(["--release"] if release else [])],
            cwd=root, env=env, check=True)
     verify(Path(env["CARGO_TARGET_DIR"]) / "doc")

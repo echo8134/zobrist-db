@@ -48,6 +48,10 @@ def notation(t):
                 observed = observed.partition("\n")[2]
             games(t, f"{kind} {source}", observed, [expected or source])
             tried[area]+=1
+    escaped=observe(t,"parse","file",data=b"% extra\n1. e4 {} *\n\n% ignored\n1. d4 *\n")
+    compare(escaped.splitlines().count("escaped"),2,"escaped lines")
+    games(t,"escaped and empty comment",escaped.replace("escaped\n",""),["1. e4 {} *","1. d4 *"])
+    tried["escaped"]+=1
     for raw, expected in [
         (b'[Event "Caf\xe9"]\n\n1. e4 *', '[Event "Café"]\n\n1. e4 *'),
         (b'[Result "1-0"]\n\n1. e4 e5', '[Result "1-0"]\n\n1. e4 e5 1-0'),
@@ -63,7 +67,7 @@ def notation(t):
             compare(observed.splitlines()[0],"true",f"analysis length {n}")
             games(t,"single",observed.partition("\n")[2],[line])
         tried["limit"]+=1
-    coverage(tried,{"notation":32,"fen":40,"tags":16,"file":2,"limit":4})
+    coverage(tried,{"escaped":1,"notation":32,"fen":40,"tags":16,"file":2,"limit":4})
 
 
 def comments(t):

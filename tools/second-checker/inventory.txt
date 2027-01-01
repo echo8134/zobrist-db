@@ -175,7 +175,8 @@ questions variant store::NameKind Player Event
 studies enum store Novelty
 studies variant store::Novelty Move Move.field.ply Move.field.notation Move.field.earlier Move.field.latest Known NoEarlierGame Undated
 -error enum store OpenError
--error variant store::OpenError Read NotDatabase Version Version.field.found Version.field.expected Damaged Stopped
+-error variant store::OpenError Read NotDatabase Version Version.field.found Version.field.expected
+files variant store::OpenError Damaged Stopped
 -error enum store PgnWriteConflict
 files variant store::PgnWriteConflict GameChanged
 -error variant store::PgnWriteConflict OtherDatabase HistoryLocked PartlyRead
@@ -285,7 +286,7 @@ games structfield store::StoredGame number database sync_error
 # PGN lexical classes, tag families, movetext and accepted extensions.
 games pgn file multiple-games single-game no-tags no-moves empty-with-comment blank-lines utf8
 notation pgn file crlf tabs bom latin1 missing-terminator
--unused pgn file percent-escape
+notation pgn file percent-escape
 -unsupported pgn file multi-tag-line multi-line-tag reserved-angle-brackets binary-pgn
 notation pgn tags Event Site Date Round White Black Result ECO ratings partial-dates unknown-tag escaped-backslash
 notation pgn tags escaped-quote unicode
@@ -297,7 +298,7 @@ notation pgn moves disambiguate-file disambiguate-rank disambiguate-both capture
 games pgn result white black draw unknown
 trees pgn annotation variation siblings nested before after opening trailing numeric-nag repeated-nag shape
 notation pgn annotation semicolon empty-variation symbol-suffix unknown-command literal
--unused pgn annotation empty-comment
+notation pgn annotation empty-comment
 editing pgn annotation arrows squares clock elapsed fractional-time evaluation mate-reading marker
 sizes pgn limits game-bytes plies depth tag-length comment-length
 notation pgn limits single-game-plies
