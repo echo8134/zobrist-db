@@ -85,7 +85,7 @@ def checker_revision():
     rev = resolve("HEAD")
     # Also refuse a checker copied into an untracked or ignored directory.
     for path in [HERE / "check", *HERE.glob("*.py"), HERE / "probe.rs", *HERE.glob("probe/*.rs"), *HERE.glob("src/*.rs"),
-                 HERE / "Cargo.toml", HERE / "Cargo.lock"]:
+                 HERE / "inventory.txt", HERE / "Cargo.toml", HERE / "Cargo.lock"]:
         require(git("show", f"{rev}:{path.relative_to(REPO)}") == path.read_bytes(),
                 f"checker differs from commit: {path.name}")
     return rev
@@ -685,6 +685,7 @@ def generated_checks(run, seeds, totals, pool):
 
 
 def run(args, work, totals, rev, baseline):
+    import inventory
     if baseline:
         different(rev, baseline)
     root = work / "source"
@@ -697,6 +698,7 @@ def run(args, work, totals, rev, baseline):
                                     cwd=HERE, env=env, check=True)
         probe, env = build(root, work, rev, sources, release=True)
         independent.result()
+    inventory.check(root, env)
     run = Trial(work, probe, oracle)
     totals.append(run)
     run.quick(root, files)

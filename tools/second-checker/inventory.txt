@@ -1,0 +1,280 @@
+# Area  kind  path  members. A minus marks gaps (see README).
+-unused enum core::comment Evaluation
+-unused variant core::comment::Evaluation Centipawns Mate
+-unused method core::comment::Evaluation from_reading limited_centipawns winning_chances
+-unused fn core::comment movetext without_marker
+-unused struct core::comment MoveReadings
+-unused structfield core::comment::MoveReadings evaluation clock elapsed
+-unused method core::comment::MoveReadings visible_comments read_comment
+-error enum core::editor AddNotesError
+-error variant core::editor::AddNotesError AnotherStart NullMove TooDeep
+-error enum core::editor AnnotationError
+-error variant core::editor::AnnotationError NoMove InvalidComment
+-error enum core::editor EditVariationError
+-error variant core::editor::EditVariationError NoVariation TooDeep
+-unused enum core::editor EditableTag
+-unused variant core::editor::EditableTag Event Site Date Round White Black
+-error enum core::editor InsertGameError
+-error variant core::editor::InsertGameError NeverMeets NullMove TooDeep
+-unused enum core::editor MoveSymbol
+-unused variant core::editor::MoveSymbol Good Mistake Brilliant Blunder Interesting Dubious
+-unused method core::editor::MoveSymbol from_glyph
+-error enum core::editor PlayError
+-error variant core::editor::PlayError IllegalMove TooDeep
+-unused enum core::editor PositionSymbol
+-unused variant core::editor::PositionSymbol Equal Unclear WhiteSlight BlackSlight WhiteClear BlackClear WhiteDecisive BlackDecisive
+-unused method core::editor::PositionSymbol from_glyph
+-error enum core::editor TagError
+-error variant core::editor::TagError LineBreak InvalidDate UnwritableValue RepeatedFirstTag
+-unused fn core::editor board_target split_comments
+-unused struct core::editor GameEditor
+-unused method core::editor::GameEditor new counting_from edit_revision can_undo can_redo undo forget_last_change redo in_variation has_next_move game into_game position place moves_to_place branch_off ending opening walk back forward go_to play add_variation follow_line insert_game add_notes cite_game set_start_position comment set_comment set_move_comment_at set_comment_before_at edit_move_comment set_move_times_at mark_novelty mark_mistake take_back_mistakes in_one_step record_evaluations set_shapes set_tag set_result set_move_symbol set_move_symbol_at set_position_symbol set_position_symbol_at promote promote_at delete_variation delete_variation_at delete_rest delete_rest_at
+-error struct core::editor NoSuchPlace
+-unused struct core::editor Place
+-unused structfield core::editor::Place 0
+-unused struct core::editor PlacedStep
+-unused method core::editor::PlacedStep step place variations
+-unused enum core::ending Ending
+-unused variant core::ending::Ending Checkmate Checkmate.field.winner Stalemate InsufficientMaterial Repetition FiftyMoves
+-unused method core::ending::Ending after outcome
+sizes constant core::game MAX_GAME_SIZE MAX_VARIATION_DEPTH
+games enum core::game MainLine
+games variant core::game::MainLine Empty Empty.field.comments Moves
+games enum core::game Move
+games variant core::game::Move Legal Null
+-error enum core::game MoveError
+-error variant core::game::MoveError IllegalMove AmbiguousMove
+games enum core::game Outcome
+games variant core::game::Outcome WhiteWin BlackWin Draw Unknown
+-unused method core::game::Outcome as_str
+-error enum core::game VariationError
+-error variant core::game::VariationError NoMove TooDeep
+-unused fn core::game move_number pgn_year played_on
+games struct core::game AnnotationSymbol
+games structfield core::game::AnnotationSymbol 0
+-indirect associatedconstant core::game::AnnotationSymbol NOVELTY
+games struct core::game Counts
+games structfield core::game::Counts main_line_moves variations comments
+games struct core::game Game
+games method core::game::Game tags tag start_position main_line result counts
+-unused method core::game::Game citation steps
+-unused struct core::game GameBuilder
+-unused method core::game::GameBuilder new size position play play_uci annotate comment movetext_comment begin_variation end_variation finish
+games struct core::game Line
+games method core::game::Line nodes
+-error struct core::game NoMove NoSuchOutcome
+games struct core::game Node
+games method core::game::Node played annotation_symbols comments_before comments_after variations
+-unused struct core::game Step
+-unused method core::game::Step node position_before position_after notation variations
+-unused struct core::game Steps
+games struct core::game Tag
+games structfield core::game::Tag name value
+-unused fn core::openings opening_at
+-unused struct core::openings Opening
+-unused structfield core::openings::Opening code name
+games enum core::pgn Entry
+games variant core::pgn::Entry Game Game.field.number Game.field.game Game.field.problem Game.field.left_out
+-indirect variant core::pgn::Entry Game.field.range StrayText StrayText.field.after_game StrayText.field.range StrayText.field.escaped
+-error enum core::pgn Reason
+-error variant core::pgn::Reason IllegalMove AmbiguousMove UnreadableMove AnnotationWithoutMove VariationWithoutMove VariationTooDeep InvalidFen UnreadableTagLine UnclosedComment CommentTooLong GameTooLong SkippedText
+-unused fn core::pgn is_single_game read_export_record write_game_partly
+games fn core::pgn read_complete_games read_games read_single_game write_game
+games struct core::pgn LeftOut
+games method core::pgn::LeftOut is_empty
+-error struct core::pgn MoveText
+-error structfield core::pgn::MoveText text number side
+-error struct core::pgn Problem
+-error structfield core::pgn::Problem game_number reason
+-unused struct core::position PositionDraft
+-unused structfield core::position::PositionDraft fen pieces turn castling en_passant
+-unused method core::position::PositionDraft from_fen from_fields
+games enum core::rules CastlingRules
+games variant core::rules::CastlingRules Standard Chess960
+-unused enum core::rules Color
+-unused variant core::rules::Color White Black
+-unused associatedconstant core::rules::Color BOTH
+-unused method core::rules::Color other letter choose home_rank pawn_rank
+-unused enum core::rules Coordinates
+-unused variant core::rules::Coordinates Move Move.field.from Move.field.to Move.field.promotion Pass
+-unused method core::rules::Coordinates of to_move
+-error enum core::rules Fault
+-error variant core::rules::Fault Kings PawnOnLastRank OpponentInCheck TooManyPieces ImpossibleCheck CastlingRight EnPassantSquare
+-error enum core::rules MoveMismatch
+-error variant core::rules::MoveMismatch Illegal Ambiguous
+games enum core::rules Piece
+games variant core::rules::Piece Pawn Knight Bishop Rook Queen King
+-indirect associatedconstant core::rules::Piece ALL
+games method core::rules::Piece letter
+-unused method core::rules::Piece from_letter
+-unused enum core::rules Wing
+-unused variant core::rules::Wing KingSide QueenSide
+-unused enum core::rules WrittenMove
+-unused variant core::rules::WrittenMove Piece Castling Pass
+-unused method core::rules::WrittenMove of to_move
+-unused struct core::rules Board
+-unused method core::rules::Board empty occupied of all pieces at put clear mirrored
+games struct core::rules ChessMove
+-unused method core::rules::ChessMove piece captured is_en_passant castling king_target
+games method core::rules::ChessMove from to promotion
+games struct core::rules ChessPosition
+-unused method core::rules::ChessPosition legal_moves legal_move reached_from play passed en_passant is_checkmate is_stalemate is_insufficient_material notation check_mark board turn castling_rooks halfmoves fullmoves in_check fen epd
+games method core::rules::ChessPosition castling_rules written
+-unused struct core::rules EachSquare PieceMove
+-error struct core::rules NoSuchSquare
+-unused structfield core::rules::PieceMove piece from_file from_rank captures to promotion
+-unused struct core::rules Square
+-unused method core::rules::Square from_index at index file rank
+-unused struct core::rules Squares
+-unused associatedconstant core::rules::Squares NONE ALL DARK
+-unused method core::rules::Squares from_bits bits only on_rank is_empty count contains meets without first last
+-error struct core::rules UnreadableBoard UnreadableMove UnreadablePosition
+games struct core::rules WrittenPosition
+-indirect structfield core::rules::WrittenPosition board turn castling_rooks en_passant halfmoves fullmoves
+-unused method core::rules::WrittenPosition start castling_rules check
+-unused enum core::shapes Color
+-unused variant core::shapes::Color Green Red Yellow Blue
+-unused fn core::shapes join split
+-unused struct core::shapes Arrow
+-unused structfield core::shapes::Arrow color
+-unused method core::shapes::Arrow new start end
+-unused struct core::shapes ColoredSquare
+-unused structfield core::shapes::ColoredSquare color square
+-unused struct core::shapes Shapes
+-unused method core::shapes::Shapes squares arrows add_square add_arrow
+sizes constant store FORMAT_VERSION
+questions enum store AnnotationKind
+questions variant store::AnnotationKind Comment Variation Shape Novelty
+questions enum store BishopSquares
+questions variant store::BishopSquares Same Opposite
+questions enum store Condition
+questions variant store::Condition Player Pair White Black Event Years Results Ratings Codes Annotations Material Placement
+questions enum store GameColumn
+questions variant store::GameColumn Number Players White Black Result Date Event
+-error enum store ImportError
+-error variant store::ImportError Read Create
+questions enum store Name
+questions variant store::Name Part Whole
+questions enum store NameColumn
+questions variant store::NameColumn Name Games Score Elo Years
+questions enum store NameKind
+questions variant store::NameKind Player Event
+comparisons enum store Novelty
+comparisons variant store::Novelty Move Move.field.ply Move.field.notation Move.field.earlier Move.field.latest Known NoEarlierGame Undated
+-error enum store OpenError
+-error variant store::OpenError Read NotDatabase Version Version.field.found Version.field.expected Damaged Stopped
+-error enum store PgnWriteConflict
+-error variant store::PgnWriteConflict GameChanged OtherDatabase HistoryLocked PartlyRead
+-unused method store::PgnWriteConflict from_io_error
+questions enum store RatedPlayers
+questions variant store::RatedPlayers Both One Average
+games fn store add_pgn_game append_database_game back_up_database copy_games export_pgn import_pgn list_pgn_games read_listed_pgn_games replace_database_game
+-unused fn store add_pgn_games append_database_game_to build_reference compose_collection delete_pgn_game import_pgn_export_for_task import_pgn_for_task import_pgn_text_for_task pgn_eco pgn_rating pgn_states pgn_year prepare_pgn_restore problem_line publish_new read_pgn_entries read_pgn_game replace_pgn_game resolve_file restore_pgn_state zip_pgns
+legacy fn store upgrade_database
+history struct store AddedGames
+history structfield store::AddedGames added skipped left_out
+questions struct store AnnotationQuery
+questions structfield store::AnnotationQuery text kinds symbols
+questions struct store ComparisonGame
+questions structfield store::ComparisonGame row origins ply san
+questions struct store ComparisonMove
+questions structfield store::ComparisonMove played san cells
+games struct store Database
+-unused method store::Database file_identity repertoire_moves repertoire_lines repertoire_positions preparation from_file stopped_by state newest_state continues games_starting_at
+questions method store::Database names position_games position_game_page search_position compare_position compare_position_filtered compare_position_with_limits compare_position_by_source query
+comparisons method store::Database novelties reference_counts
+games method store::Database game open verify verify_index id game_count saves games
+games struct store DatabaseId
+games structfield store::DatabaseId 0
+questions struct store DatabaseMove
+questions structfield store::DatabaseMove san games white_wins draws black_wins
+games struct store DatabaseWriter
+games method store::DatabaseWriter create push finish
+history struct store GameKey
+history structfield store::GameKey 0
+-unused method store::GameKey of
+questions struct store GameList
+questions structfield store::GameList rows total
+questions struct store GameOrder
+questions structfield store::GameOrder column descending
+questions struct store GameQuery
+questions structfield store::GameQuery conditions sort descending
+questions struct store MaterialQuery
+questions structfield store::MaterialQuery white black bishops reversed positions
+questions struct store NameList
+questions structfield store::NameList rows total
+questions struct store NameQuery
+questions structfield store::NameQuery kind find sort descending
+questions struct store NameRow
+questions structfield store::NameRow name games half_points finished elo years
+-unused struct store OpeningLine
+-unused structfield store::OpeningLine text plies
+-unused struct store PendingWrite
+-unused method store::PendingWrite pgn_progress check begin_publication abandon try_abandon finish_abandoning finish
+history struct store PgnBatch
+history method store::PgnBatch add_new_to_database new push_game
+-unused method store::PgnBatch for_task append_to
+games method store::PgnBatch push
+-unused struct store PgnExport
+-unused method store::PgnExport new push finish
+-unused struct store PgnExportReport
+-unused structfield store::PgnExportReport games problems first_problem
+games struct store PgnGameRow
+games structfield store::PgnGameRow number white black result date event eco white_elo black_elo
+-unused method store::PgnGameRow new
+-unused struct store PgnHistory
+-unused structfield store::PgnHistory root captured_at
+games struct store PgnReport
+games structfield store::PgnReport games main_line_moves variations comments problems
+-unused method store::PgnReport count
+-unused struct store PgnState
+-unused structfield store::PgnState number details
+-unused struct store PgnStateDetails
+-unused structfield store::PgnStateDetails captured_at length
+questions struct store PlacementQuery
+questions structfield store::PlacementQuery pieces exact reversed
+-unused struct store PlayerRecord
+-unused structfield store::PlayerRecord games wins draws losses last_year
+-unused struct store PlayerSearch
+-unused method store::PlayerSearch new finds
+questions struct store PositionComparison
+questions structfield store::PositionComparison moves rows total
+questions struct store PositionMatches
+questions structfield store::PositionMatches moves games
+questions struct store PositionQuery
+questions structfield store::PositionQuery target source san years dates minimum_rating order
+-unused struct store Preparation
+-unused structfield store::Preparation white black
+-unused struct store PreparedOpening
+-unused structfield store::PreparedOpening name moves record variations most_played latest
+-unused struct store PreparedSide
+-unused structfield store::PreparedSide record openings
+-unused struct store PreparedVariation
+-unused structfield store::PreparedVariation name moves record
+comparisons struct store ReferenceCount
+comparisons structfield store::ReferenceCount reached continued played
+-unused struct store SearchText
+-unused method store::SearchText new is_in
+questions struct store SideMaterial
+questions structfield store::SideMaterial queens rooks bishops knights pawns
+-unused struct store StateName
+games struct store StoredGame
+games structfield store::StoredGame number database sync_error
+
+# PGN lexical classes, tag families, movetext and accepted extensions.
+games pgn file multiple-games single-game no-tags no-moves empty-with-comment blank-lines utf8
+-unused pgn file crlf tabs bom percent-escape latin1 missing-terminator
+-unsupported pgn file multi-tag-line multi-line-tag reserved-angle-brackets binary-pgn
+games pgn tags Event Site Date Round White Black Result ECO ratings partial-dates unknown-tag escaped-backslash
+trees pgn tags escaped-quote unicode
+-unused pgn tags player-titles player-types national-ratings team event-details opening variation subvariation NIC time-control time UTC termination annotator mode ply-count duplicate conflicting-result
+games pgn start initial FEN SetUp standard Chess960 file-letter-rights missing-rights ep-capturable ep-pinned
+-unused pgn start black-to-move ep-uncapturable nonzero-clocks partial-rights castling-through-rook four-field-fen
+games pgn moves pawn piece capture check mate en-passant castle-short castle-long promote-Q promote-R promote-B promote-N null
+-unused pgn moves disambiguate-file disambiguate-rank disambiguate-both capture-promotion no-move-numbers zeros-castling coordinate suffixes
+games pgn result white black draw unknown
+trees pgn annotation variation siblings nested before after opening trailing numeric-nag repeated-nag shape
+-unused pgn annotation semicolon empty-variation empty-comment symbol-suffix arrows squares clock elapsed fractional-time evaluation mate-reading unknown-command marker literal
+sizes pgn limits game-bytes plies depth tag-length comment-length
+-unused pgn limits single-game-plies
+-error pgn recovery stray-text malformed-tag damaged-comment bad-move ambiguous orphan-variation invalid-fen over-limit
