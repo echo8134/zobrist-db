@@ -354,6 +354,102 @@ fn every_page_is_a_part_of_one_sort_of_all_matching_games() {
 }
 
 #[test]
+fn a_year_counts_for_each_copy_before_copies_are_joined() {
+    let directory = Directory::new("year-copies").unwrap();
+    let game = |year: u16| {
+        let date = format!("{year}.06.01");
+        let tags = [("White", "Ada"), ("Black", "Ben"), ("UTCDate", &date)];
+        played(&tags, "e4 c5").unwrap().finish(Outcome::Unknown)
+    };
+    let only_2025 = Some(2025..=2025);
+    // The years of the games in each collection, the years that count, and the copies of each
+    // game that is shown.
+    let cases = [
+        (
+            [vec![2024, 2025], vec![2024, 2025]],
+            [only_2025.clone(), only_2025.clone()],
+            vec![vec![(0, 2), (1, 2)]],
+        ),
+        (
+            [vec![2024, 2025], vec![2025, 2024]],
+            [only_2025.clone(), only_2025.clone()],
+            vec![vec![(0, 2), (1, 1)]],
+        ),
+        (
+            [vec![2024, 2025], vec![2025]],
+            [only_2025.clone(), only_2025.clone()],
+            vec![vec![(0, 2), (1, 1)]],
+        ),
+        (
+            [vec![2025, 2024, 2025], vec![2024, 2025]],
+            [only_2025.clone(), only_2025.clone()],
+            vec![vec![(0, 1), (1, 2)], vec![(0, 3)]],
+        ),
+        (
+            [vec![2024, 2025], vec![2024, 2025]],
+            [only_2025, None],
+            vec![vec![(0, 2), (1, 1)], vec![(1, 2)]],
+        ),
+    ];
+    for (case, (years, limits, shown)) in cases.into_iter().enumerate() {
+        // Written at once, or with all but the first game added later.
+        let [written, extended] = ["written", "extended"].map(|kind| {
+            [0, 1].map(|source| {
+                let path = directory.0.join(format!("{case}-{source}-{kind}"));
+                let games: Vec<_> = years[source].iter().map(|year| game(*year)).collect();
+                let at_once = if kind == "written" { games.len() } else { 1 };
+                let mut writer = DatabaseWriter::create(&path).unwrap();
+                for game in &games[..at_once] {
+                    writer.push(game).unwrap();
+                }
+                writer.finish().unwrap();
+                for game in &games[at_once..] {
+                    append_database_game(&path, game).unwrap();
+                }
+                Database::open(&path).unwrap()
+            })
+        });
+        let counted = [0, 1].map(|source| {
+            let counts = |year: &&u16| {
+                limits[source]
+                    .as_ref()
+                    .is_none_or(|all| all.contains(*year))
+            };
+            Some(years[source].iter().filter(counts).count())
+        });
+        for (sources, column) in [&written, &extended]
+            .into_iter()
+            .flat_map(|sources| [GameColumn::Number, GameColumn::Date].map(|by| (sources, by)))
+        {
+            let query = PositionQuery {
+                target: after("e4").unwrap(),
+                years: limits.to_vec(),
+                order: GameOrder {
+                    column,
+                    descending: false,
+                },
+                ..PositionQuery::default()
+            };
+            let found = Database::position_games(sources, &query, page(1)).unwrap();
+            let origins: Vec<_> = found.rows.iter().map(|game| game.origins.clone()).collect();
+            assert_eq!(origins, shown, "case {case} by {column:?}");
+            assert_eq!(found.total, shown.len());
+            let replies = found.moves[0].cells.iter();
+            let replies: Vec<_> = replies.map(|cell| Some(cell.as_ref()?.games)).collect();
+            assert_eq!((found.moves.len(), replies), (1, counted.to_vec()));
+            for (source, years) in years.iter().enumerate() {
+                for number in (1..).take(years.len()) {
+                    let game = (source, number);
+                    let on_page = Database::position_game_page(sources, &query, game).unwrap();
+                    let is_shown = shown.iter().flatten().any(|origin| *origin == game);
+                    assert_eq!(on_page, is_shown.then(|| page(1)), "case {case}, {game:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn full_dates_and_ratings_limit_every_order() {
     let directory = Directory::new("limits").unwrap();
     let games: Vec<_> = (0..700).map(|index| varied_game(index).unwrap()).collect();
