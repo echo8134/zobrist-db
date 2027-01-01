@@ -111,19 +111,6 @@ def editing(t):
           ["1. e4 c5 *", '[Event "old"]\n\n'+source, '[Event "old"]\n[White "different"]\n\n'+source])
 
 
-def run(parent):
-    from check import Trial
-    path = parent.path / "generated" / "surface"
-    path.mkdir()
-    t = Trial(path, parent.probe, parent.oracle)
-    editing(t)
-    files(t)
-    recovery(t)
-    downloads(t)
-    require(not t.plans and t.games >= 485 and t.searches >= 174, "short public API checks")
-    return t
-
-
 def files(t):
     folder = t.path / "file"
     folder.mkdir()
@@ -255,3 +242,67 @@ def recovery(t):
     require(len(cases) == 4, "short recovery checks")
     for label in ("between",*cases):
         t.search(label, verbose=False)
+
+
+def imports(t):
+    from zipfile import ZipFile
+    from zlib import crc32
+    a=b'[Event "First"]\n\n1. c4 e5 1-0\n\n'
+    b=b'[Event "Second"]\n\n1. e4 c5 0-1\n\n'
+    source=t.path/"task.pgn"
+    source.write_bytes(a+b)
+    archive=t.path/"task.zip"
+    with ZipFile(archive,"w") as out:
+        out.writestr("a.pgn",a)
+        out.writestr("note.txt","not a game")
+        out.writestr("second/b.pgn",b)
+    packed=t.path/"task.pgn.zst"
+    packed.write_bytes(b"".join(sp.check_output(["zstd","-qc"],input=data) for data in (a,b)))
+    paths=[]
+    for kind,src,args,raw,n in [
+        ("text",source,[],a+b,2),
+        ("export",source,[],a+b,2),
+        ("zip",archive,["second/b.pgn",str(crc32(b))],b,1),
+        ("zstd",packed,[],a+b,2),
+    ]:
+        label=f"task-{kind}"
+        db=t.path/f"{label}.zobrist"
+        output=observe(t,"import-task",db,kind,src,*args)
+        expected = f"a.pgn {crc32(a)}\nsecond/b.pgn {crc32(b)}\n" if kind=="zip" else ""
+        if kind!="text":
+            expected+="diagnostics false\n"
+        compare(output,expected+f"true {n} {2*n} 0 ({n}, 0, None)\n",label)
+        t.verify(label,db,raw,n,False)
+        paths.append(db)
+    require(len(paths)==4,"short import checks")
+    copy=t.path/"composed.zobrist"
+    compare(observe(t,"import-task",copy,"compose",*paths),"7\n","composed size")
+    t.verify("composed",copy,(a+b)*2+b+a+b,7,False)
+    cancelled=t.path/"cancelled.zobrist"
+    observe(t,"import-task",cancelled,"cancel",source)
+    compare(cancelled.exists(),False,"cancelled publication")
+    published=t.path/"new.pgn"
+    observe(t,"import-task",published,"publish",source,archive)
+    compare(published.read_bytes(),a+b,"no clobber")
+    for label in list(t.plans):
+        t.search(label,verbose=False)
+    print("imports=4 composed=7 cancellation=1 publication=1",flush=True)
+
+
+def run(parent):
+    from check import Trial
+    import notation
+    from studies import studies
+    from sequences import sequences
+    path = parent.path / "generated" / "surface"
+    path.mkdir()
+    t = Trial(path, parent.probe, parent.oracle)
+    for check, minimum in [(editing,248),(files,184),(recovery,25),(imports,14),(downloads,28),
+                           (notation.notation,92),(notation.comments,5),(notation.rules,0),
+                           (studies,16),(sequences,1266)]:
+        before = t.games
+        check(t)
+        require(not t.plans and t.games-before >= minimum, f"short {check.__name__} checks")
+        print(f"{check.__name__} compared {t.games-before} games",flush=True)
+    require(t.searches >= 174+43+376,"short public API searches")
+    return t

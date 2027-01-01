@@ -259,7 +259,7 @@ class Trial:
         compare(output, b"saved\n", op)
         publication(target, before)
 
-    def verify(self, name, db, pgn, count, indexed, *, named=False, exported=None):
+    def verify(self, name, db, pgn, count, indexed, *, named=False, exported=None, missing_index=False):
         require(name not in self.plans and name not in self.finished, "duplicate step")
         copies = header_copies(db)
         if self.copies is None:
@@ -270,7 +270,7 @@ class Trial:
         plan = source.with_suffix(".plan")
         dump = source.with_suffix(".dump")
         with dump.open("wb") as out:
-            invoke([self.probe, "dump", db], stdout=out)
+            invoke([self.probe, "scan-dump" if missing_index else "dump", db], stdout=out)
         export = [exported] if exported else []
         if name in ("scan-create", "index-create"):
             written = source.with_suffix(".export")
@@ -675,13 +675,13 @@ def generated_checks(run, seeds, totals, pool):
         print(f"{path.name} checked {trial.games} games and {trial.searches} searches", flush=True)
         return trial
 
-    trials = [pool.submit(part, test) for test in (sizes.counts, sizes.lengths, sizes.segments, sizes.rewrites)]
+    trials = [pool.submit(part, test) for test in (sizes.counts, sizes.lengths, sizes.segments, sizes.rewrites, sizes.spanning)]
     extras = pool.submit(surface.run, run)
     for seed in seeds:
         print(f"generated checks --seed {seed}", flush=True)
         for test in (generated.trees, questions.questions):
             trials.append(pool.submit(part, test, seed))
-    require(len(trials) == 4 + 2 * len(seeds) and seeds, "missing generated checks")
+    require(len(trials) == 5 + 2 * len(seeds) and seeds, "missing generated checks")
     totals.append(extras.result())
     for result in trials:
         totals.append(result.result())

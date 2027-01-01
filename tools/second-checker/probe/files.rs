@@ -181,3 +181,92 @@ pub fn resume(path: &Path, next: &str) {
         emit(&g.unwrap(), io::stdout());
     }
 }
+
+pub fn import(path: &Path, args: &[String]) {
+    use std::sync::atomic::AtomicBool;
+    let task = PendingWrite::default();
+    let source = Path::new(&args[1]);
+    let ready = || !path.exists();
+    let report = |line: Option<String>| {
+        println!("diagnostics {}", line.is_some());
+        Ok(())
+    };
+    let (result, before) = match args[0].as_str() {
+        "text" => import_pgn_text_for_task(
+            &std::fs::read_to_string(source).unwrap(),
+            path,
+            &task,
+            ready,
+        ),
+        "export" => {
+            import_pgn_export_for_task(&std::fs::read(source).unwrap(), path, &task, report, ready)
+        }
+        "zip" => {
+            for (name, crc) in zip_pgns(source).unwrap() {
+                println!("{name} {crc}");
+            }
+            import_pgn_for_task(
+                source,
+                Some((&args[2], args[3].parse().unwrap())),
+                path,
+                &task,
+                report,
+                ready,
+            )
+        }
+        "zstd" => import_pgn_for_task(source, None, path, &task, report, ready),
+        "compose" => {
+            let paths = args[1..].iter().map(Into::into).collect::<Vec<_>>();
+            println!("{}", compose_collection(&paths, path, &task).unwrap());
+            task.finish();
+            return;
+        }
+        "publish" => {
+            publish_new(source, path).unwrap();
+            assert!(publish_new(Path::new(&args[2]), path).is_err());
+            return;
+        }
+        "cancel" => {
+            task.abandon();
+            assert!(task.check().is_err() && !task.try_abandon());
+            assert!(
+                import_pgn_text_for_task(
+                    &std::fs::read_to_string(source).unwrap(),
+                    path,
+                    &task,
+                    ready
+                )
+                .is_err()
+            );
+            task.finish_abandoning();
+            assert!(task.begin_publication().is_err());
+            let task = PendingWrite::default();
+            assert!(task.try_abandon());
+            task.finish_abandoning();
+            let task = PendingWrite::default();
+            task.check().unwrap();
+            task.begin_publication().unwrap();
+            assert!(!task.try_abandon());
+            task.finish();
+            assert!(task.begin_publication().is_err());
+            return;
+        }
+        _ => panic!(),
+    }
+    .unwrap();
+    println!(
+        "{before} {} {} {} {:?}",
+        result.games,
+        result.main_line_moves,
+        result.problems,
+        task.pgn_progress()
+    );
+    task.finish();
+    let mut stopped = Database::open(path)
+        .unwrap()
+        .stopped_by(AtomicBool::new(true).into());
+    assert!(matches!(
+        stopped.game(1.try_into().unwrap()),
+        Err(OpenError::Stopped)
+    ));
+}
