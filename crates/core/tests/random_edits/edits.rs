@@ -171,8 +171,12 @@ pub const EDITS: [(Edit, usize, &str); 32] = [
         "changed kept InvalidComment NoMove clears-several",
     ),
     (Edit::MarkNovelty, 3, "changed kept InvalidComment NoMove"),
-    (Edit::MarkMistake, 5, "changed kept IllegalMove"),
-    (Edit::TakeBackMistakes, 2, "changed kept changed-symbol"),
+    (Edit::MarkMistake, 7, "changed kept IllegalMove"),
+    (
+        Edit::TakeBackMistakes,
+        4,
+        "changed kept another-symbol symbol comment-before comment variation continued",
+    ),
     (Edit::RecordEvaluations, 2, "changed kept"),
     (
         Edit::SetTag,
@@ -369,7 +373,7 @@ impl Session {
 
     fn comment_at(&mut self, edit: Edit, random: &mut Random) -> Answers {
         let has_several = |node: &Node| node.before.len().max(node.after.len()) > 1;
-        let place = self.choose_place_with(random, has_several);
+        let place = self.choose_place_with(random, |_, node| has_several(node));
         let text = COMMENTS[random.below(20)];
         let is_one = edit == Edit::ChangeOneComment;
         let number = random.below(4).checked_sub(1).filter(|_| is_one);
@@ -400,7 +404,7 @@ impl Session {
 
     fn set_times(&mut self, random: &mut Random) -> Answers {
         let has_several = |node: &Node| node.after.concat().matches("[%clk ").count() > 1;
-        let place = self.choose_place_with(random, has_several);
+        let place = self.choose_place_with(random, |_, node| has_several(node));
         let node = self.model.now.game.node_at(&place);
         let has_several = node.is_some_and(has_several);
         let [clock, elapsed] = [0, 1].map(|_| TIMES[random.below(10)]);
@@ -456,11 +460,12 @@ impl Session {
         let earlier = self.editor.edit_revision();
         let model = if edit == Edit::TakeBackMistakes {
             self.story.push("take back mistakes".to_owned());
-            if self.model.now.has_changed_mark() {
-                self.count("TakeBackMistakes", "changed-symbol");
-            }
             self.editor.take_back_mistakes();
-            self.model.take_back_mistakes()
+            let (changed, stays) = self.model.take_back_mistakes();
+            for reason in stays {
+                self.count("TakeBackMistakes", reason);
+            }
+            changed
         } else if edit == Edit::SetResult {
             let (result, text) = RESULTS[random.below(4)];
             self.story.push(format!("set result {text}"));
@@ -494,7 +499,7 @@ impl Session {
     }
 
     fn set_symbol(&mut self, edit: Edit, random: &mut Random) -> Answers {
-        let (is_here, place) = self.choose_target(random, |node| !node.symbols.is_empty());
+        let (is_here, place) = self.choose_target(random, |_, node| !node.symbols.is_empty());
         let (at, editor) = (Place(place.clone()), &mut self.editor);
         if edit == Edit::SetMoveSymbol {
             let number = [1, 2, 3, 4, 5, 6].get(random.below(8)).copied();
@@ -527,7 +532,9 @@ impl Session {
     }
 
     fn change_lines(&mut self, edit: Edit, random: &mut Random) -> Answers {
-        let (is_here, place) = self.choose_target(random, |_| false);
+        let is_promote = edit == Edit::Promote;
+        let (is_here, place) =
+            self.choose_target(random, |spot, _| is_promote && spot.depth() == 1);
         self.story.push(format!("{edit:?} {place:?}"));
         let (at, editor) = (Place(place.clone()), &mut self.editor);
         if edit == Edit::Promote {

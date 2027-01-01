@@ -12,7 +12,7 @@ use zobrist_core::rules::{CastlingRules, ChessPosition, Coordinates};
 use zobrist_core::shapes::{Color, Shapes};
 
 use crate::edits::Edit;
-use crate::model::{Content, Model, Node, after};
+use crate::model::{Content, Model, Node, Spot, after};
 use crate::random::Random;
 use crate::{Step, reader};
 
@@ -258,7 +258,7 @@ impl Session {
         let game = &self.model.now.game;
         let (mut spots, current) = (game.spots(), self.model.now.place());
         let is_deep = spots.len() > MAX_VARIATION_DEPTH && random.below(2) == 0;
-        match random.below(16) {
+        match random.below(20) {
             _ if is_deep => {
                 let deepest = game.depth();
                 spots.retain(|spot| spot.depth() == deepest);
@@ -279,6 +279,10 @@ impl Session {
                 spots.retain(|spot| has_comment(spot.id));
             }
             12..14 => spots.retain(|spot| spot.depth() > 0),
+            14..18 => {
+                let suggested = self.model.now.suggested();
+                spots.retain(|spot| suggested.is_empty() || suggested.contains(&spot.id));
+            }
             _ => {}
         }
         let count = u16::try_from(spots.len()).unwrap();
@@ -350,11 +354,11 @@ impl Session {
     pub fn choose_place_with(
         &self,
         random: &mut Random,
-        has_it: impl Fn(&Node) -> bool,
+        has_it: impl Fn(&Spot, &Node) -> bool,
     ) -> Vec<usize> {
         let game = &self.model.now.game;
         let mut spots = game.spots();
-        spots.retain(|spot| game.node(spot.id).is_some_and(&has_it));
+        spots.retain(|spot| game.node(spot.id).is_some_and(|node| has_it(spot, node)));
         let count = u16::try_from(spots.len()).unwrap();
         if count == 0 || random.below(2) == 0 {
             return self.choose_place(random);
@@ -366,7 +370,7 @@ impl Session {
     pub fn choose_target(
         &self,
         random: &mut Random,
-        has_it: impl Fn(&Node) -> bool,
+        has_it: impl Fn(&Spot, &Node) -> bool,
     ) -> (bool, Vec<usize>) {
         if random.below(3) == 0 {
             (true, self.model.now.place())

@@ -38,7 +38,7 @@ const EDITS_OF_A_GAME: usize = 120;
 const EDITS_OF_A_DEEP_GAME: usize = 40;
 
 /// The games that the edits start from and take notes and lines from. A very deep one is added,
-/// and the last two meet it in its deepest line and nowhere. None has an empty comment behind a
+/// which the one with a late comment meets in its deepest line. None has an empty comment behind a
 /// variation, because such a comment moves to the move before it once the variation is deleted
 /// and the game is written and read.
 const SOURCES: [&str; 11] = [
@@ -61,7 +61,7 @@ const SOURCES: [&str; 11] = [
     "1. d4 (1. e4 (1. c4) (1. Nf3)) (1. f4 (1. g3)) (1. b3 e5) 1... d5 (1... Nf6 (1... e6) \
      (1... f5)) (1... c5 2. d5) 2. c4 (2. Nf3 (2. Bf4 (2. e3)) (2. Nc3)) (2. g3 c6) 2... e6 *\n",
     "1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 {[%eval +0.35]} (3. e4 e5) Nf6 4. Ng1 Ng8 *\n",
-    "1. e4 a5 {late} (1... h5) 2. d4 (2. Nf3 a4 (2... b6) 3. c4) 2... d5 *\n",
+    "1. e4 e5 2. Nc3 a6 3. h4 {late} (3. a3) 3... d5 (3... a5 4. Nf3 (4. b3) 4... Nc6) 4. d4 *\n",
     "[FEN \"7k/5Q2/8/8/8/8/8/K7 w - - 97 80\"]\n[Round \"2\"]\n[Round \"3\"]\n[Result \"*\"]\n\n\
      80. Qf1 $1 $3 $146 $18 Kg7 (80... Kh7 {[%eval #-3,12] x [%eval 1]}) 1/2-1/2\n",
 ];
@@ -69,11 +69,11 @@ const SOURCES: [&str; 11] = [
 /// A game whose variations are nested as deeply as possible. The last one begins with a move that
 /// no other line has, and the first one can only be promoted if the others get no deeper.
 fn deep_source() -> String {
-    let replies = ["1... c5", "1... e5"].into_iter().cycle();
-    let open: Vec<&str> = replies.take(254).collect();
+    let moves = ["3. Nf3", "3. f4"].into_iter().cycle();
+    let open: Vec<&str> = moves.take(254).collect();
     let close = ")".repeat(255);
     format!(
-        "1. e4 (1. d4) 1... e5 ({} (1... a5 2. Nf3 a4{close} *\n",
+        "1. e4 (1. d4) 1... e5 2. Nf3 (2. Nc3 a6 {} (3. h4 a5 4. Nf3{close} *\n",
         open.join(" (")
     )
 }

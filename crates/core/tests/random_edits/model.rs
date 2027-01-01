@@ -449,32 +449,11 @@ impl State {
         self.stay_on(&way);
     }
 
-    /// Whether the player has replaced a symbol of `mark_mistake` by another one.
-    pub fn has_changed_mark(&self) -> bool {
-        let main: Vec<Move> = self.game.moves.iter().map(|node| node.played).collect();
-        let mut marked = self.marked.iter();
-        marked.any(|marked| {
-            if !main.starts_with(&marked.line) {
-                return false;
-            }
-            let symbols = &self.game.moves[marked.line.len() - 1].symbols;
-            symbols.iter().any(|&symbol| is_judgement(symbol))
-                && marked
-                    .symbol
-                    .is_some_and(|symbol| !symbols.contains(&symbol))
-        })
-    }
-
-    fn take_back(&mut self, marked: &Marked) {
-        let main: Vec<Move> = self.game.moves.iter().map(|node| node.played).collect();
-        if !main.starts_with(&marked.line) {
-            return;
-        }
-        let ply = marked.line.len() - 1;
-        self.game.moves[ply]
-            .symbols
-            .retain(|&symbol| Some(symbol) != marked.symbol);
-        let before = ply.checked_sub(1).map(|ply| self.game.moves[ply].id);
+    /// The moves of a better line that are still there.
+    fn better_line(&self, marked: &Marked) -> Vec<usize> {
+        let before = marked.line.len().checked_sub(2);
+        let before = before.and_then(|ply| self.game.moves.get(ply));
+        let before = before.map(|node| node.id);
         let mut line = Vec::new();
         for &played in &marked.better {
             let replies = self.game.replies(line.last().copied().or(before));
@@ -483,6 +462,30 @@ impl State {
                 None => break,
             }
         }
+        line
+    }
+
+    /// The moves that `mark_mistake` added.
+    pub fn suggested(&self) -> Vec<usize> {
+        let lines = self.marked.iter();
+        let lines =
+            lines.flat_map(|marked| self.better_line(marked).into_iter().skip(marked.known));
+        lines.collect()
+    }
+
+    /// Adds to `stays` why something had to stay, if there is a single reason for it.
+    fn take_back(&mut self, marked: &Marked, stays: &mut Vec<&'static str>) {
+        let main: Vec<Move> = self.game.moves.iter().map(|node| node.played).collect();
+        let ply = marked.line.len() - 1;
+        if !main.starts_with(&marked.line) {
+            return;
+        }
+        let symbols = &mut self.game.moves[ply].symbols;
+        symbols.retain(|&symbol| Some(symbol) != marked.symbol);
+        if marked.symbol.is_some() && symbols.iter().any(|&symbol| is_judgement(symbol)) {
+            stays.push("another-symbol");
+        }
+        let mut line = self.better_line(marked);
         while line.len() > marked.known {
             let Some(address) = line.last().and_then(|id| self.game.address(*id)) else {
                 return;
@@ -494,12 +497,18 @@ impl State {
                 Some(value) if line.len() == 1 => vec![format!("[%eval {value}]")],
                 _ => Vec::new(),
             };
-            let untouched = node.symbols.is_empty()
-                && node.before.is_empty()
-                && node.after == expected
-                && node.variations.is_empty()
-                && index + 1 == own.len();
-            if !untouched {
+            let reasons = [
+                ("symbol", !node.symbols.is_empty()),
+                ("comment-before", !node.before.is_empty()),
+                ("comment", node.after != expected),
+                ("variation", !node.variations.is_empty()),
+                ("continued", index + 1 < own.len()),
+            ];
+            let mut reasons = reasons.iter().filter(|(_, is_one)| *is_one);
+            if let Some((reason, _)) = reasons.next() {
+                if reasons.next().is_none() {
+                    stays.push(reason);
+                }
                 return;
             }
             if index == 0 && !turns.is_empty() {
@@ -873,14 +882,16 @@ impl Model {
         })
     }
 
-    pub fn take_back_mistakes(&mut self) -> bool {
+    /// Also returns the reasons why something had to stay.
+    pub fn take_back_mistakes(&mut self) -> (bool, Vec<&'static str>) {
+        let mut stays = Vec::new();
         let changed = self.edit(|state| {
             for marked in mem::take(&mut state.marked) {
-                state.take_back(&marked);
+                state.take_back(&marked, &mut stays);
             }
             Ok::<_, NoSuchPlace>(())
         });
-        changed == Ok(true)
+        (changed == Ok(true), stays)
     }
 
     pub fn record_evaluations(&mut self, values: &[Option<&str>]) -> bool {
