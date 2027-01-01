@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, Read};
+use std::ops::Range;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
@@ -27,6 +28,7 @@ const SEGMENT_ENTRY: u64 = 68;
 /// In versions 2 and 3, which did not pack the blocks.
 const UNPACKED_SEGMENT_ENTRY: u64 = 60;
 const INDEX_ENTRY: u64 = 16;
+/// The least bytes of a state in any version.
 const STATE_START: usize = 44;
 
 /// An open file. Its size is that of the time when it was opened or last written.
@@ -188,7 +190,7 @@ impl Segment {
     }
 
     /// Where a part starts in this segment.
-    fn start(&self, part: usize) -> u64 {
+    pub(super) fn start(&self, part: usize) -> u64 {
         self.lengths[..part].iter().sum()
     }
 }
@@ -213,12 +215,31 @@ impl Blocks {
         Ok(())
     }
 
+    /// Adds these blocks of another segment as they are. Returns where its bytes of them lie.
+    pub(super) fn copy(&mut self, other: &Self, numbers: Range<usize>) -> io::Result<Range<u64>> {
+        let bytes = other.bytes(numbers.clone());
+        let before = u64::from(self.end());
+        for end in &other.ends[numbers.clone()] {
+            let end = before + u64::from(*end) - bytes.start;
+            self.ends
+                .push(u32::try_from(end).map_err(io::Error::other)?);
+        }
+        self.checksums.extend_from_slice(&other.checksums[numbers]);
+        Ok(bytes)
+    }
+
+    /// Where the bytes of these blocks lie.
+    fn bytes(&self, numbers: Range<usize>) -> Range<u64> {
+        let end_of = |blocks: usize| blocks.checked_sub(1).map_or(0, |last| self.ends[last]);
+        u64::from(end_of(numbers.start))..u64::from(end_of(numbers.end))
+    }
+
     /// The bytes that all blocks take.
     pub(super) fn end(&self) -> u32 {
         self.ends.last().copied().unwrap_or_default()
     }
 
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.checksums.len()
     }
 
@@ -270,7 +291,12 @@ pub(super) struct StoredSegment {
 
 impl StoredSegment {
     /// Reads and checks the block that holds this byte of the segment.
-    fn block(&self, source: &Source, byte: u64, buffer: &mut Vec<u8>) -> io::Result<usize> {
+    pub(super) fn block(
+        &self,
+        source: &Source,
+        byte: u64,
+        buffer: &mut Vec<u8>,
+    ) -> io::Result<usize> {
         let block = byte / BLOCK as u64;
         let start = block * BLOCK as u64;
         let length = (self.segment.length() - start).min(BLOCK as u64);
@@ -304,6 +330,43 @@ impl StoredSegment {
         }
         usize::try_from(byte - start).map_err(|_| damaged())
     }
+
+    /// Whether the files hold the same bytes for these blocks of a segment and its copy.
+    pub(super) fn same_packed(
+        &self,
+        source: &Source,
+        copy: &Self,
+        copied: &Source,
+        numbers: Range<usize>,
+    ) -> io::Result<bool> {
+        const AT_ONCE: usize = 1024 * 1024;
+        let place = |own: &Self, number| {
+            let bytes = own.blocks.bytes(number..number + 1);
+            (bytes.end - bytes.start, own.blocks.checksums[number])
+        };
+        if numbers
+            .clone()
+            .any(|number| place(self, number) != place(copy, number))
+        {
+            return Ok(false);
+        }
+        let start = |own: &Self| own.segment.offset + own.blocks.bytes(numbers.clone()).start;
+        let (own, other) = (start(self), start(copy));
+        let bytes = self.blocks.bytes(numbers.clone());
+        let length = bytes.end - bytes.start;
+        let [mut expected, mut found] = [Vec::new(), Vec::new()];
+        for done in (0..length).step_by(AT_ONCE) {
+            let left = usize::try_from(length - done).unwrap_or(usize::MAX);
+            expected.resize(left.min(AT_ONCE), 0);
+            found.resize(left.min(AT_ONCE), 0);
+            source.read(&mut expected, own + done)?;
+            copied.read(&mut found, other + done)?;
+            if expected != found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// What a collection held when it was saved.
@@ -312,6 +375,9 @@ pub(super) struct State {
     pub previous: u64,
     /// Milliseconds since 1970.
     pub saved: u64,
+    /// A random number that tells this save from every other one of the same collection, also from
+    /// those of its copies.
+    pub name: u64,
     pub id: DatabaseId,
     pub segments: Vec<StoredSegment>,
     /// The number of tag values.
@@ -326,34 +392,39 @@ pub(super) struct Save {
     pub previous: u64,
     pub saved: u64,
     pub games: u64,
+    /// See [`State::name`]. Zero for a save of an earlier format version.
+    pub name: u64,
 }
 
 impl Save {
-    pub(super) const BYTES: usize = 28;
+    /// The bytes before the checksum in a file of this format version.
+    const fn checked(version: u32) -> usize {
+        if version >= 6 { 32 } else { 24 }
+    }
 
-    pub(super) fn bytes(self) -> [u8; Self::BYTES] {
-        let mut bytes = [0; Self::BYTES];
-        bytes[..8].copy_from_slice(&self.previous.to_le_bytes());
-        bytes[8..16].copy_from_slice(&self.saved.to_le_bytes());
-        bytes[16..24].copy_from_slice(&self.games.to_le_bytes());
-        let checksum = crc32fast::hash(&bytes[..24]);
-        bytes[24..].copy_from_slice(&checksum.to_le_bytes());
+    pub(super) fn bytes(self) -> Vec<u8> {
+        let numbers = [self.previous, self.saved, self.games, self.name];
+        let mut bytes: Vec<_> = numbers.into_iter().flat_map(u64::to_le_bytes).collect();
+        let checksum = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&checksum.to_le_bytes());
         bytes
     }
 
-    pub(super) fn read(source: &Source, offset: u64) -> io::Result<Self> {
-        let mut bytes = [0; Self::BYTES];
+    pub(super) fn read(version: u32, source: &Source, offset: u64) -> io::Result<Self> {
+        let mut bytes = vec![0; Self::checked(version) + 4];
         source.read(&mut bytes, offset)?;
-        Self::from_bytes(&mut bytes.as_slice())
+        Self::from_bytes(version, &mut bytes.as_slice())
     }
 
-    fn from_bytes(input: &mut &[u8]) -> io::Result<Self> {
-        let checksum = input.get(..24).map(crc32fast::hash);
+    fn from_bytes(version: u32, input: &mut &[u8]) -> io::Result<Self> {
+        let checked = Self::checked(version);
+        let checksum = input.get(..checked).map(crc32fast::hash);
         let mut number = || read_bytes(input).map(u64::from_le_bytes);
         let save = Self {
             previous: number()?,
             saved: number()?,
             games: number()?,
+            name: if checked == 32 { number()? } else { 0 },
         };
         if checksum != Some(u32::from_le_bytes(read_bytes(input)?)) {
             return Err(damaged());
@@ -410,7 +481,7 @@ impl State {
         };
         let bytes = place.read(source)?;
         let mut input = bytes.as_slice();
-        let save = Save::from_bytes(&mut input)?;
+        let save = Save::from_bytes(version, &mut input)?;
         let values = u64::from_le_bytes(read_bytes(&mut input)?);
         let segments = u32::from_le_bytes(read_bytes(&mut input)?);
         let indexes = u32::from_le_bytes(read_bytes(&mut input)?);
@@ -428,6 +499,7 @@ impl State {
         let mut state = Self {
             previous: save.previous,
             saved: save.saved,
+            name: save.name,
             id,
             values,
             ..Self::default()
@@ -505,8 +577,9 @@ impl State {
             previous: self.previous,
             saved: self.saved,
             games: self.games(),
+            name: self.name,
         };
-        let mut bytes = save.bytes().to_vec();
+        let mut bytes = save.bytes();
         bytes.extend_from_slice(&self.values.to_le_bytes());
         for count in [self.segments.len(), self.indexes.len()] {
             let count = u32::try_from(count).unwrap_or(u32::MAX);

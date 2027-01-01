@@ -83,7 +83,7 @@ impl PgnBatch {
     pub fn for_task(write: &Arc<PendingWrite>) -> io::Result<Self> {
         write.stage(&std::env::temp_dir().join("games.pgn"), |directory| {
             Ok(Self {
-                file: File::create_new(directory.0.join("games.pgn"))?,
+                file: File::create_new(directory.0.join(STAGED))?,
                 _directory: directory,
                 write: Arc::clone(write),
                 games: Some(0),
@@ -823,6 +823,9 @@ pub(super) fn open(destination: &Path) -> io::Result<File> {
     File::options().read(true).write(true).open(destination)
 }
 
+/// The name of an unfinished PGN file in its folder.
+pub(super) const STAGED: &str = "games.pgn";
+
 /// The next version of a PGN file, written beside its destination and published whole.
 pub(super) struct Staged {
     pub(super) write: Arc<PendingWrite>,
@@ -875,7 +878,7 @@ impl Staged {
         write: &Arc<PendingWrite>,
     ) -> io::Result<Staged> {
         write.stage(destination, |directory| {
-            let path = directory.0.join("games.pgn");
+            let path = directory.0.join(STAGED);
             let file = File::create_new(&path)?;
             if let Some(old) = old {
                 file.set_permissions(old.metadata()?.permissions())?;

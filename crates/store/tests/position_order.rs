@@ -134,8 +134,8 @@ fn store(path: &Path, games: &[Game]) -> Result<()> {
 fn index(bytes: &[u8]) -> std::ops::Range<usize> {
     let number = |start| usize::from_le_bytes(array::from_fn(|index| bytes[start + index]));
     let state = number(12);
-    let segments = number(state + 36) & 0xffff_ffff;
-    let entry = state + 60 + 68 * segments;
+    let segments = number(state + 44) & 0xffff_ffff;
+    let entry = state + 68 + 68 * segments;
     number(entry)..number(entry) + number(entry + 8)
 }
 

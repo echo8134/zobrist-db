@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{array, fs, io, iter};
 
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+#[cfg(target_os = "linux")]
+use seccompiler::SeccompRule;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Outcome, Tag};
 use zobrist_core::pgn::{self, Entry};
@@ -74,7 +76,7 @@ fn changed(
     change: impl FnOnce(&mut [u8], [usize; 5]),
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let state = number(bytes, 12);
-    let segment = state + 60;
+    let segment = state + 68;
     let start = number(bytes, segment);
     let table = start + number(bytes, segment + 56);
     let ends = bytes[table..table + (state - table) / 2].chunks(4);
@@ -108,7 +110,7 @@ fn changed(
     file.extend(&table);
     let moved = file.len();
     file.extend(&bytes[state..]);
-    let segment = moved + 60;
+    let segment = moved + 68;
     file[segment + 56..segment + 64].copy_from_slice(&packed);
     file[segment + 64..segment + 68].copy_from_slice(&crc32fast::hash(&table).to_le_bytes());
     file[12..20].copy_from_slice(&moved.to_le_bytes());
@@ -129,10 +131,11 @@ fn noise(length: usize) -> String {
     characters.take(length).collect()
 }
 
-/// The bytes of a collection without the time of its save and the checksums that depend on it.
+/// The bytes of a collection without the time and name of its save and the checksums that depend
+/// on them.
 fn undated(mut bytes: Vec<u8>) -> Vec<u8> {
     let state = number(&bytes, 12);
-    for range in [24..28, state + 8..state + 16, state + 24..state + 28] {
+    for range in [24..28, state + 8..state + 16, state + 24..state + 36] {
         bytes[range].fill(0);
     }
     bytes
@@ -141,7 +144,7 @@ fn undated(mut bytes: Vec<u8>) -> Vec<u8> {
 /// The bytes of a collection without its ID and the checksum that depends on it.
 fn without_id(mut bytes: Vec<u8>) -> Vec<u8> {
     let state = number(&bytes, 12);
-    for range in [24..28, state + 44..state + 60] {
+    for range in [24..28, state + 52..state + 68] {
         bytes[range].fill(0);
     }
     bytes
@@ -667,7 +670,7 @@ fn a_changed_byte_after_games_were_added_never_changes_a_game() {
     assert!(refused > 400, "{refused} changes were refused");
     // An impossible number of tag values, with a checksum that fits.
     let state = number(&bytes, 12);
-    changed[state + 28..state + 36].copy_from_slice(&u64::MAX.to_le_bytes());
+    changed[state + 36..state + 44].copy_from_slice(&u64::MAX.to_le_bytes());
     let checksum = crc32fast::hash(&changed[state..]).to_le_bytes();
     changed[24..28].copy_from_slice(&checksum);
     fs::write(&path, &changed).unwrap();
@@ -962,7 +965,35 @@ fn games_that_went_into_a_replaced_file_do_not_count_as_saved() {
 }
 
 #[test]
-fn a_refused_or_interrupted_replacement_leaves_the_earlier_games() {
+fn a_copy_does_not_tell_what_was_removed_from_its_source() {
+    let directory = Directory::new("removed").unwrap();
+    let game = |white: &str, note: &str| {
+        let mut game = GameBuilder::new(vec![tag("White", white)], ChessPosition::default());
+        play(&mut game, &["e4", "e5"]).unwrap();
+        game.comment(note.to_owned());
+        game.finish(Outcome::Unknown)
+    };
+    let (kept, before) = (game("Ada", "Good"), game("Secret name", "Secret note"));
+    let after = game("Ben", "Better");
+    let [changed, plain] = ["changed", "plain"].map(|name| directory.0.join(name));
+    store(&changed, &[kept.clone(), before.clone()]).unwrap();
+    let database = id(&changed).unwrap();
+    replace_database_game(&changed, database, one_based(1), &after, &before).unwrap();
+    store(&plain, &[kept, after]).unwrap();
+
+    let [copied, expected] = [changed, plain].map(|source| {
+        let copy = source.with_extension("copy");
+        compose_collection(&[source], &copy, &PendingWrite::default()).unwrap();
+        without_id(undated(fs::read(copy).unwrap()))
+    });
+    assert!(
+        copied == expected,
+        "The copy holds more than the games of its source."
+    );
+}
+
+#[test]
+fn a_refused_replacement_leaves_the_earlier_games() {
     let directory = Directory::new("replace-refused").unwrap();
     let path = directory.0.join("games");
     let games: Vec<_> = (0..150).map(|number| small_game(number).unwrap()).collect();
@@ -991,17 +1022,51 @@ fn a_refused_or_interrupted_replacement_leaves_the_earlier_games() {
     assert!(fs::read(&path).unwrap() == before);
 
     replace().unwrap();
+    assert_eq!(read(&path).unwrap()[40], other);
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+/// Creates a collection that is too large to write it again whenever a game is replaced, with
+/// small games at its end.
+fn store_large(path: &Path, small: usize) -> Result<Vec<Game>, Box<dyn Error>> {
+    let mut long = GameBuilder::new(Vec::new(), ChessPosition::default());
+    long.comment(noise(3_000_000));
+    let mut games = vec![long.finish(Outcome::Unknown); 8];
+    store(path, &games)?;
+    for number in 0..small {
+        games.push(small_game(number)?);
+    }
+    copy_games(&games[8..], path, &PendingWrite::default())?;
+    Ok(games)
+}
+
+#[test]
+fn an_interrupted_replacement_in_a_large_collection_leaves_the_earlier_games() {
+    let directory = Directory::new("replace-interrupted").unwrap();
+    let path = directory.0.join("games");
+    let games = store_large(&path, 150).unwrap();
+    let other = small_game(777).unwrap();
+    let replace = || {
+        let database = id(&path).unwrap();
+        replace_database_game(&path, database, one_based(48), &other, &games[48]).unwrap();
+    };
+    let before = fs::read(&path).unwrap();
+    replace();
     let after = fs::read(&path).unwrap();
     assert!(after[28..before.len()] == before[28..]);
     // The place of the newest state is written last, so until then it is the old one.
     let mut interrupted = after.clone();
     interrupted[12..28].copy_from_slice(&before[12..28]);
-    for length in (before.len()..after.len()).step_by((after.len() - before.len()) / 20 + 1) {
-        fs::write(&path, &interrupted[..length]).unwrap();
-        assert_eq!(read(&path).unwrap(), games, "cut at byte {length}");
+    fs::write(&path, &interrupted).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    let step = (after.len() - before.len()) / 20 + 1;
+    for length in (before.len()..after.len()).step_by(step).rev() {
+        file.set_len(length as u64).unwrap();
+        assert!(read(&path).unwrap() == games, "cut at byte {length}");
     }
-    replace().unwrap();
-    assert_eq!(read(&path).unwrap()[40], other);
+    drop(file);
+    replace();
+    assert_eq!(read(&path).unwrap()[48], other);
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
 }
 
@@ -1198,8 +1263,7 @@ fn a_database_continues_an_earlier_one_after_later_saves() {
         grown.file_identity().unwrap()
     );
     assert!(rewritten.continues(&grown));
-    // Nothing in the new file tells the replaced game from one of a copy.
-    assert!(!rewritten.continues(&first));
+    assert!(rewritten.continues(&first));
     assert!(!grown.continues(&rewritten));
 
     // A copy that was saved on its own has the same ID. Even its saves can look the same, if it got
@@ -1213,8 +1277,8 @@ fn a_database_continues_an_earlier_one_after_later_saves() {
     let state = number(&bytes, 12);
     let (saved, _) = last.saves().next().unwrap().unwrap();
     bytes[state + 8..state + 16].copy_from_slice(&saved.to_le_bytes());
-    let checksum = crc32fast::hash(&bytes[state..state + 24]).to_le_bytes();
-    bytes[state + 24..state + 28].copy_from_slice(&checksum);
+    let checksum = crc32fast::hash(&bytes[state..state + 32]).to_le_bytes();
+    bytes[state + 32..state + 36].copy_from_slice(&checksum);
     let checksum = crc32fast::hash(&bytes[state..]).to_le_bytes();
     bytes[24..28].copy_from_slice(&checksum);
     fs::write(&copy, bytes).unwrap();
@@ -1223,6 +1287,39 @@ fn a_database_continues_an_earlier_one_after_later_saves() {
     let history = |database: &Database| database.saves().map(Result::unwrap).collect::<Vec<_>>();
     assert_eq!(history(&diverged), history(&last));
     assert!(!diverged.continues(&last));
+}
+
+#[test]
+fn a_database_continues_an_earlier_one_however_often_its_games_were_replaced() {
+    let directory = Directory::new("continues-replaced").unwrap();
+    let path = directory.0.join("games");
+    let copy = directory.0.join("copy");
+    let games: Vec<_> = (0..14).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    let replace = |path: &Path, round: usize| {
+        let database = id(path).unwrap();
+        let (game, held) = (&games[round + 1], &games[round]);
+        replace_database_game(path, database, one_based(0), game, held).unwrap();
+        Database::open(path).unwrap()
+    };
+    let first = Database::open(&path).unwrap();
+    let mut earlier = Database::open(&path).unwrap();
+    for round in 0..12 {
+        let later = replace(&path, round);
+        // Each of these saves writes a new file.
+        assert_ne!(
+            later.file_identity().unwrap(),
+            earlier.file_identity().unwrap()
+        );
+        assert!(later.continues(&earlier) && later.continues(&first));
+        assert!(!earlier.continues(&later));
+        earlier = later;
+    }
+    // Two copies that get the same game on their own are two databases from then on.
+    fs::copy(&path, &copy).unwrap();
+    let [one, other] = [&path, &copy].map(|path| replace(path, 12));
+    assert!(one.continues(&earlier) && other.continues(&earlier));
+    assert!(!one.continues(&other) && !other.continues(&one));
 }
 
 #[test]
@@ -1273,8 +1370,8 @@ fn a_database_saved_at_the_same_time_with_as_many_games_is_another_one() {
         let mut bytes = fs::read(&other).unwrap();
         let state = number(&bytes, 12);
         bytes[state + 8..state + 16].copy_from_slice(&time.to_le_bytes());
-        let checksum = crc32fast::hash(&bytes[state..state + 24]).to_le_bytes();
-        bytes[state + 24..state + 28].copy_from_slice(&checksum);
+        let checksum = crc32fast::hash(&bytes[state..state + 32]).to_le_bytes();
+        bytes[state + 32..state + 36].copy_from_slice(&checksum);
         let checksum = crc32fast::hash(&bytes[state..]).to_le_bytes();
         bytes[24..28].copy_from_slice(&checksum);
         fs::write(&other, bytes).unwrap();
@@ -2365,12 +2462,25 @@ fn refusing<T: Send>(
     calls: &[(i64, i32)],
     work: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
+    let calls: Vec<_> = calls
+        .iter()
+        .map(|&(call, error)| (call, error, Vec::new()))
+        .collect();
+    refusing_some(&calls, work)
+}
+
+/// As for [`refusing`], but only the calls that match one of their rules, if they have any.
+#[cfg(target_os = "linux")]
+fn refusing_some<T: Send>(
+    calls: &[(i64, i32, Vec<SeccompRule>)],
+    work: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
     use seccompiler::{BackendError, BpfProgram, SeccompAction, SeccompFilter, apply_filter};
 
     let refuse = || {
-        for &(call, error) in calls {
+        for (call, error, rules) in calls {
             let filter = SeccompFilter::new(
-                iter::once((call, Vec::new())).collect(),
+                iter::once((*call, rules.clone())).collect(),
                 SeccompAction::Allow,
                 SeccompAction::Errno(error.unsigned_abs()),
                 std::env::consts::ARCH
@@ -2410,6 +2520,61 @@ fn create_in_every_way(
             .add_new_to_database(batch, None, site, |_| before())
             .map(drop),
     ])
+}
+
+/// As on a full disk, a faulty one or one without rights to change the folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replacement_or_backup_that_the_system_refuses_leaves_the_earlier_files() {
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition};
+
+    let directory = Directory::new("system-refuses").unwrap();
+    let small = directory.0.join("small");
+    let few: Vec<_> = (0..3).map(|number| small_game(number).unwrap()).collect();
+    store(&small, &few).unwrap();
+    let large = directory.0.join("large");
+    let many = store_large(&large, 3).unwrap();
+    let backup = directory.0.join("backup");
+    let full_from = |byte: u64| {
+        let behind = SeccompCondition::new(3, SeccompCmpArgLen::Qword, SeccompCmpOp::Ge, byte);
+        let rule = SeccompRule::new(vec![behind.unwrap()]).unwrap();
+        vec![(libc::SYS_pwrite64, libc::ENOSPC, vec![rule])]
+    };
+    let refused = |call| vec![(call, libc::EIO, Vec::new())];
+    let end = |path: &Path| fs::metadata(path).unwrap().len();
+    let new_file = |path: &Path| {
+        let [link, name] = [libc::SYS_linkat, libc::SYS_renameat2].map(refused);
+        let full = [0, 1, end(path) / 3].map(full_from);
+        [
+            full.to_vec(),
+            vec![refused(libc::SYS_fsync), [link, name].concat()],
+        ]
+        .concat()
+    };
+    // A large collection grows in its own file.
+    let grown = [0, 1].map(|more| full_from(end(&large) + more));
+    let grown = [grown.to_vec(), vec![refused(libc::SYS_fdatasync)]].concat();
+
+    for (path, games, place, refusals) in [
+        (&small, &few, 1, new_file(&small)),
+        (&large, &many, 9, grown),
+    ] {
+        let before = fs::read(path).unwrap();
+        let database = id(path).unwrap();
+        for calls in refusals {
+            let (number, other) = (one_based(place), small_game(777).unwrap());
+            let replace = || replace_database_game(path, database, number, &other, &games[place]);
+            assert!(refusing_some(&calls, replace).is_err(), "{calls:?}");
+            assert!(fs::read(path).unwrap() == before, "{calls:?}");
+        }
+        for calls in new_file(path) {
+            let copy = || back_up_database(path, &backup, &PendingWrite::default());
+            assert!(refusing_some(&calls, copy).is_err(), "{calls:?}");
+            assert!(fs::read(path).unwrap() == before, "{calls:?}");
+        }
+        // Neither half a backup nor an unfinished file is left.
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);
+    }
 }
 
 /// Most network folders answer like this.
@@ -2574,7 +2739,7 @@ fn open_distinguishes_read_failure_file_type_and_format_version() {
         Database::open(&path),
         Err(OpenError::Version {
             found: 27,
-            expected: 5
+            expected: 6
         })
     ));
 }

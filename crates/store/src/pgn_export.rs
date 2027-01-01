@@ -7,6 +7,7 @@ use std::path::{Path, absolute};
 use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
+use crate::pgn_file::STAGED;
 use crate::{Database, PendingWrite, PgnGameRow, publish_new};
 
 /// Totals of a PGN that was written.
@@ -86,7 +87,6 @@ pub fn export_pgn(
     target: &Path,
     task: &PendingWrite,
 ) -> io::Result<PgnExportReport> {
-    const STAGED: &str = "games.pgn";
     let target = absolute(target)?;
     if target.symlink_metadata().is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
