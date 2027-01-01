@@ -55,9 +55,10 @@
 //!
 //! A crash can also tear the header, so that it has only some of the new bytes. Readers see this if
 //! the last 16 bytes of the file name the state right before the 32 bytes, and each byte of the
-//! header is the old or the new one, but not all are the old ones. They take the last 16 bytes
-//! then. If the checksum of that state does not fit, the file is damaged. Every append first writes
-//! and syncs the whole header.
+//! header is the old or the new one, but not all are the old ones. The old place has to name a
+//! sound state too, because a save that did not finish can leave an end that looks alike. They take
+//! the last 16 bytes then. If the checksum of that state does not fit, the file is damaged. Every
+//! append first writes and syncs the whole header.
 //!
 //! ## Segments
 //!
