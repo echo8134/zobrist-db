@@ -209,7 +209,10 @@ impl Addition {
         exchange: impl Fn(&Database) -> io::Result<Option<Exchange>>,
     ) -> io::Result<Self> {
         // The file is written in its own folder, so a link to it stays one.
-        let linked = path.is_symlink().then(|| path.canonicalize()).transpose()?;
+        let linked = path
+            .is_symlink()
+            .then(|| crate::pgn_file::resolve_file(path))
+            .transpose()?;
         let path = linked.as_deref().unwrap_or(path);
         let mut alone = open_alone(path)?;
         if let Some(target) = &alone
