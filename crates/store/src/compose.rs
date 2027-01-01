@@ -253,6 +253,10 @@ impl Addition {
         remember(&mut written)?;
         self.unpublished.0 = None;
         written.publish()?;
+        // Another program can have put another file there, which does not have the new games.
+        if written.file_identity()? != file_identity(&File::open(&self.path)?)? {
+            return Err(changed_collection());
+        }
         Ok(written.source.file.sync_data().err())
     }
 }

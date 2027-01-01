@@ -939,6 +939,27 @@ fn a_batch_goes_only_into_the_database_that_it_is_meant_for() {
     assert_eq!(read(&path).unwrap(), games[1..]);
 }
 
+#[cfg(unix)]
+#[test]
+fn games_that_went_into_a_replaced_file_do_not_count_as_saved() {
+    let directory = Directory::new("replaced-meanwhile").unwrap();
+    let path = directory.0.join("games");
+    let other = directory.0.join("other");
+    let games: Vec<_> = (0..3).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    store(&other, &games[1..]).unwrap();
+    let mut batch = PgnBatch::new().unwrap();
+    batch
+        .push("[Site \"a\"]\n[Result \"1-0\"]\n\n1. e4 1-0\n")
+        .unwrap();
+    let key = GameKey(&[("Site", |site| Some(site.into()))]);
+    let replace = |_: &mut Database| fs::rename(&other, &path);
+    let meant = id(&path).unwrap();
+    let added = batch.add_new_to_database(&path, Some(meant), key, replace);
+    assert_eq!(read(&path).unwrap(), games[1..]);
+    assert!(added.is_err());
+}
+
 #[test]
 fn a_refused_or_interrupted_replacement_leaves_the_earlier_games() {
     let directory = Directory::new("replace-refused").unwrap();
