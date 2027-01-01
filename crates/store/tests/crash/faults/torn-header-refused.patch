@@ -1,0 +1,18 @@
+A database does not open if a crash has torn its header. The library did this until January 2027.
+Noticed by: append_small batch_small
+
+diff --git a/crates/store/src/storage.rs b/crates/store/src/storage.rs
+--- a/crates/store/src/storage.rs
++++ b/crates/store/src/storage.rs
+@@ -112,10 +112,7 @@ impl Place {
+     /// damaged, no state lies there.
+     pub(super) fn newest(source: &Source, version: u32) -> Result<Self, OpenError> {
+         let named = Self::named(source, version)?;
+-        match named.torn(source) {
+-            Err(OpenError::Damaged) => Ok(named),
+-            newest => newest,
+-        }
++        Ok(named)
+     }
+ 
+     /// The place of the newest state if a crash interrupted the write that lets this header name

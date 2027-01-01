@@ -4,7 +4,7 @@ Noticed by: create_small import_index
 diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
 --- a/crates/store/src/writer.rs
 +++ b/crates/store/src/writer.rs
-@@ -707,7 +707,6 @@ impl DatabaseWriter {
+@@ -720,7 +720,6 @@ impl DatabaseWriter {
          let growth = self.growth.take().ok_or_else(failed_push)?;
          let written = growth.finish(&self.target, task)?;
          written.publish()?;

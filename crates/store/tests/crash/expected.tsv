@@ -9,6 +9,7 @@ append/index	states=1	states=1
 append/after-crash	states=1	states=1
 two-names/small	states=1	states=1
 batch/small	states=1	states=1
+batch/new	states=1	states=1
 batch/index	states=1	states=1
 copy-games/small	states=1	states=1
 replace/small	states=1	states=1
@@ -45,7 +46,7 @@ backup/large	states=1	states=1
 upgrade/large	states=1	states=1
 pgn-add/large	states=1	states=1
 pgn-replace/large	states=1	states=1
-unsynced-folder/all	operations=10	operations=10
+unsynced-folder/all	operations=18	operations=18
 killed/database	kills=1	kills=1
 killed/pgn	kills=1	kills=1
 killed/large	kills=1	kills=1

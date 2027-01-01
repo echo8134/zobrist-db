@@ -4,11 +4,11 @@ Noticed by: backup_small copy_small
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -1042,7 +1042,6 @@ fn copy_verified(
+@@ -1044,7 +1044,6 @@ fn copy_verified(
      let (staging, file) = stage(&target, task)?;
      let copy = write(file)?;
      copy.verify().map_err(io::Error::other)?;
 -    copy.source.file.sync_all()?;
      let games = copy.game_count();
      drop(copy);
-     let parent = crate::open_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+     let folder = Folder::of(&target)?;

@@ -203,7 +203,8 @@ fn saves() -> Result<()> {
         match step.run(&root, files) {
             Ok(Saved::Done) => report("done")?,
             Ok(Saved::Warned) => report("warned")?,
-            Ok(Saved::Unsynced(why)) => return report(&format!("unsynced {why}")),
+            // The player sees the game and goes on.
+            Ok(Saved::Unsynced(why)) => report(&format!("unsynced {}", why.replace('\n', " ")))?,
             Err(error) => {
                 return report(&format!("failed {}", error.to_string().replace('\n', " ")));
             }
@@ -299,6 +300,7 @@ tests! {
         append_after_crash "append/after-crash"
         two_names_small "two-names/small"
         batch_small "batch/small"
+        batch_new "batch/new"
         batch_index "batch/index"
         copy_games_small "copy-games/small"
         replace_small "replace/small"

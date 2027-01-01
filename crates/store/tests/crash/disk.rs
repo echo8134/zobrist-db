@@ -423,24 +423,6 @@ impl Disk {
         found
     }
 
-    /// The same with its torn piece whole and without it, if that is a short one inside the file.
-    pub fn untorn(&self, file: Id, arrived: &Arrived) -> Option<[Arrived; 2]> {
-        let (piece, ..) = arrived.torn?;
-        let (number, bytes) = &self.pieces(file)[piece];
-        let Change::Bytes(start, _) = &self.files[file].waiting[*number].0 else {
-            return None;
-        };
-        let inside = start + bytes.end <= self.files[file].synced.len();
-        (inside && bytes.len() <= SHORT).then(|| {
-            [true, false].map(|there| {
-                let mut untorn = arrived.clone();
-                untorn.torn = None;
-                untorn.pieces[piece] = there;
-                untorn
-            })
-        })
-    }
-
     /// The bytes of a file after such a crash.
     pub fn bytes(&self, file: Id, arrived: &Arrived) -> Vec<u8> {
         let now = &self.files[file];

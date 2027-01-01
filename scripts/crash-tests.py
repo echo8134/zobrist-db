@@ -25,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = "crates/store/tests/crash"
-LEAST_FAULTS = 30
+LEAST_FAULTS = 34
 
 
 def run(*command, **options):
@@ -148,8 +148,7 @@ def judge(commit, names, results):
         print(f"{test:36}", *(f"{what}={count}" for what, count in tried.items()))
     total = sum((Counter(tried) for tried in found.values()), Counter())
     print(f"\n{len(found)} together:", *(f"{what}={count}" for what, count in total.items()))
-    print(f"Refused because the 16 bytes that name the newest state were torn: {total['torn']}")
-    return problems, total["torn"]
+    return problems
 
 
 def run_tests(commit, tests, scratch):
@@ -205,11 +204,6 @@ def main():
     parser.add_argument("names", nargs="*", help="such as 'append/*', without them all tests")
     parser.add_argument("--judge", type=Path, metavar="DIR")
     parser.add_argument("--results", type=Path, help="a new file for --judge")
-    parser.add_argument(
-        "--no-torn",
-        action="store_true",
-        help="fail if the library refuses a file whose header was torn, which is a known fault",
-    )
     options = parser.parse_args()
     # Also when it is stopped, the folder with the build is removed.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
@@ -250,11 +244,9 @@ def main():
                     problems += missed
     if options.results:
         options.results.write_text("".join("\t".join(result) + "\n" for result in results))
-    judged, torn = judge(commit, names, results)
-    if options.no_torn and torn:
-        judged.append("the library refuses files whose header was torn")
-    if problems or judged:
-        sys.exit("\n".join(["FAILED", *problems, *judged]))
+    problems += judge(commit, names, results)
+    if problems:
+        sys.exit("\n".join(["FAILED", *problems]))
     print("PASSED")
 
 

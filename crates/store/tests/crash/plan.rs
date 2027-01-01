@@ -52,6 +52,7 @@ pub enum Action {
     Create(&'static str, Vec<Game>),
     Import(&'static str, &'static str),
     Append(&'static str, Game),
+    /// Also creates the database.
     Batch(&'static str, Vec<Game>),
     CopyGames(&'static str, Vec<Game>),
     /// The number counts from zero.
@@ -116,6 +117,9 @@ impl Action {
         let games = |files: &Files, name| -> Result<Vec<Game>> {
             Ok(files.get(name).ok_or("no such file")?.games().to_vec())
         };
+        if let Self::Batch(name, _) = self {
+            files.entry(name).or_insert(Content::Database(vec![]));
+        }
         let mut change = |name, change: &dyn Fn(&mut Vec<Game>)| -> Result<()> {
             match files.entry(name).or_insert(Content::Pgn(vec![], vec![])) {
                 Content::Database(games) => change(games),
@@ -216,8 +220,8 @@ impl Action {
             }
             Self::Batch(name, games) => {
                 let path = root.join(name);
-                let report =
-                    batch(games)?.add_new_to_database(&path, Some(id(&path)?), KEY, |_| Ok(()))?;
+                let database = path.exists().then(|| id(&path)).transpose()?;
+                let report = batch(games)?.add_new_to_database(&path, database, KEY, |_| Ok(()))?;
                 if report.added != games.len() as u64 {
                     return Err("not all games were added".into());
                 }
@@ -431,6 +435,7 @@ impl Plan {
                 Action::Append(DATABASE, new(3)?),
                 Action::Append(DATABASE, new(4)?),
             ],
+            "batch" if size == "new" => vec![Action::Batch(COPY, some)],
             "batch" => vec![
                 Action::Batch(DATABASE, some),
                 Action::Batch(DATABASE, vec![new(5)?]),

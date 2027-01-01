@@ -4,7 +4,7 @@ Noticed by: several_database
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -830,6 +830,12 @@ fn publish_replacement(
+@@ -829,6 +829,12 @@ fn publish_replacement(
              return Err(changed_collection());
          }
      }

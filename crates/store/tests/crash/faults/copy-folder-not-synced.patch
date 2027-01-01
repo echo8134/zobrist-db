@@ -4,13 +4,12 @@ Noticed by: backup_small copy_index
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -1048,8 +1048,7 @@ fn copy_verified(
-     let parent = crate::open_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+@@ -1051,7 +1051,7 @@ fn copy_verified(
      task.begin_publication()?;
      publish_new(&staging.file(&target)?, &target)?;
--    drop(staging);
--    parent.sync_all()?;
-+    drop((staging, parent));
+     drop(staging);
+-    folder.sync()?;
++    drop(folder);
      Ok(games)
  }
  

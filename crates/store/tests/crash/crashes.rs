@@ -45,8 +45,8 @@ struct Fault {
 /// How much is tried, so that the run ends in time.
 struct Depth {
     effort: Effort,
-    /// So many of the calls are refused, each in a run of its own, and then each crash from there
-    /// on is tried with this effort.
+    /// So many of the calls are refused besides all syncs, each in a run of its own, and then each
+    /// crash from there on is tried with this effort.
     refusals: usize,
     after_refusal: Effort,
     /// Of so many crashes that leave the usual state one is followed by another save, and of so
@@ -175,11 +175,12 @@ pub fn explore(name: &str) -> Result<Counts> {
             }
         }
     }
-    let mut refusals: Vec<_> = refusals.into_iter().collect();
+    let (syncs, mut refusals): (Vec<_>, Vec<_>) =
+        (refusals.into_iter()).partition(|refusal| refusal.call.contains("sync"));
     while refusals.len() > search.depth.refusals {
         refusals.swap_remove(search.random.below(refusals.len()));
     }
-    for refusal in refusals {
+    for refusal in [syncs, refusals].concat() {
         let all = [unknown.clone(), vec![refusal.clone()]].concat();
         let effort = search.depth.after_refusal;
         let (calls, reports) = search.run(name, &start, &all, effort, Some(&refusal))?;
@@ -237,7 +238,8 @@ impl Search<'_> {
         record(&log, refusals, &saver(name, &root, &report)?)?;
         let real = read_tree(&root)?;
         // Without the earlier state of a PGN file the library saves as well, but it says so.
-        let warned = fs::read_to_string(&report)?.contains("warned\n");
+        let warned = fs::read_to_string(&report)?;
+        let warned = warned.contains("warned\n") || warned.contains("Could not keep");
 
         let [root_name, report_name] = [&root, &report].map(|path| path.display().to_string());
         let mut replay = Replay::new(&root_name, &report_name, start)?;
@@ -318,10 +320,12 @@ impl Search<'_> {
         refusals: &[Refusal],
         effort: Effort,
     ) -> Result<()> {
-        let done = (reports.iter())
-            .take_while(|report| *report == "done" || *report == "warned")
-            .count();
-        let allowed: BTreeSet<_> = (done..=self.plan.steps.len().min(done + 1)).collect();
+        // A save that could not be synced is there, but nobody has promised it.
+        let promised = |report: &String| report == "done" || report == "warned";
+        let least = (reports.iter().rposition(promised)).map_or(0, |last| last + 1);
+        let ended = |report: &&String| promised(report) || report.starts_with("unsynced ");
+        let most = reports.iter().take_while(ended).count() + 1;
+        let allowed: BTreeSet<_> = (least..=self.plan.steps.len().min(most)).collect();
         let mut tried = BTreeSet::new();
         for (names, order) in disk.crashes(effort, &mut self.random) {
             let mut whole = Vec::new();
@@ -441,42 +445,14 @@ impl Search<'_> {
         if self.seen.insert(state.finish()) {
             self.add("states", 1);
         }
-        let fitting = |files: &mut dyn Iterator<Item = &Verdict>| {
-            let mut fitting = allowed.clone();
-            for verdict in files {
-                match verdict {
-                    Verdict::Fits(steps) => fitting.retain(|step| steps.contains(step)),
-                    Verdict::Refused(_) | Verdict::Wrong(_) => fitting.clear(),
-                }
+        let mut steps = allowed.clone();
+        for file in files {
+            match &file.verdict {
+                Verdict::Fits(fits) => steps.retain(|step| fits.contains(step)),
+                Verdict::Refused(_) | Verdict::Wrong(_) => steps.clear(),
             }
-            fitting
-        };
-        let steps = fitting(&mut files.iter().map(|file| &file.verdict));
+        }
         let Some(step) = steps.first().copied() else {
-            // A short write into the middle of a file that is torn itself is counted apart, as long
-            // as the library sees it and the file is sound with the write and without it.
-            for (place, file) in files.iter().enumerate() {
-                if let (Some((id, arrived)), Verdict::Refused(_)) = (&file.file, &file.verdict)
-                    && let Some(untorn) = disk.untorn(*id, arrived)
-                {
-                    let mut sound = true;
-                    for arrived in untorn {
-                        let other = self.look(disk, file.name, Some((*id, arrived)))?;
-                        let verdicts = files.iter().enumerate().map(|(number, file)| {
-                            if number == place {
-                                &other.verdict
-                            } else {
-                                &file.verdict
-                            }
-                        });
-                        sound &= !fitting(&mut { verdicts }).is_empty();
-                    }
-                    if sound {
-                        self.add("torn", 1);
-                        return Ok(());
-                    }
-                }
-            }
             self.fault(disk, order, files, allowed, told, "");
             return Ok(());
         };

@@ -1,5 +1,5 @@
-//! What the library says when the folder of a PGN file cannot be synced. The save is there then,
-//! but a power cut could still undo it.
+//! What the library says when the folder of a file cannot be synced. The save is there then, but a
+//! power cut could still undo it.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -9,12 +9,20 @@ use crate::plan::{Action, Files, Plan};
 use crate::trace::{Call, Refusal, Replay, Step, record};
 use crate::{Counts, Directory, Result, Tree, fault, read_tree, saver, write_tree};
 
-/// What a drive returns that does not know the request, and one that cannot write.
-const ERRORS: [&str; 2] = ["EINVAL", "EIO"];
+/// What folders return that do not know the request, and a drive that cannot write.
+const ERRORS: [&str; 3] = ["EINVAL", "EOPNOTSUPP", "EIO"];
 
 pub fn refuse_folder_sync(name: &str) -> Result<Counts> {
     let mut counts = Counts::new();
     let plans = [
+        "create/small",
+        "import/small",
+        "batch/new",
+        "copy/small",
+        "backup/small",
+        "replace/small",
+        "replace/no-exchange",
+        "upgrade/3",
         "export/small",
         "pgn-create/small",
         "pgn-create/no-links",
@@ -112,10 +120,23 @@ fn check(plan: &Plan, folder: &Directory, error: &str, reports: &[String]) -> Re
             Some(Action::PgnDelete(..) | Action::PgnRestore(..)) => {
                 "failed The file has changed, but a power cut"
             }
-            _ => "unsynced Game saved. A power cut",
+            Some(
+                Action::PgnAdd(..)
+                | Action::PgnAddMany(..)
+                | Action::PgnBatch(..)
+                | Action::PgnReplace(..),
+            ) => "unsynced Game saved. A power cut",
+            Some(Action::Replace(..)) => "unsynced ",
+            _ => "failed ",
         };
-        saved += 1;
-        if reports.len() != saved || !reports[done].starts_with(wanted) {
+        let later = &reports[reports.len().min(done + 1)..];
+        saved += 1 + later.len();
+        if reports
+            .get(done)
+            .is_none_or(|report| !report.starts_with(wanted))
+            || later.iter().any(|report| report != "done")
+            || wanted.starts_with("unsynced") && saved != plan.steps.len()
+        {
             return Err(format!("the library says {reports:?}").into());
         }
     } else if reports.len() != done || done != plan.steps.len() {

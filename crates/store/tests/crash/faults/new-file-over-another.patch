@@ -4,7 +4,7 @@ Noticed by: several_pgn
 diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
 --- a/crates/store/src/writer.rs
 +++ b/crates/store/src/writer.rs
-@@ -715,7 +715,7 @@ impl DatabaseWriter {
+@@ -728,7 +728,7 @@ impl DatabaseWriter {
  /// Gives a finished file its name in one step. A file that already has the name is kept, and so is
  /// the finished one if this fails.
  pub fn publish_new(prepared: &Path, target: &Path) -> io::Result<()> {

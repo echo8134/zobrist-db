@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 use zobrist_core::game::Game;
@@ -270,7 +270,17 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
             running.insert(writer, Running::start(&task, &root, &reports)?);
         }
         for (_, program) in running {
-            thread::sleep(Duration::from_micros(random.below(25_000) as u64));
+            let end = Instant::now() + Duration::from_micros(random.below(25_000) as u64);
+            while Instant::now() < end {
+                // Meanwhile the player opens the database.
+                if file == DATABASE {
+                    Database::open(&root.join(file))
+                        .map_err(|error| fault(format!("{name}: opened during a save: {error}")))?;
+                    *counts.entry("openings").or_default() += 1;
+                } else {
+                    thread::sleep(Duration::from_micros(100));
+                }
+            }
             program.kill().map_err(|error| {
                 let all: Vec<_> = (1..=writers)
                     .filter_map(|writer| {

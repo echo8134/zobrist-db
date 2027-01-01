@@ -4,7 +4,7 @@ Noticed by: killed_database replace_small
 diff --git a/crates/store/src/lib.rs b/crates/store/src/lib.rs
 --- a/crates/store/src/lib.rs
 +++ b/crates/store/src/lib.rs
-@@ -645,6 +645,9 @@ impl StagingDirectory {
+@@ -655,6 +655,9 @@ impl StagingDirectory {
                  if half_removed.is_some() {
                      fs::remove_dir_all(&path).ok();
                  } else if is_left(LOCK) || is_left(KEPT_LOCK) && Self::holds_only_its_own(&path) {
