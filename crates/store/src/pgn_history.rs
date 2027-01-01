@@ -575,16 +575,17 @@ impl ProtectedChange {
                 stage_without_game(path, &target, number, expected, snapshot, &staged.file)?;
             }
             staged.file.sync_all()?;
-            staged.publish_if(|| {
-                let version = path
-                    .canonicalize()
-                    .and_then(|resolved| self.version(&resolved, &mut File::open(&resolved)?));
-                if version.is_ok_and(|version| version == expected) {
-                    Ok(())
-                } else {
-                    Err(self.changed())
+            let check = |_: &Path| {
+                let checked = path.canonicalize().and_then(|resolved| {
+                    let mut file = File::open(&resolved)?;
+                    Ok((file.metadata()?, self.version(&resolved, &mut file)?))
+                });
+                match checked {
+                    Ok((original, version)) if version == expected => Ok(Some(original)),
+                    _ => Err(self.changed()),
                 }
-            })
+            };
+            staged.publish_if(check, || self.changed())
         })();
         capture.finish(publication)?;
         Ok(target)

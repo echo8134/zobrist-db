@@ -11,8 +11,9 @@ use zobrist_core::pgn::{self, Entry};
 
 use std::sync::Arc;
 
+use crate::compose::take_place;
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::{PendingWrite, StagingDirectory};
+use crate::{PendingWrite, StagingDirectory, publish_new};
 
 /// A PGN change refused before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -893,32 +894,45 @@ impl Staged {
     /// Refuses when the destination is no longer the file that this version was made from, so a
     /// change that another program made in the meantime stays.
     pub(super) fn publish(mut self) -> io::Result<()> {
-        let destination = self.destination.clone();
         let replaces = self.replaces.take();
-        self.publish_if(|| {
-            let current = match File::open(&destination) {
-                Ok(mut file) => Some(content_version(&destination, &mut file)?),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        let changed = || io::Error::other("The file changed while it was being saved. Try again.");
+        let check = |destination: &Path| {
+            let (original, current) = match File::open(destination) {
+                Ok(mut file) => {
+                    let original = file.metadata()?;
+                    let version = content_version(destination, &mut file)?;
+                    (Some(original), Some(version))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None),
                 Err(error) => return Err(error),
             };
             if current == replaces {
-                Ok(())
+                Ok(original)
             } else {
-                Err(io::Error::other(
-                    "The file changed while it was being saved. Try again.",
-                ))
+                Err(changed())
             }
-        })
+        };
+        self.publish_if(check, changed)
     }
 
+    /// The check returns what the destination looked like before it was read, or nothing without a
+    /// file. What another program saves there after that stays as well.
     pub(super) fn publish_if(
         self,
-        check_destination: impl FnOnce() -> io::Result<()>,
+        check: impl FnOnce(&Path) -> io::Result<Option<fs::Metadata>>,
+        changed: impl FnOnce() -> io::Error,
     ) -> io::Result<()> {
         drop(self.file);
-        check_destination()?;
+        let original = check(&self.destination)?;
         self.write.begin_publication()?;
-        fs::rename(self.path, self.destination)
+        let published = match original {
+            Some(original) => take_place(&self.path, &self.destination, &original)?,
+            None => match publish_new(&self.path, &self.destination) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                created => created.map(|()| true)?,
+            },
+        };
+        if published { Ok(()) } else { Err(changed()) }
     }
 }
 
@@ -928,4 +942,36 @@ pub(crate) fn failed_write() -> io::Error {
 
 fn refusal(reason: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
+        let root = StagingDirectory::beside(&std::env::temp_dir().join("gap.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let save = |theirs: Option<&str>| {
+            let mut staged = Staged::beside(&path, None)?;
+            staged.file.write_all(b"ours")?;
+            let check = |path: &Path| {
+                let original = fs::metadata(path).ok();
+                theirs.map_or(Ok(()), |theirs| fs::write(path, theirs))?;
+                Ok(original)
+            };
+            staged.publish_if(check, || io::Error::other("changed"))
+        };
+        // First there is no file, then there is one.
+        for theirs in ["theirs", "theirs and more"] {
+            assert!(save(Some(theirs)).is_err());
+            assert_eq!(fs::read(&path)?, theirs.as_bytes());
+        }
+        save(None)?;
+        assert_eq!(fs::read(&path)?, b"ours");
+        fs::remove_file(&path)?;
+        save(None)?;
+        assert_eq!(fs::read(&path)?, b"ours");
+        Ok(())
+    }
 }

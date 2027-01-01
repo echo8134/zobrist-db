@@ -731,13 +731,21 @@ fn publish_replacement(
             return Err(changed_collection());
         }
     }
-    take_place(prepared, path, original)
+    if take_place(prepared, path, original)? {
+        Ok(())
+    } else {
+        Err(changed_collection())
+    }
 }
 
 /// Puts the prepared file in the place of the original one. What another program has saved there
-/// since the last check goes back to its place.
+/// since the last check goes back to its place, and then this returns `false`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn take_place(prepared: &Path, path: &Path, original: &fs::Metadata) -> io::Result<()> {
+pub(super) fn take_place(
+    prepared: &Path,
+    path: &Path,
+    original: &fs::Metadata,
+) -> io::Result<bool> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     use rustix::io::Errno;
     use std::os::unix::fs::MetadataExt as _;
@@ -747,7 +755,9 @@ fn take_place(prepared: &Path, path: &Path, original: &fs::Metadata) -> io::Resu
     let exchange = || renameat_with(CWD, prepared, CWD, path, RenameFlags::EXCHANGE);
     match exchange() {
         // Network folders and some drives cannot exchange two files.
-        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => return fs::rename(prepared, path),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+            return fs::rename(prepared, path).map(|()| true);
+        }
         exchanged => exchanged?,
     }
     // The exchange itself can set the time of the last change to the metadata, so that is left out.
@@ -756,15 +766,19 @@ fn take_place(prepared: &Path, path: &Path, original: &fs::Metadata) -> io::Resu
         (file.dev(), file.ino(), file.len(), modified)
     };
     if version(&fs::symlink_metadata(prepared)?) == version(original) {
-        return Ok(());
+        return Ok(true);
     }
     exchange()?;
-    Err(changed_collection())
+    Ok(false)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn take_place(prepared: &Path, path: &Path, _original: &fs::Metadata) -> io::Result<()> {
-    fs::rename(prepared, path)
+pub(super) fn take_place(
+    prepared: &Path,
+    path: &Path,
+    _original: &fs::Metadata,
+) -> io::Result<bool> {
+    fs::rename(prepared, path).map(|()| true)
 }
 
 /// Stops other replacements of this collection while the file is open. A Windows lock on the
@@ -1006,22 +1020,22 @@ mod tests {
             fs::symlink_metadata(&path)
         };
         let original = write(["earlier", "new", "theirs"])?;
-        take_place(&prepared, &path, &original)?;
+        assert!(take_place(&prepared, &path, &original)?);
         assert_eq!(fs::read(&path)?, b"new");
 
         // One program puts another file there, and one writes into the file itself.
         let original = write(["earlier", "new", "theirs"])?;
         fs::rename(&other, &path)?;
-        let replaced = take_place(&prepared, &path, &original);
+        let replaced = take_place(&prepared, &path, &original)?;
         let kept = fs::read(&path)?;
         let original = write(["earlier", "new", "theirs"])?;
         fs::write(&path, "earlier and more")?;
-        let extended = take_place(&prepared, &path, &original);
+        let extended = take_place(&prepared, &path, &original)?;
         assert_eq!(
             [kept, fs::read(&path)?],
             [&b"theirs"[..], b"earlier and more"]
         );
-        assert!(replaced.is_err() && extended.is_err());
+        assert!(!replaced && !extended);
         Ok(())
     }
 
