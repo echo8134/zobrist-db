@@ -12,7 +12,7 @@ use zobrist_core::game::Game;
 use zobrist_core::pgn::Entry;
 
 use crate::codec::{self, Decoder, Dictionary, Location};
-use crate::storage::{BLOCK, PARTS, Source, StoredSegment, VALUES};
+use crate::storage::{BLOCK, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
 use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
@@ -248,7 +248,7 @@ impl Addition {
         let Some(unused) = unused else {
             // A save that writes a new file does this when it makes its own folder.
             StagingDirectory::sweep(path);
-            let end = earlier.place.end();
+            let end = earlier.end()?;
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
                 path: path.to_owned(),
@@ -1015,7 +1015,8 @@ impl Database {
     /// Whether the file holds only what its first save wrote. Later ones leave replaced games and
     /// their tag values behind, and an interrupted one leaves a part of its own.
     fn was_saved_once(&self) -> io::Result<bool> {
-        Ok(self.state.previous == 0 && self.place.end() == self.source.file.metadata()?.len())
+        let end = self.place.end() + PLACES;
+        Ok(self.state.previous == 0 && end == self.source.file.metadata()?.len())
     }
 
     /// Gives the collection an ID of its own. Nobody else may know its file yet.
@@ -1025,6 +1026,8 @@ impl Database {
         let bytes = state.bytes();
         self.place.checksum = crc32fast::hash(&bytes);
         self.source.write(&bytes, self.place.offset)?;
+        let named = self.place.end() + PLACE;
+        self.source.write(&self.place.bytes(), named)?;
         self.publish()
     }
 }
@@ -1226,6 +1229,29 @@ mod tests {
         let games = database.games().map_err(io::Error::other)?;
         let games: Result<Vec<_>, _> = games.collect();
         assert_eq!(games.map_err(io::Error::other)?, [game("theirs")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_after_a_torn_header_can_be_interrupted_too() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("torn.zobrist"))?;
+        let path = root.0.join("games");
+        let game = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown);
+        DatabaseWriter::create(&path)?.finish()?;
+        let before = fs::read(&path)?;
+        append_database_game(&path, &game)?;
+        // The offset of the newest state did not reach the disk.
+        let mut torn = fs::read(&path)?;
+        torn[12..20].copy_from_slice(&before[12..20]);
+        fs::write(&path, torn)?;
+
+        let task = PendingWrite::default();
+        let mut addition = Addition::to(&path, None, &task)?;
+        addition.growth.push(&game)?;
+        let written = addition.growth.finish(&path, &task)?;
+        // The second game is complete behind the first, but nothing names it yet.
+        let read = Database::open(&path).map_err(io::Error::other)?;
+        assert_eq!([read.game_count(), written.game_count()], [1, 2]);
         Ok(())
     }
 
@@ -1691,11 +1717,12 @@ mod tests {
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
         let original = fs::read(&first)?;
         assert_eq!(write(std::slice::from_ref(&first), &second)?, 1);
-        // Only the ID tells the copy from its source, and the checksum that covers it.
+        // Only the ID tells the copy from its source, and the checksum that covers it, which the file
+        // has twice.
         let mut copy = fs::read(&second)?;
         let place = Database::open(&first).map_err(io::Error::other)?.place;
         let id = usize::try_from(place.offset).unwrap() + 52;
-        for changed in [24..28, id..id + 16] {
+        for changed in [24..28, id..id + 16, copy.len() - 4..copy.len()] {
             assert_ne!(copy[changed.clone()], original[changed.clone()]);
             copy[changed.clone()].copy_from_slice(&original[changed]);
         }

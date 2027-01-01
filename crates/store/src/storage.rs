@@ -30,6 +30,10 @@ const UNPACKED_SEGMENT_ENTRY: u64 = 60;
 const INDEX_ENTRY: u64 = 16;
 /// The least bytes of a state in any version.
 const STATE_START: usize = 44;
+/// The bytes of a [`Place`].
+pub(super) const PLACE: u64 = 16;
+/// Behind each state lie the place of the state before it and its own.
+pub(super) const PLACES: u64 = 2 * PLACE;
 
 /// An open file. Its size is that of the time when it was opened or last written.
 #[derive(Debug)]
@@ -104,8 +108,49 @@ pub(super) struct Place {
 }
 
 impl Place {
-    /// Reads the header of a collection with this format version.
+    /// The place of the newest state in a collection with this format version. If the file is
+    /// damaged, no state lies there.
     pub(super) fn newest(source: &Source, version: u32) -> Result<Self, OpenError> {
+        let named = Self::named(source, version)?;
+        match named.torn(source) {
+            Err(OpenError::Damaged) => Ok(named),
+            newest => newest,
+        }
+    }
+
+    /// The place of the newest state if a crash interrupted the write that lets this header name
+    /// it. Each byte then belongs to that place or still to the one before it, and the file ends
+    /// with both. Such a mix can even name an older state, so nobody may read what lies there.
+    ///
+    /// Behind a save that did not finish, the end of the file can look almost the same. The place
+    /// before is not whole then, so it names no state.
+    fn torn(self, source: &Source) -> Result<Self, OpenError> {
+        let size = source.file.metadata()?.len();
+        let end = size.checked_sub(PLACES).ok_or(OpenError::Damaged)?;
+        let [earlier, newest] = [Self::at(source, end)?, Self::at(source, end + PLACE)?];
+        let places = newest.bytes().into_iter().zip(earlier.bytes());
+        let mut bytes = self.bytes().into_iter().zip(places);
+        if [earlier, newest].contains(&self)
+            || newest.offset.checked_add(u64::from(newest.length)) != Some(end)
+            || bytes.any(|(byte, (new, old))| byte != new && byte != old)
+        {
+            return Err(OpenError::Damaged);
+        }
+        earlier.read(source)?;
+        Ok(newest)
+    }
+
+    /// The place of a state with these bytes.
+    pub(super) fn of(offset: u64, state: &[u8]) -> io::Result<Self> {
+        Ok(Self {
+            offset,
+            length: u32::try_from(state.len()).map_err(io::Error::other)?,
+            checksum: crc32fast::hash(state),
+        })
+    }
+
+    /// What the header of a collection with this format version names, whatever lies there.
+    fn named(source: &Source, version: u32) -> Result<Self, OpenError> {
         let mut magic = [0; MAGIC.len()];
         match source.read(&mut magic, 0) {
             Ok(()) if &magic == MAGIC => {}
@@ -124,8 +169,12 @@ impl Place {
                 expected: VERSION,
             });
         }
+        Self::at(source, NEWEST)
+    }
+
+    fn at(source: &Source, offset: u64) -> Result<Self, OpenError> {
         let mut place = [0; 16];
-        source.read(&mut place, NEWEST)?;
+        source.read(&mut place, offset)?;
         let mut place = place.as_slice();
         Ok(Self {
             offset: u64::from_le_bytes(read_bytes(&mut place)?),
@@ -745,6 +794,54 @@ mod tests {
 
     use super::*;
     use crate::{DatabaseWriter, StagingDirectory};
+
+    #[test]
+    fn a_torn_header_never_leads_to_an_older_state_that_it_names_by_chance() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("mixed.zobrist"))?;
+        let path = root.0.join("games.zobrist");
+        let [earlier, newest] = [[1; STATE_START], [2; STATE_START]];
+        let places = [Place::of(0x210, &earlier)?, Place::of(0x680, &newest)?];
+        // The upper byte of the later offset and the lower one of the earlier.
+        let mixed = Place {
+            offset: 0x610,
+            ..places[0]
+        };
+        let mut file = [MAGIC.as_slice(), &VERSION.to_le_bytes(), &mixed.bytes()].concat();
+        for (state, offset) in [(earlier, 0x210), (earlier, 0x610), (newest, 0x680)] {
+            file.resize(offset, 0);
+            file.extend(state);
+        }
+        file.extend(places.map(Place::bytes).concat());
+        fs::write(&path, file)?;
+        let source = Source::new(File::open(&path)?);
+        assert!(mixed.read(&source).is_ok());
+        let found = Place::newest(&source, VERSION).map_err(io::Error::other)?;
+        assert_eq!(found, places[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_save_that_lost_a_part_of_its_end_hides_no_earlier_state() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("lost.zobrist"))?;
+        let path = root.0.join("games.zobrist");
+        let [earlier, newest] = [[1; STATE_START], [2; STATE_START]];
+        // Both offsets end with the same byte.
+        let places = [Place::of(0x280, &earlier)?, Place::of(0x680, &newest)?];
+        let header = places[0].bytes();
+        let mut file = [MAGIC.as_slice(), &VERSION.to_le_bytes(), &header].concat();
+        file.resize(0x280, 0);
+        file.extend(earlier);
+        file.resize(0x680 + STATE_START, 0);
+        // Everything before the second byte of the places did not reach the disk.
+        let mut end = places.map(Place::bytes).concat();
+        end[0] = 0;
+        file.extend(end);
+        fs::write(&path, file)?;
+        let source = Source::new(File::open(&path)?);
+        let found = Place::newest(&source, VERSION).map_err(io::Error::other)?;
+        assert_eq!(found, places[0]);
+        Ok(())
+    }
 
     #[test]
     fn segments_that_claim_too_many_games_are_damage() -> io::Result<()> {
