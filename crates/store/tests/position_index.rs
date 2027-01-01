@@ -18,8 +18,8 @@ use zobrist_core::rules::{
 use zobrist_store::{
     AnnotationKind, AnnotationQuery, Condition, Database, DatabaseMove, DatabaseWriter, GameColumn,
     GameQuery, MaterialQuery, Name, NameColumn, NameKind, NameQuery, NameRow, OpenError,
-    PgnGameRow, PlacementQuery, PositionComparison, RatedPlayers, ReferenceCount, SideMaterial,
-    append_database_game, replace_database_game,
+    PgnGameRow, PlacementQuery, PositionComparison, PositionQuery, RatedPlayers, ReferenceCount,
+    SideMaterial, append_database_game, replace_database_game,
 };
 
 #[path = "shared/lists.rs"]
@@ -32,7 +32,7 @@ mod random;
 mod rows;
 
 use lists::{list, matching, names, on_page};
-use positions::{Occurrence, compare, count_moves, identities, occurrences};
+use positions::{Collections, Occurrence, count_moves, occurrences};
 use random::Random;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -531,8 +531,7 @@ fn searches_across_collections_agree_with_and_without_an_index() {
     for (path, games) in paths.iter().zip(&collections) {
         store(path, games).unwrap();
     }
-    let identities = identities(&collections);
-    let in_collections = collections.each_ref().map(|games| occurrences(games));
+    let collections = Collections::new(&collections);
     let plain = paths.each_ref().map(|path| without_index(path).unwrap());
     let with_index = paths.each_ref().map(|path| Database::open(path).unwrap());
     let mixed = [with_index[0].clone(), plain[1].clone()];
@@ -541,11 +540,12 @@ fn searches_across_collections_agree_with_and_without_an_index() {
             continue;
         }
         for source in [None, Some(1)] {
-            let found = in_collections.each_ref().map(|found| {
-                let games = found.get(&target).into_iter().flatten();
-                games.collect::<Vec<_>>()
-            });
-            let mut expected = compare(&found, &identities, source, None);
+            let query = PositionQuery {
+                target: target.clone(),
+                source,
+                ..PositionQuery::default()
+            };
+            let mut expected = collections.answer(&query, |_| true);
             expected.rows.truncate(100);
             for sources in [&plain, &with_index, &mixed] {
                 let page = NonZeroUsize::MIN;
@@ -657,12 +657,11 @@ fn collections_that_share_games_are_answered_as_the_games_themselves_say() {
     mixed[1] = with_index()[1].clone();
     let configurations = [plain(), with_index(), mixed];
 
-    let identities = identities(&collections);
-    let found = collections.each_ref().map(|games| occurrences(games));
+    let collections = Collections::new(&collections);
     let mut targets: Vec<_> = occurrences(&games).into_iter().collect();
     targets.sort_by_key(|(_, games)| std::cmp::Reverse(games.len()));
     assert!(targets.len() > 1000);
-    let years = [Some(1990..=2003), Some(2003..=2010), None];
+    let by_source = vec![Some(1990..=2003), Some(2003..=2010), None];
     let mut random = Random(9);
     for (rank, (target, games)) in targets.iter().enumerate() {
         // Every common position and a sample of those in a game or two.
@@ -678,20 +677,15 @@ fn collections_that_share_games_are_answered_as_the_games_themselves_say() {
             (Some(random.below(3)), None, false),
             (Some(random.below(3)), next, true),
         ] {
-            let years = |source: usize| years[source].as_ref().filter(|_| by_year);
-            let within: Vec<Vec<_>> = (0..3)
-                .map(|source| {
-                    let games = found[source].get(target).into_iter().flatten();
-                    games
-                        .filter(|game| {
-                            years(source).is_none_or(|years| {
-                                game.year.is_some_and(|year| years.contains(&year))
-                            })
-                        })
-                        .collect()
-                })
-                .collect();
-            let all = compare(&within, &identities, source, san);
+            let query = PositionQuery {
+                target: target.clone(),
+                source,
+                san: san.map(str::to_owned),
+                years: if by_year { by_source.clone() } else { vec![] },
+                ..PositionQuery::default()
+            };
+            let all = collections.answer(&query, |_| true);
+            let years = |source: usize| query.years.get(source)?.as_ref();
             for number in 1..=games.len() / 100 + 1 {
                 let number = NonZeroUsize::new(number).unwrap();
                 let expected = PositionComparison {
@@ -2184,7 +2178,7 @@ fn an_average_half_a_point_below_the_limit_does_not_qualify() -> Result<()> {
 
 #[test]
 fn a_higher_minimum_rating_changes_an_already_ordered_page() -> Result<()> {
-    use zobrist_store::{GameOrder, PositionQuery};
+    use zobrist_store::GameOrder;
     let directory = Directory::new("new-minimum")?;
     let path = directory.0.join("games");
     let games = [1500, 2500].map(|rating| {

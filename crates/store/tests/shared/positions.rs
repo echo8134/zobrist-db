@@ -4,9 +4,11 @@ use std::collections::HashMap;
 
 use zobrist_core::game::{Game, Move, Outcome};
 use zobrist_core::rules::ChessPosition;
-use zobrist_store::{ComparisonGame, ComparisonMove, DatabaseMove, PgnGameRow, PositionComparison};
+use zobrist_store::{
+    ComparisonGame, ComparisonMove, DatabaseMove, PgnGameRow, PositionComparison, PositionQuery,
+};
 
-use crate::rows::{row, year};
+use crate::rows::{self, year};
 
 /// The first time that a game has a position.
 pub struct Occurrence {
@@ -20,12 +22,14 @@ pub struct Occurrence {
 /// Every first occurrence of every position, found by stepping through the games themselves.
 pub fn occurrences(games: &[Game]) -> HashMap<ChessPosition, Vec<Occurrence>> {
     let mut found: HashMap<ChessPosition, Vec<Occurrence>> = HashMap::new();
-    for (number, game) in (1..).zip(games) {
-        let row = row(number, game);
+    for (game, row) in games.iter().zip(rows::of(games)) {
         let year = year(&row.date);
         let mut add = |position: ChessPosition, ply, next| {
             let games = found.entry(position).or_default();
-            if games.last().is_none_or(|last| last.row.number != number) {
+            if games
+                .last()
+                .is_none_or(|last| last.row.number != row.number)
+            {
                 games.push(Occurrence {
                     row: row.clone(),
                     year,
@@ -87,7 +91,7 @@ pub fn count_moves(games: &[&Occurrence]) -> Vec<ComparisonMove> {
 }
 
 /// Copies get the same number. Games without both players are never copies.
-pub fn identities(collections: &[Vec<Game>]) -> Vec<Vec<Option<usize>>> {
+fn identities(collections: &[Vec<Game>]) -> Vec<Vec<Option<usize>>> {
     let mut known: HashMap<Vec<String>, usize> = HashMap::new();
     let mut identity = |game: &Game| {
         let unnamed = |tag: Option<&str>| tag.is_none_or(|name| ["", "?", "-"].contains(&name));
@@ -112,8 +116,7 @@ pub fn identities(collections: &[Vec<Game>]) -> Vec<Vec<Option<usize>>> {
         .collect()
 }
 
-/// The answer with the games of all pages, one collection after the other.
-pub fn compare(
+fn compare(
     found: &[Vec<&Occurrence>],
     identities: &[Vec<Option<usize>>],
     source: Option<usize>,
@@ -171,4 +174,38 @@ pub fn compare(
         |row: &ComparisonMove| -> usize { row.cells.iter().flatten().map(|cell| cell.games).sum() };
     moves.sort_by(|a, b| games(b).cmp(&games(a)).then_with(|| a.san.cmp(&b.san)));
     PositionComparison { moves, rows, total }
+}
+
+/// The games of some collections by the positions that they reach.
+pub struct Collections {
+    found: Vec<HashMap<ChessPosition, Vec<Occurrence>>>,
+    identities: Vec<Vec<Option<usize>>>,
+}
+
+impl Collections {
+    pub fn new(collections: &[Vec<Game>]) -> Self {
+        Self {
+            found: collections.iter().map(|games| occurrences(games)).collect(),
+            identities: identities(collections),
+        }
+    }
+
+    /// The answer with the games of all pages in their original order, as far as this admits them.
+    pub fn answer(
+        &self,
+        query: &PositionQuery,
+        admits: impl Fn(&PgnGameRow) -> bool,
+    ) -> PositionComparison {
+        let found = self.found.iter().enumerate().map(|(source, found)| {
+            let years = query.years.get(source).and_then(Option::as_ref);
+            let in_years = |game: &&Occurrence| {
+                years.is_none_or(|years| game.year.is_some_and(|year| years.contains(&year)))
+            };
+            let games = found.get(&query.target).into_iter().flatten();
+            let games = games.filter(in_years).filter(|game| admits(&game.row));
+            games.collect::<Vec<_>>()
+        });
+        let found: Vec<_> = found.collect();
+        compare(&found, &self.identities, query.source, query.san.as_deref())
+    }
 }

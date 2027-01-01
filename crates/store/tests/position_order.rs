@@ -1,7 +1,7 @@
 //! The games with a position in the order of any column, compared with one sort of all of them.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt::Write;
 use std::num::NonZeroUsize;
@@ -22,7 +22,7 @@ mod positions;
 #[path = "shared/rows.rs"]
 mod rows;
 
-use positions::{Occurrence, compare, identities, occurrences};
+use positions::Collections;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -217,40 +217,6 @@ fn orders() -> impl Iterator<Item = GameOrder> {
         .flat_map(|column| [false, true].map(|descending| GameOrder { column, descending }))
 }
 
-/// The games of some collections by the positions that they reach.
-struct Collections {
-    found: Vec<HashMap<ChessPosition, Vec<Occurrence>>>,
-    identities: Vec<Vec<Option<usize>>>,
-}
-
-impl Collections {
-    fn new(collections: &[Vec<Game>]) -> Self {
-        Self {
-            found: collections.iter().map(|games| occurrences(games)).collect(),
-            identities: identities(collections),
-        }
-    }
-
-    /// The games of all pages in their original order, as far as this admits them.
-    fn in_original_order(
-        &self,
-        query: &PositionQuery,
-        admits: impl Fn(&PgnGameRow) -> bool,
-    ) -> PositionComparison {
-        let found = self.found.iter().enumerate().map(|(source, found)| {
-            let years = query.years.get(source).and_then(Option::as_ref);
-            let in_years = |game: &&Occurrence| {
-                years.is_none_or(|years| game.year.is_some_and(|year| years.contains(&year)))
-            };
-            let games = found.get(&query.target).into_iter().flatten();
-            let games = games.filter(in_years).filter(|game| admits(&game.row));
-            games.collect::<Vec<_>>()
-        });
-        let found: Vec<_> = found.collect();
-        compare(&found, &self.identities, query.source, query.san.as_deref())
-    }
-}
-
 /// Asks for every page and compares it with its part of the sorted games.
 fn assert_pages(
     sources: &[Database],
@@ -332,8 +298,8 @@ fn every_page_is_a_part_of_one_sort_of_all_matching_games() {
     ];
     for query in &queries {
         let alone = query.source.is_none();
-        let expected = collections.in_original_order(query, |_| true);
-        let expected_alone = first.in_original_order(
+        let expected = collections.answer(query, |_| true);
+        let expected_alone = first.answer(
             &PositionQuery {
                 source: None,
                 ..query.clone()
@@ -396,8 +362,7 @@ fn full_dates_and_ratings_limit_every_order() {
         let dates = ["1998-05-18", "1998.05.18", "2003.11.01", "2003-11-01"];
         dates.contains(&row.date.as_str()) && elo.unwrap() >= 2000
     };
-    let limited =
-        |count: usize| Collections::new(&collections[..count]).in_original_order(&query, admits);
+    let limited = |count: usize| Collections::new(&collections[..count]).answer(&query, admits);
     let (expected, together) = (limited(1), limited(2));
     let alone = sources[0]
         .compare_position_with_limits(&target, page(1), query.dates.clone(), Some(2000))

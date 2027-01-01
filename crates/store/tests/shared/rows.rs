@@ -9,7 +9,7 @@ pub fn of(games: &[Game]) -> Vec<PgnGameRow> {
     games.map(|(number, game)| row(number, game)).collect()
 }
 
-pub fn row(number: u64, game: &Game) -> PgnGameRow {
+fn row(number: u64, game: &Game) -> PgnGameRow {
     let tag = |name: &str| {
         let mut tags = game.tags().iter().filter(|tag| tag.name == name);
         tags.next().map(|tag| tag.value.as_str())
