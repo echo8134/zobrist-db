@@ -20,7 +20,7 @@ use crate::storage::{
     ANNOTATIONS, BLOCK, Blocks, GAMES, HEADER, MOVES, NAMES, NEWEST, PARTS, PartReader, Place,
     Save, Segment, Source, State, StoredSegment, VALUES,
 };
-use crate::{Database, MAGIC, PendingWrite, StagingDirectory, VERSION, open_directory};
+use crate::{Database, DatabaseId, MAGIC, PendingWrite, StagingDirectory, VERSION, open_directory};
 
 /// Games wait in memory until they have this many bytes, and larger segments stay as they are.
 const SEGMENT: u64 = 64 * 1024 * 1024;
@@ -182,13 +182,20 @@ pub(super) struct Growth {
 impl Growth {
     /// Starts a new collection in an empty file.
     pub(super) fn create(file: File) -> io::Result<Self> {
+        Self::with_id(DatabaseId::random()?, file)
+    }
+
+    fn with_id(id: DatabaseId, file: File) -> io::Result<Self> {
         let mut output = Output::new(Arc::new(Source::new(file)), 0);
         output.write(MAGIC)?;
         output.write(&VERSION.to_le_bytes())?;
         output.write(&Place::default().bytes())?;
         Ok(Self {
             output,
-            state: State::default(),
+            state: State {
+                id,
+                ..State::default()
+            },
             index: None,
             encoder: Encoder::default(),
             parts: Default::default(),
@@ -269,9 +276,10 @@ impl Growth {
         Ok(())
     }
 
-    /// Starts a new collection that remembers when an earlier one was saved.
+    /// Starts to write a collection again in an empty file. It keeps its ID and remembers when it
+    /// was saved.
     pub(super) fn with_saves_of(earlier: &Database, file: File) -> io::Result<Self> {
-        let mut growth = Self::create(file)?;
+        let mut growth = Self::with_id(earlier.id(), file)?;
         let mut saves = Vec::new();
         let mut next = earlier.place.offset;
         while next >= HEADER {

@@ -1,9 +1,13 @@
 //! Writes a collection of an earlier format version again in the current format.
 //!
+//! # File format, version 4
+//!
+//! Collections had no ID yet, so the entries of the segments follow byte 43 of a state. Everything
+//! else is as in the current format.
+//!
 //! # File format, versions 2 and 3
 //!
-//! Zobrist wrote version 2 from version 0.4.0 on. These files differ from the current format in
-//! three ways.
+//! Zobrist wrote version 2 from version 0.4.0 on. These files differ from version 4 in three ways.
 //!
 //! - A segment is not packed. Its five parts are followed by one `u32` checksum for every 16 KiB of
 //!   them, and its entry in a state lacks the number of packed bytes.
@@ -65,7 +69,12 @@ pub fn upgrade_database(path: &Path, task: &PendingWrite) -> io::Result<()> {
         VERSION => return Ok(()),
         version @ 2.. => {
             let earlier = without_index(version, source).map_err(io::Error::other)?;
-            (copy_segments(&earlier, file, task)?, earlier.game_count())
+            let growth = if version == 4 {
+                Growth::rewrite(&earlier, None, file, task)?
+            } else {
+                copy_segments(&earlier, file, task)?
+            };
+            (growth, earlier.game_count())
         }
         _ => copy_parts(parts(&source).map_err(io::Error::other)?, file)?,
     };
@@ -78,7 +87,7 @@ pub fn upgrade_database(path: &Path, task: &PendingWrite) -> io::Result<()> {
     synced.map_or(Ok(()), Err)
 }
 
-/// Opens a collection of version 2 or 3 as if it had no index.
+/// Opens a collection of version 2, 3 or 4 as if it had no index.
 fn without_index(version: u32, source: Source) -> Result<Database, OpenError> {
     let place = Place::newest(&source, version)?;
     let mut state = State::of_version(version, &source, place)?;

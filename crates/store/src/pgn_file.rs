@@ -19,6 +19,8 @@ use crate::{PendingWrite, StagingDirectory};
 pub enum PgnWriteConflict {
     /// The game in this row differs from the one the board opened.
     GameChanged,
+    /// Another database has taken the place of the one that the game came from.
+    OtherDatabase,
     /// Another change still holds the file's history lock.
     HistoryLocked,
     /// The game in this row holds text that the reader did not keep, so the board never showed
@@ -39,6 +41,9 @@ impl std::fmt::Display for PgnWriteConflict {
         match self {
             Self::GameChanged => formatter
                 .write_str("The file changed since this game was opened. Save it as a new game."),
+            Self::OtherDatabase => formatter.write_str(
+                "Another database has taken the place of the one that this game came from.",
+            ),
             Self::HistoryLocked => {
                 formatter.write_str("Another change to this file is still running. Try again.")
             }

@@ -15,8 +15,8 @@ use crate::codec::{self, Decoder, Dictionary, Location};
 use crate::storage::{Source, VALUES};
 use crate::writer::{Exchange, Growth, STAGED, publish_new, stage};
 use crate::{
-    Condition, Database, DatabaseWriter, Name, OpenError, PendingWrite, PgnBatch, PgnGameRow,
-    PgnWriteConflict, StagingDirectory,
+    Condition, Database, DatabaseId, DatabaseWriter, Name, OpenError, PendingWrite, PgnBatch,
+    PgnGameRow, PgnWriteConflict, StagingDirectory,
 };
 
 impl Database {
@@ -54,7 +54,9 @@ pub(super) fn file_identity(file: &File) -> io::Result<[u64; 2]> {
 pub struct StoredGame {
     /// One-based number of the game.
     pub number: u64,
-    /// The identity of the file that holds the game, which stays the same after a write in place.
+    /// The database that holds the game.
+    pub database: DatabaseId,
+    /// The identity of its file, which stays the same after a write in place.
     pub file_identity: [u64; 2],
     /// The game is visible, but it could not be flushed to disk.
     pub sync_error: Option<io::Error>,
@@ -86,21 +88,25 @@ pub fn append_database_game_excluding(
     let task = PendingWrite::default();
     let mut addition = Addition::to(&path, &task)?;
     let number = addition.earlier.game_count() + 1;
+    let database = addition.earlier.id();
     addition.growth.push(game)?;
     let (file_identity, sync_error) =
         addition.finish(&task, 1, |added| added == game, |_| Ok(()))?;
     Ok(StoredGame {
         number,
+        database,
         file_identity,
         sync_error,
     })
 }
 
-/// Replaces the game with this number, but only while the collection holds `held` there.
-/// Otherwise it refuses with [`PgnWriteConflict::GameChanged`]. All other games keep their
-/// numbers. Open databases remain snapshots, as after an append.
+/// Replaces the game with this number, but only while the path names this `database` and it holds
+/// `held` there. Otherwise it refuses with [`PgnWriteConflict::OtherDatabase`] or
+/// [`PgnWriteConflict::GameChanged`]. All other games keep their numbers. Open databases remain
+/// snapshots, as after an append.
 pub fn replace_database_game(
     path: &Path,
+    database: DatabaseId,
     number: NonZeroU64,
     game: &Game,
     held: &Game,
@@ -111,6 +117,10 @@ pub fn replace_database_game(
     }
     let task = PendingWrite::default();
     let addition = Addition::begin(&path, &task, |collection| {
+        // This is the file that will be written or replaced, whatever the path names by now.
+        if collection.id() != database {
+            return Err(PgnWriteConflict::OtherDatabase.into());
+        }
         match Exchange::new(collection, number, game)? {
             Some((exchange, stored)) if stored == *held => Ok(Some(exchange)),
             _ => Err(PgnWriteConflict::GameChanged.into()),
@@ -120,6 +130,7 @@ pub fn replace_database_game(
         addition.finish(&task, 0, |replaced| replaced == game, |_| Ok(()))?;
     Ok(StoredGame {
         number: number.get(),
+        database,
         file_identity,
         sync_error,
     })
@@ -770,9 +781,9 @@ fn changed_collection() -> io::Error {
     io::Error::other("The database changed while the game was being saved. Please retry.")
 }
 
-/// With no sources create an empty database. A single input is a verified, byte-identical
-/// copy. Two or more are streamed in order, preserving annotations and duplicate games.
-/// The owner must call [`PendingWrite::finish`] once registration is complete.
+/// Creates a database with the games of the sources, or an empty one without any. A single source
+/// is copied and verified. Two or more are streamed in order, preserving annotations and duplicate
+/// games. The owner must call [`PendingWrite::finish`] once registration is complete.
 pub fn compose_collection(
     sources: &[PathBuf],
     destination: &Path,
@@ -786,7 +797,7 @@ pub fn compose_collection(
     }
     task.check()?;
     if let [source] = sources {
-        return copy_verified(source, destination, task);
+        return copy_verified(source, destination, task, Database::become_another);
     }
     let mut output = DatabaseWriter::create_for_task(destination, task)?;
     let mut count = 0;
@@ -805,14 +816,39 @@ pub fn compose_collection(
     Ok(count)
 }
 
-fn copy_verified(source: &Path, destination: &Path, task: &PendingWrite) -> io::Result<u64> {
+/// Makes a verified, byte-identical copy, which is the same database in another file. The owner must
+/// call [`PendingWrite::finish`] afterwards. Returns the number of games.
+pub fn back_up_database(source: &Path, destination: &Path, task: &PendingWrite) -> io::Result<u64> {
+    copy_verified(source, destination, task, |_| Ok(()))
+}
+
+impl Database {
+    /// Gives the collection an ID of its own. Nobody else may know its file yet.
+    fn become_another(&mut self) -> io::Result<()> {
+        let state = Arc::make_mut(&mut self.state);
+        state.id = DatabaseId::random()?;
+        let bytes = state.bytes();
+        self.place.checksum = crc32fast::hash(&bytes);
+        self.source.write(&bytes, self.place.offset)?;
+        self.publish()
+    }
+}
+
+fn copy_verified(
+    source: &Path,
+    destination: &Path,
+    task: &PendingWrite,
+    change: impl FnOnce(&mut Database) -> io::Result<()>,
+) -> io::Result<u64> {
     let target = std::path::absolute(destination)?;
     if target.try_exists()? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     let mut input = File::open(source)?;
     let (staging, mut file) = task.stage(&target, |directory| {
-        let file = File::create_new(directory.0.join("copy"))?;
+        let path = directory.0.join("copy");
+        let mut options = File::options();
+        let file = options.read(true).write(true).create_new(true).open(path)?;
         Ok((directory, file))
     })?;
     let mut buffer = vec![0; 128 * 1024];
@@ -824,16 +860,15 @@ fn copy_verified(source: &Path, destination: &Path, task: &PendingWrite) -> io::
         }
         file.write_all(&buffer[..read])?;
     }
-    file.sync_all()?;
-    drop(file);
-    let path = staging.0.join("copy");
-    let copy = Database::open(&path).map_err(io::Error::other)?;
+    let mut copy = Database::from_file(file).map_err(io::Error::other)?;
     copy.verify().map_err(io::Error::other)?;
+    change(&mut copy)?;
+    copy.source.file.sync_all()?;
     let games = copy.game_count();
     drop(copy);
     let parent = crate::open_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     task.begin_publication()?;
-    publish_new(&path, &target)?;
+    publish_new(&staging.0.join("copy"), &target)?;
     drop(staging);
     parent.sync_all()?;
     Ok(games)
@@ -1279,7 +1314,15 @@ mod tests {
             .map_err(|error| io::Error::other(format!("{error:?}")))?;
         let original = fs::read(&first)?;
         assert_eq!(write(std::slice::from_ref(&first), &second)?, 1);
-        assert_eq!(fs::read(&second)?, original);
+        // Only the ID tells the copy from its source, and the checksum that covers it.
+        let mut copy = fs::read(&second)?;
+        let place = Database::open(&first).map_err(io::Error::other)?.place;
+        let id = usize::try_from(place.offset).unwrap() + 44;
+        for changed in [24..28, id..id + 16] {
+            assert_ne!(copy[changed.clone()], original[changed.clone()]);
+            copy[changed.clone()].copy_from_slice(&original[changed]);
+        }
+        assert_eq!(copy, original);
         assert_eq!(write(&[first.clone(), empty, second.clone()], &merged)?, 2);
         let mut db = Database::open(&merged).map_err(io::Error::other)?;
         let games = db
