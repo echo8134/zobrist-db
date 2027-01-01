@@ -522,6 +522,17 @@ fn a_piece_that_shields_its_king_stays_on_the_line() {
 }
 
 #[test]
+fn a_promotion_that_takes_a_rook_ends_its_castling_right() {
+    let mut game = position("r3k2r/1P6/8/8/8/8/8/4K3 w kq - 0 1");
+    let capture = game
+        .legal_move(square("b7"), square("a8"), Some(Piece::Queen))
+        .unwrap();
+    game.play(capture);
+    assert_eq!(game.castling_rooks(), Squares::only(square("h8")));
+    assert_eq!(game.fen(), "Q3k2r/8/8/8/8/8/8/4K3 b k - 0 1");
+}
+
+#[test]
 fn a_pawn_captures_another_one_that_has_just_passed_it() {
     let mut position = play(position(START), "e2e4 a7a6 e4e5 d7d5");
     assert_eq!(position.en_passant(), Some(square("d6")));
