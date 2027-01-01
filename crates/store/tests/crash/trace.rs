@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::Result;
 use crate::disk::{Disk, Id, ROOT};
+use crate::plan::{DATABASE, LINK};
 
 /// The calls that change files, read them or say which file another call means. One that is missing
 /// here shows when the disk of the model differs from the real folder in the end.
@@ -520,6 +521,9 @@ impl<'a> Replay<'a> {
         let path = String::from_utf8(string(path)?)?;
         if path == self.report {
             return Ok(Place::Report);
+        }
+        if Path::new(&path) == Path::new(self.root).with_file_name(LINK) {
+            return Ok(Place::Inside(DATABASE.to_owned()));
         }
         if path.starts_with('/') {
             return Ok(match path.strip_prefix(self.root) {

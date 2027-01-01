@@ -23,6 +23,8 @@ pub const DATABASE: &str = "games.zobrist";
 pub const COPY: &str = "copy.zobrist";
 const OTHER: &str = "other.zobrist";
 pub const PGN: &str = "club.pgn";
+/// A symbolic link to the database, in the folder above that of the player.
+pub const LINK: &str = "link.zobrist";
 /// Where the history of PGN files lies.
 const DATA: &str = "data";
 
@@ -55,6 +57,8 @@ pub enum Action {
     /// Also creates the database.
     Batch(&'static str, Vec<Game>),
     CopyGames(&'static str, Vec<Game>),
+    /// The same through the symbolic link.
+    CopyThroughLink(Vec<Game>),
     /// The number counts from zero.
     Replace(&'static str, usize, Game),
     Compose(Vec<&'static str>, &'static str),
@@ -152,6 +156,9 @@ impl Action {
                     games.extend(new.iter().filter(|game| !held.contains(game)).cloned());
                 })?;
             }
+            Self::CopyThroughLink(new) => {
+                Self::CopyGames(DATABASE, new.clone()).expect(files)?;
+            }
             Self::PgnAddMany(name, new) | Self::PgnBatch(name, new) => {
                 change(name, &|games| games.extend_from_slice(new))?;
             }
@@ -248,6 +255,9 @@ impl Action {
             }
             Self::CopyGames(name, games) => {
                 copy_games(games, &root.join(name), &task)?;
+            }
+            Self::CopyThroughLink(games) => {
+                copy_games(games, &root.with_file_name(LINK), &task)?;
             }
             Self::Replace(name, number, game) => {
                 let path = root.join(name);
@@ -572,7 +582,7 @@ impl Plan {
             "rewritten-again" => vec![Action::Create(DATABASE, vec![])],
             _ => vec![Action::Create(DATABASE, many.clone())],
         };
-        let append = Action::Append(DATABASE, three);
+        let append = Action::Append(DATABASE, three.clone());
         let (first, second) = match name {
             "create" => (Action::Create(DATABASE, many), append),
             "upgrade" => (Action::Upgrade(DATABASE), append),
@@ -592,7 +602,11 @@ impl Plan {
                     ),
                 }
             }
-            "added-again" => (
+            "linked" => (
+                Action::Replace(DATABASE, 1, one),
+                Action::CopyThroughLink(vec![three]),
+            ),
+            "added-again" | "second-name-again" => (
                 Action::CopyGames(DATABASE, some.clone()),
                 Action::CopyGames(DATABASE, some),
             ),
@@ -624,6 +638,9 @@ impl Plan {
         };
         let step = if following {
             prepare.push(first);
+            if name == "second-name-again" {
+                prepare.push(Action::Link(DATABASE, OTHER));
+            }
             second
         } else {
             first

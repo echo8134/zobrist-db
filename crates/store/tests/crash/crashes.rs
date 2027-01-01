@@ -4,12 +4,13 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use zobrist_store::OpenError;
 
 use crate::disk::{Arrived, Disk, Effort, Id, Names, Order, ROOT, find};
-use crate::plan::{self, Content, Files, Plan};
+use crate::plan::{self, Action, Content, DATABASE, Files, LINK, PGN, Plan};
 use crate::refused::save;
 use crate::trace::{Call, KILLED, Refusal, Replay, Step, Stopped, record};
 use crate::{Counts, Directory, Random, Result, Tree, is_full, read_tree, saver, write_tree};
@@ -220,12 +221,19 @@ pub fn interrupt(name: &str) -> Result<Counts> {
     let following = format!("following/{pair}");
     let [first, second] = [Plan::named(name)?, Plan::named(&following)?];
     let folder = Directory::new(name)?;
+    symlink(folder.root().join(DATABASE), folder.beside(LINK))?;
     let start = first.start(&folder.root())?;
     let mut expected = [first.expected()?, second.expected()?].concat();
-    // If the first save is not there yet, the second one can need a file that is missing.
+    // The same if the first save is not there. Then the second one can need a file that is missing.
     let mut files = expected[0].clone();
-    if !files.is_empty() && second.steps[0].expect(&mut files).is_ok() {
-        expected.push(files);
+    let link = second.prepare.last();
+    let link = link.filter(|last| matches!(last, Action::Link(..)));
+    if !files.is_empty() {
+        for action in link.into_iter().chain(&second.steps) {
+            if action.expect(&mut files).is_ok() {
+                expected.push(files.clone());
+            }
+        }
     }
     let (calls, _) = save(name, &folder, &start, &[])?;
     let mut search = Search::new(name, &second, expected, &folder);
@@ -477,7 +485,11 @@ impl<'a> Search<'a> {
         if self.follows {
             let mut allowed = (0..self.expected.len()).collect();
             if reports.iter().any(promised) {
-                for name in self.names.clone() {
+                // That is for the file that it has saved into, not for one with another name.
+                for name in [DATABASE, PGN] {
+                    if !self.names.contains(name) {
+                        continue;
+                    }
                     let file = disk.find(name).map(|id| disk.files[id].live.as_slice());
                     if let (_, Verdict::Fits(steps)) = self.verdict(name, file)? {
                         allowed = &allowed & &steps;

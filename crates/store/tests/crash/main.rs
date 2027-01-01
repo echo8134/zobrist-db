@@ -200,9 +200,10 @@ fn saves() -> Result<()> {
         nothing.read_to_end(&mut Vec::new())?;
         nothing.read_at(&mut [0], 0)?;
     }
-    // The files were written one by one for this run, so these two are not the same yet.
+    // The files were written one by one for this run, so these two are not the same yet. Or another
+    // program was halted, and the player gives its file a second name.
     if let Some(Action::Link(name, other)) = plan.prepare.last() {
-        fs::remove_file(root.join(other))?;
+        fs::remove_file(root.join(other)).ok();
         fs::hard_link(root.join(name), root.join(other))?;
     }
     report("start")?;
@@ -375,6 +376,8 @@ tests! {
         interrupted_copy_games_again "interrupted/copy-games-again"
         interrupted_added_again "interrupted/added-again"
         interrupted_rewritten_again "interrupted/rewritten-again"
+        interrupted_second_name_again "interrupted/second-name-again"
+        interrupted_linked "interrupted/linked"
         interrupted_pgn_add "interrupted/pgn-add"
         interrupted_pgn_replace_again "interrupted/pgn-replace-again"
         interrupted_pgn_restore_again "interrupted/pgn-restore-again"
