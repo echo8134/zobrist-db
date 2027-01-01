@@ -17,8 +17,8 @@ use zobrist_store::{
     AddedGames, Condition, Database, DatabaseId, DatabaseMove, DatabaseWriter, GameColumn, GameKey,
     GameQuery, ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite,
     PgnBatch, PgnExport, PgnExportReport, PgnWriteConflict, PositionMatches, append_database_game,
-    back_up_database, compose_collection, copy_games, export_pgn, import_pgn, import_pgn_for_task,
-    replace_database_game, upgrade_database, zip_pgns,
+    append_database_game_to, back_up_database, compose_collection, copy_games, export_pgn,
+    import_pgn, import_pgn_for_task, replace_database_game, upgrade_database, zip_pgns,
 };
 
 struct Directory(PathBuf);
@@ -558,7 +558,6 @@ fn append_database_game_keeps_both_versions_and_indexes_the_new_line() {
     assert_eq!(read(&path).unwrap(), [first, second]);
 
     let mut current = Database::open(&path).unwrap();
-    assert_eq!(current.file_identity().unwrap(), added.file_identity);
     assert_eq!(matches(&mut current).total, 1);
     assert_eq!(matches(&mut current).rows[0].number, 2);
     assert_eq!(matches(&mut previous).total, 0);
@@ -695,10 +694,9 @@ fn a_collection_is_written_again_when_its_old_bytes_must_go_or_stay() {
     // A second name of the file keeps its games.
     let copy = directory.0.join("copy");
     fs::hard_link(&path, &copy).unwrap();
-    let added = append_database_game(&path, &games[2]).unwrap();
+    append_database_game(&path, &games[2]).unwrap();
     assert_eq!(read(&path).unwrap(), games);
-    assert_ne!(added.file_identity, first);
-    assert_eq!(identity(), added.file_identity);
+    assert_ne!(identity(), first);
     assert_eq!(read(&copy).unwrap(), games[..2]);
 
     // The first long game is written twice, which leaves too many superseded bytes.
@@ -830,6 +828,7 @@ fn a_game_is_replaced_only_in_the_database_that_it_came_from() {
             PgnWriteConflict::from_io_error(&replace(&games[3]).unwrap_err()),
             Some(PgnWriteConflict::OtherDatabase)
         );
+        assert!(append_database_game_to(&path, opened, &games[3]).is_err());
         assert!(fs::read(&path).unwrap() == before);
     }
 
@@ -868,7 +867,7 @@ fn a_database_keeps_its_id_and_every_new_one_gets_its_own() {
         .unwrap();
     let file = Database::open(&path).unwrap().file_identity().unwrap();
     let key = GameKey(&[("Site", |site| Some(site.into()))]);
-    let added = batch.add_new_to_database(&path, Some(file), key, |_| Ok(()));
+    let added = batch.add_new_to_database(&path, Some(first), key, |_| Ok(()));
     assert_eq!(added.unwrap().added, 1);
     assert_eq!(id(&path).unwrap(), first);
     // With a second name the file is written again.
@@ -902,6 +901,64 @@ fn a_database_keeps_its_id_and_every_new_one_gets_its_own() {
     for (place, id) in ids.iter().enumerate() {
         assert!(!ids[..place].contains(id), "{ids:?}");
     }
+}
+
+#[test]
+fn a_batch_goes_only_into_the_database_that_it_is_meant_for() {
+    let directory = Directory::new("batch-elsewhere").unwrap();
+    let path = directory.0.join("games");
+    let other = directory.0.join("other");
+    let games: Vec<_> = (0..3).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    store(&other, &games[1..]).unwrap();
+    let meant = id(&path).unwrap();
+    let add = |site: &str| {
+        let mut batch = PgnBatch::new().unwrap();
+        batch
+            .push(&format!(
+                "[Site \"{site}\"]\n[Result \"1-0\"]\n\n1. e4 1-0\n"
+            ))
+            .unwrap();
+        let key = GameKey(&[("Site", |site| Some(site.into()))]);
+        let added = batch.add_new_to_database(&path, Some(meant), key, |_| Ok(()));
+        added.map(|report| report.added)
+    };
+
+    // A save writes a new file because this one has a second name, which keeps an older copy.
+    let copy = directory.0.join("copy");
+    fs::hard_link(&path, &copy).unwrap();
+    append_database_game(&path, &games[1]).unwrap();
+    assert_eq!(add("a").unwrap(), 1);
+    assert_eq!(Database::open(&path).unwrap().game_count(), 3);
+    fs::rename(&copy, &path).unwrap();
+    assert_eq!(add("a").unwrap(), 1);
+    assert_eq!(Database::open(&path).unwrap().game_count(), 2);
+
+    // Another database copied over the file keeps the number that the system gave the file.
+    fs::copy(&other, &path).unwrap();
+    assert!(add("b").is_err());
+    assert_eq!(read(&path).unwrap(), games[1..]);
+}
+
+#[cfg(unix)]
+#[test]
+fn games_that_went_into_a_replaced_file_do_not_count_as_saved() {
+    let directory = Directory::new("replaced-meanwhile").unwrap();
+    let path = directory.0.join("games");
+    let other = directory.0.join("other");
+    let games: Vec<_> = (0..3).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    store(&other, &games[1..]).unwrap();
+    let mut batch = PgnBatch::new().unwrap();
+    batch
+        .push("[Site \"a\"]\n[Result \"1-0\"]\n\n1. e4 1-0\n")
+        .unwrap();
+    let key = GameKey(&[("Site", |site| Some(site.into()))]);
+    let replace = |_: &mut Database| fs::rename(&other, &path);
+    let meant = id(&path).unwrap();
+    let added = batch.add_new_to_database(&path, Some(meant), key, replace);
+    assert_eq!(read(&path).unwrap(), games[1..]);
+    assert!(added.is_err());
 }
 
 #[test]
@@ -2355,6 +2412,24 @@ fn create_in_every_way(
     ])
 }
 
+/// Most network folders answer like this.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_database_is_written_again_where_two_files_cannot_be_exchanged() {
+    let directory = Directory::new("no-exchange").unwrap();
+    let path = directory.0.join("games");
+    let games: Vec<_> = (0..2).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    // With a second name the file is replaced and not changed in place.
+    fs::hard_link(&path, directory.0.join("second name")).unwrap();
+    refusing(&[(libc::SYS_renameat2, libc::EINVAL)], || {
+        append_database_game(&path, &games[1])
+    })
+    .unwrap();
+    assert_eq!(read(&path).unwrap(), games);
+    assert_eq!(directory.0.read_dir().unwrap().count(), 2);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_database_is_created_where_hard_links_are_refused() {
@@ -2459,6 +2534,28 @@ fn nothing_is_created_where_an_existing_file_could_be_replaced() {
     let created = refusing(&calls, || store(&path, &[]));
     assert_eq!(created.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(directory.0.read_dir().unwrap().count(), 0);
+}
+
+/// Some network folders can only write, rename and remove files.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pgn_file_is_saved_without_links_locks_and_a_rename_that_keeps_files() {
+    let directory = Directory::new("plain-folder").unwrap();
+    let path = directory.0.join("games.pgn");
+    let calls = [
+        NO_HARD_LINKS,
+        (libc::SYS_renameat2, libc::EINVAL),
+        (libc::SYS_flock, libc::EOPNOTSUPP),
+    ];
+    // The first save creates the file.
+    for games in 1..=3 {
+        let mut batch = PgnBatch::new().unwrap();
+        batch.push("[Result \"1-0\"]\n\n1. e4 1-0\n").unwrap();
+        refusing(&calls, || batch.append_to(&path, None)).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.matches("1. e4").count(), games);
+    }
+    assert_eq!(directory.0.read_dir().unwrap().count(), 1);
 }
 
 #[test]

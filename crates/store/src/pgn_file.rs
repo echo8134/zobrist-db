@@ -11,8 +11,9 @@ use zobrist_core::pgn::{self, Entry};
 
 use std::sync::Arc;
 
+use crate::compose::take_place;
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::{PendingWrite, StagingDirectory};
+use crate::{PendingWrite, StagingDirectory, publish_new};
 
 /// A PGN change refused before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -830,7 +831,7 @@ pub(super) struct Staged {
     destination: PathBuf,
     /// The version of the destination that this one was made from. `None` if there was no file.
     replaces: Option<String>,
-    _directory: Arc<StagingDirectory>,
+    directory: Arc<StagingDirectory>,
 }
 
 impl Staged {
@@ -885,7 +886,7 @@ impl Staged {
                 path,
                 destination: destination.to_owned(),
                 replaces: None,
-                _directory: directory,
+                directory,
             })
         })
     }
@@ -893,32 +894,73 @@ impl Staged {
     /// Refuses when the destination is no longer the file that this version was made from, so a
     /// change that another program made in the meantime stays.
     pub(super) fn publish(mut self) -> io::Result<()> {
-        let destination = self.destination.clone();
         let replaces = self.replaces.take();
-        self.publish_if(|| {
-            let current = match File::open(&destination) {
-                Ok(mut file) => Some(content_version(&destination, &mut file)?),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error),
-            };
-            if current == replaces {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "The file changed while it was being saved. Try again.",
-                ))
-            }
-        })
+        let check = |destination: &Path, file: Option<&mut File>| {
+            let version = file.map(|file| content_version(destination, file));
+            Ok(version.transpose()? == replaces)
+        };
+        let changed = || io::Error::other("The file changed while it was being saved. Try again.");
+        self.publish_if(check, changed)
     }
 
+    /// The check reads the file at the destination, if there is one, and returns whether it may be
+    /// replaced. What another program saves there after that stays as well.
     pub(super) fn publish_if(
         self,
-        check_destination: impl FnOnce() -> io::Result<()>,
+        check: impl FnOnce(&Path, Option<&mut File>) -> io::Result<bool>,
+        changed: impl Fn() -> io::Error,
     ) -> io::Result<()> {
         drop(self.file);
-        check_destination()?;
+        let mut old = match open(&self.destination) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            opened => Some(opened?),
+        };
+        let original = old.as_ref().map(File::metadata).transpose()?;
+        #[cfg(unix)]
+        if let (Some(old), Some(original)) = (&old, &original)
+            && !is_alone(old, original, &self.destination)
+        {
+            return Err(changed());
+        }
+        if !check(&self.destination, old.as_mut())? {
+            return Err(changed());
+        }
         self.write.begin_publication()?;
-        fs::rename(self.path, self.destination)
+        let published = if let Some(original) = original {
+            take_place(&self.directory, &self.path, &self.destination, &original)?
+        } else {
+            match publish_new(&self.path, &self.destination) {
+                Ok(()) => Some(true),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some(false),
+                // Some drives have neither hard links nor a rename that keeps an existing file.
+                Err(_) if !self.destination.try_exists()? => None,
+                Err(error) => return Err(error),
+            }
+        };
+        match published {
+            Some(true) => Ok(()),
+            Some(false) => Err(changed()),
+            None => {
+                // Network folders can refuse to replace an open file.
+                drop(old);
+                fs::rename(self.path, self.destination)
+            }
+        }
+    }
+}
+
+/// Keeps other saves away from the open file at the destination until it is closed. Otherwise two of
+/// them could each take the other's file for a newer one. Returns whether this is the only save.
+#[cfg(unix)]
+fn is_alone(old: &File, original: &fs::Metadata, destination: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match old.try_lock() {
+        // Another save can have replaced the file before it was locked here.
+        Ok(()) => fs::metadata(destination)
+            .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino())),
+        Err(fs::TryLockError::WouldBlock) => false,
+        // Some network folders have no locks.
+        Err(fs::TryLockError::Error(_)) => true,
     }
 }
 
@@ -928,4 +970,35 @@ pub(crate) fn failed_write() -> io::Error {
 
 fn refusal(reason: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
+        let root = StagingDirectory::beside(&std::env::temp_dir().join("gap.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let save = |theirs: Option<&str>| {
+            let mut staged = Staged::beside(&path, None)?;
+            staged.file.write_all(b"ours")?;
+            let check = |path: &Path, _: Option<&mut File>| {
+                theirs.map_or(Ok(()), |theirs| fs::write(path, theirs))?;
+                Ok(true)
+            };
+            staged.publish_if(check, || io::Error::other("changed"))
+        };
+        // First there is no file, then there is one.
+        for theirs in ["theirs", "theirs and more"] {
+            assert!(save(Some(theirs)).is_err());
+            assert_eq!(fs::read(&path)?, theirs.as_bytes());
+        }
+        save(None)?;
+        assert_eq!(fs::read(&path)?, b"ours");
+        fs::remove_file(&path)?;
+        save(None)?;
+        assert_eq!(fs::read(&path)?, b"ours");
+        Ok(())
+    }
 }

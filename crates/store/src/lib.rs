@@ -141,7 +141,7 @@ pub use pgn_history::{
 };
 
 pub use compose::{
-    AddedGames, GameKey, StoredGame, append_database_game, append_database_game_excluding,
+    AddedGames, GameKey, StoredGame, append_database_game, append_database_game_to,
     back_up_database, compose_collection, copy_games, replace_database_game,
 };
 pub use preparation::{
@@ -628,6 +628,28 @@ impl StagingDirectory {
                 fs::remove_dir_all(entry.path()).ok();
             }
         }
+    }
+
+    /// Whether other programs may remove the folder once this one has stopped. They look for the
+    /// lock by its name. Without support for locks there is none, and they leave the folder alone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn set_disposable(&self, disposable: bool) -> io::Result<()> {
+        let [lock, kept] = ["lock", "kept-lock"].map(|name| self.0.join(name));
+        let renamed = if disposable {
+            fs::rename(kept, lock)
+        } else {
+            fs::rename(lock, kept)
+        };
+        match renamed {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            renamed => renamed,
+        }
+    }
+
+    /// Leaves the folder in its place for good.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn keep(&self) {
+        self.1.call_once(|| {});
     }
 
     fn remove(&self) {
