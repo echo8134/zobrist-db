@@ -73,8 +73,9 @@ struct Directory(PathBuf, Child);
 impl Directory {
     fn new(test: &str) -> Result<Self> {
         let name = format!("zobrist-crash-{}-{}", test.replace('/', "-"), process::id());
-        // The files of the large tests would fill a temporary folder that lies in memory.
-        let parent = if test.ends_with("large") {
+        // The files of the large tests would fill a temporary folder that lies in memory. What a
+        // saving program only prepares must not be a part of its recording.
+        let parent = if test.ends_with("large") || test.starts_with("earlier") {
             PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         } else {
             env::temp_dir()
@@ -363,6 +364,20 @@ tests! {
         upgrade_large "upgrade/large"
         pgn_add_large "pgn-add/large"
         pgn_replace_large "pgn-replace/large"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    crashes::interrupt {
+        interrupted_create "interrupted/create"
+        interrupted_upgrade "interrupted/upgrade"
+        interrupted_replace "interrupted/replace"
+        interrupted_import "interrupted/import"
+        interrupted_import_again "interrupted/import-again"
+        interrupted_copy_games_again "interrupted/copy-games-again"
+        interrupted_added_again "interrupted/added-again"
+        interrupted_rewritten_again "interrupted/rewritten-again"
+        interrupted_pgn_add "interrupted/pgn-add"
+        interrupted_pgn_replace_again "interrupted/pgn-replace-again"
+        interrupted_pgn_restore_again "interrupted/pgn-restore-again"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     refused::refuse_folder_sync {

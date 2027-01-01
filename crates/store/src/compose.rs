@@ -208,6 +208,9 @@ impl Addition {
         task: &PendingWrite,
         exchange: impl Fn(&Database) -> io::Result<Option<Exchange>>,
     ) -> io::Result<Self> {
+        // The file is written in its own folder, so a link to it stays one.
+        let linked = path.is_symlink().then(|| path.canonicalize()).transpose()?;
+        let path = linked.as_deref().unwrap_or(path);
         let mut alone = open_alone(path)?;
         if let Some(target) = &alone
             // Another append can have replaced the file before this one could lock it.
@@ -246,6 +249,12 @@ impl Addition {
             }
         };
         let Some(unused) = unused else {
+            // The save that gave this file its name can have ended before the disk knew the name.
+            match Folder::of(path) {
+                // Only somebody who may open the folder can make up for that.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                folder => folder?.sync()?,
+            }
             // A save that writes a new file does this when it makes its own folder.
             StagingDirectory::sweep(path);
             let end = earlier.end()?;
@@ -272,6 +281,17 @@ impl Addition {
             replacement: Some(replacement),
             unpublished: Unpublished(None),
         })
+    }
+
+    /// Ends without a new game. The save that added the earlier ones can have been stopped before
+    /// the disk had them. In the same file the start has made up for that, and otherwise the new
+    /// file does.
+    fn finish_without_games(self, task: &PendingWrite) -> io::Result<()> {
+        if self.replacement.is_none() {
+            return Ok(());
+        }
+        let sync_error = self.finish(task, 0, |_| false, |_| Ok(()))?;
+        sync_error.map_or(Ok(()), Err)
     }
 
     /// Publishes the new games once they and the earlier ones have been read back. A game that
@@ -583,7 +603,7 @@ const TAGS_BETWEEN_CHECKS: u64 = 1024;
 
 /// Adds games of other collections or files to an existing collection in one write, behind the
 /// games that it has. A game is skipped if the collection already holds it with the same tags,
-/// moves and comments. Without a new game the file stays unchanged.
+/// moves and comments. Without a new game the collection stays as it is.
 pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Result<AddedGames> {
     let mut addition = Addition::to(&std::path::absolute(target)?, None, task)?;
     let mut added = Vec::new();
@@ -610,6 +630,7 @@ pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Res
         left_out: 0,
     };
     if added.is_empty() {
+        addition.finish_without_games(task)?;
         return Ok(report);
     }
     let mut added = added.into_iter();
@@ -668,7 +689,7 @@ impl PgnBatch {
     /// key, and left out when it cannot be read completely.
     /// The target must hold the `expected` database, in whatever file, or be absent for a new one.
     /// The owner records the complete collection before its file shows the new games. Without
-    /// a new game nothing is published and the file stays unchanged.
+    /// a new game it records nothing and the collection stays as it is.
     pub fn add_new_to_database(
         mut self,
         target: &Path,
@@ -738,6 +759,9 @@ impl PgnBatch {
         })?;
         report.added = added.len() as u64;
         if added.is_empty() {
+            if let Target::Existing(addition) = target {
+                addition.finish_without_games(&task)?;
+            }
             return Ok(report);
         }
         match target {
