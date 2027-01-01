@@ -1,0 +1,81 @@
+# Independent database checker
+
+The checker reads games in two ways. A small program built with the library
+reports what its public API sees. A separate Rust program reads the original
+PGN with `pgn-reader`, plays the moves with `shakmaty`, and decodes the database
+itself. It shares no chess, PGN or storage code with the library.
+
+## Compare two revisions
+
+Run from a clean checkout on 64-bit Linux with Python 3.12 or later, Rust,
+Git, tar, curl, zstd and strace. Set `data` to a directory for the three
+[public Lichess files](https://database.lichess.org/) and `scratch` to a
+directory for temporary builds. The first command downloads missing files,
+checks their SHA-256 digests and fetches the locked Rust dependencies.
+
+```sh
+candidate=$(git rev-parse HEAD)
+base=$(git rev-parse origin/main)
+python3 -B tools/second-checker/inputs.py --data "$data" "$candidate" "$base"
+tools/second-checker/check "$candidate" --against "$base" --data "$data" --out "$scratch"
+```
+
+The two commits must differ. A PR that only changes tests or the checker can
+still compare identical library sources. Each build has its own source tree
+and Cargo target. Each revision must read the other's games, indexes, save
+history and search results on 15 databases. Omit `--against` for a standalone
+check without these cross-reads. The nine library damage tests come from
+the base in a comparison and from the checked commit in a standalone run.
+
+The checker recognises both version 6 layouts. When a writer adds recovery
+records, the checker verifies the header copies and tears an append header
+to test recovery. A writer must keep the recovery records if the base writes
+them. A new version or unknown trailer fails the run. Update the independent
+decoder and its examples alongside any layout change.
+
+## What the numbers mean
+
+The ordinary run samples standard games from January 2013, Chess960 games
+from January 2015 and broadcasts from March 2024. It adds made-up games,
+checks every stored move, variation, comment, symbol, tag and starting
+position, and compares searches before and after edits, backups and upgrades.
+Game counts include repeated checks after saves, 100,000 distinct empty
+games for paging and 400 file publications. Each search counts an answer
+or page. Faults count injected errors, interrupted saves, damaged bytes and
+checks that the runner rejects invalid inputs. Linux system call traces
+cannot establish how a particular drive behaves in a power cut.
+
+Add `--full` to read all 157,255 valid games in the three files, check the
+17 invalid Chess960 starts and exercise the 50,000-ply and 256 MiB parser
+limits. The weekly run uses this option.
+
+## Prove the checker catches faults
+
+GitHub compares each PR that touches the crates, this tool or its workflow
+with its base on main. Changes to the checker or workflow also run the
+planted faults against the PR base. The weekly run uses main. A manual run
+takes two commits and plants faults in the supplied baseline.
+
+To repeat the proof locally, choose an empty results directory and run
+the following after fetching the inputs for the base.
+
+```sh
+cd tools/second-checker
+for group in 1 2 3 4 5 6
+do
+    python3 -B mutations.py --control "$base" --group "$group" \
+        --data "$data" --out "$results" || exit 1
+done
+python3 -B mutations.py --control "$base" --complete --out "$results"
+```
+
+Each group runs its checks on the unmodified source first. It then builds
+a fresh copy for each fault in `faults.py`. A build failure, an edit that
+doesn't apply exactly once or a surviving fault fails the job. The last
+step requires all 108 discrepancies from the same checker and control
+commits. They are counted separately from the ordinary run.
+
+When the library changes, update any obsolete source fragments in
+`faults.py` to cause the same mistake in the new code. Keep the fault
+number and rerun its group on the new base. The checker never falls back
+to an older library when an edit stops working.

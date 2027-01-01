@@ -1,0 +1,8 @@
+[Event "Replacement"]
+[White "Ada"]
+[WhiteElo "2400"]
+[BlackElo "2000"]
+[Date "2023.??.??"]
+[NewTag "New text"]
+
+1. c4 e5 (1... c5 {New clue}) 2. Nc3 0-1
