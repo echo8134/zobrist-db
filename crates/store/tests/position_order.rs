@@ -1,7 +1,7 @@
 //! The games with a position in the order of any column, compared with one sort of all of them.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::Write;
 use std::num::NonZeroUsize;
@@ -16,6 +16,13 @@ use zobrist_store::{
     ComparisonGame, Database, DatabaseWriter, GameColumn, GameOrder, GameQuery, OpenError,
     PgnGameRow, PositionComparison, PositionQuery, append_database_game, import_pgn,
 };
+
+#[path = "shared/positions.rs"]
+mod positions;
+#[path = "shared/rows.rs"]
+mod rows;
+
+use positions::{Occurrence, compare, identities, occurrences};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -210,27 +217,38 @@ fn orders() -> impl Iterator<Item = GameOrder> {
         .flat_map(|column| [false, true].map(|descending| GameOrder { column, descending }))
 }
 
-/// All pages in the original order as the search without an order gives them.
-fn in_original_order(sources: &[Database], query: &PositionQuery) -> Result<PositionComparison> {
-    let mut all = PositionComparison::default();
-    for number in 1.. {
-        let found = Database::compare_position_by_source(
-            sources,
-            &query.target,
-            query.source,
-            query.san.as_deref(),
-            page(number),
-            |source| query.years.get(source)?.as_ref(),
-        )?;
-        all.moves = found.moves;
-        all.total = found.total;
-        if found.rows.is_empty() {
-            break;
+/// The games of some collections by the positions that they reach.
+struct Collections {
+    found: Vec<HashMap<ChessPosition, Vec<Occurrence>>>,
+    identities: Vec<Vec<Option<usize>>>,
+}
+
+impl Collections {
+    fn new(collections: &[Vec<Game>]) -> Self {
+        Self {
+            found: collections.iter().map(|games| occurrences(games)).collect(),
+            identities: identities(collections),
         }
-        all.rows.extend(found.rows);
     }
-    assert_eq!(all.rows.len(), all.total);
-    Ok(all)
+
+    /// The games of all pages in their original order, as far as this admits them.
+    fn in_original_order(
+        &self,
+        query: &PositionQuery,
+        admits: impl Fn(&PgnGameRow) -> bool,
+    ) -> PositionComparison {
+        let found = self.found.iter().enumerate().map(|(source, found)| {
+            let years = query.years.get(source).and_then(Option::as_ref);
+            let in_years = |game: &&Occurrence| {
+                years.is_none_or(|years| game.year.is_some_and(|year| years.contains(&year)))
+            };
+            let games = found.get(&query.target).into_iter().flatten();
+            let games = games.filter(in_years).filter(|game| admits(&game.row));
+            games.collect::<Vec<_>>()
+        });
+        let found: Vec<_> = found.collect();
+        compare(&found, &self.identities, query.source, query.san.as_deref())
+    }
 }
 
 /// Asks for every page and compares it with its part of the sorted games.
@@ -267,9 +285,12 @@ fn every_page_is_a_part_of_one_sort_of_all_matching_games() {
     let mut third = games[2350..2700].iter().rev().cloned().collect::<Vec<_>>();
     third.extend_from_slice(&games[2380..2400]);
     let paths = ["first", "second", "third"].map(|name| directory.0.join(name));
-    for (path, games) in paths.iter().zip([&games, &second, &third]) {
+    let collections = [games, second, third];
+    for (path, games) in paths.iter().zip(&collections) {
         store(path, games).unwrap();
     }
+    let first = Collections::new(&collections[..1]);
+    let collections = Collections::new(&collections);
     let indexed = paths.each_ref().map(|path| Database::open(path).unwrap());
     let plain = paths.each_ref().map(|path| without_index(path).unwrap());
     let mixed = [indexed[0].clone(), plain[1].clone(), indexed[2].clone()];
@@ -311,15 +332,14 @@ fn every_page_is_a_part_of_one_sort_of_all_matching_games() {
     ];
     for query in &queries {
         let alone = query.source.is_none();
-        let expected = in_original_order(&plain, query).unwrap();
-        let expected_alone = in_original_order(
-            &plain[..1],
+        let expected = collections.in_original_order(query, |_| true);
+        let expected_alone = first.in_original_order(
             &PositionQuery {
                 source: None,
                 ..query.clone()
             },
+            |_| true,
         );
-        let expected_alone = expected_alone.unwrap();
         for order in orders() {
             let query = PositionQuery {
                 order,
@@ -358,8 +378,10 @@ fn full_dates_and_ratings_limit_every_order() {
     let directory = Directory::new("limits").unwrap();
     let games: Vec<_> = (0..700).map(|index| varied_game(index).unwrap()).collect();
     let paths = ["first", "second"].map(|name| directory.0.join(name));
-    store(&paths[0], &games[..500]).unwrap();
-    store(&paths[1], &games[300..]).unwrap();
+    let collections = [games[..500].to_vec(), games[300..].to_vec()];
+    for (path, games) in paths.iter().zip(&collections) {
+        store(path, games).unwrap();
+    }
     let sources = paths.each_ref().map(|path| Database::open(path).unwrap());
     let plain = paths.each_ref().map(|path| without_index(path).unwrap());
     let target = after("e4").unwrap();
@@ -369,31 +391,19 @@ fn full_dates_and_ratings_limit_every_order() {
         minimum_rating: Some(2000),
         ..PositionQuery::default()
     };
-    let admits = |game: &ComparisonGame| {
-        let elo = game.row.white_elo.as_deref().unwrap().parse::<u16>();
+    let admits = |row: &PgnGameRow| {
+        let elo = row.white_elo.as_deref().unwrap().parse::<u16>();
         let dates = ["1998-05-18", "1998.05.18", "2003.11.01", "2003-11-01"];
-        dates.contains(&game.row.date.as_str()) && elo.unwrap() >= 2000
+        dates.contains(&row.date.as_str()) && elo.unwrap() >= 2000
     };
-    // Copies have the same tags, so the limits leave out all of them or none.
-    let unlimited = PositionQuery {
-        target: target.clone(),
-        ..PositionQuery::default()
-    };
-    let limited = |count: usize| {
-        let mut all = in_original_order(&plain[..count], &unlimited).unwrap();
-        all.rows.retain(admits);
-        all.total = all.rows.len();
-        all
-    };
+    let limited =
+        |count: usize| Collections::new(&collections[..count]).in_original_order(&query, admits);
+    let (expected, together) = (limited(1), limited(2));
     let alone = sources[0]
         .compare_position_with_limits(&target, page(1), query.dates.clone(), Some(2000))
         .unwrap();
-    let expected = PositionComparison {
-        moves: alone.moves,
-        ..limited(1)
-    };
     assert_eq!(alone.total, expected.total);
-    let mut together = limited(2);
+    assert_eq!(alone.moves, expected.moves);
     assert!(together.total > expected.total);
     assert!(together.rows.iter().any(|game| game.origins.len() == 2));
     for order in orders() {
@@ -403,19 +413,9 @@ fn full_dates_and_ratings_limit_every_order() {
         };
         assert_pages(&sources[..1], &query, &expected).unwrap();
         assert_pages(&plain[..1], &query, &expected).unwrap();
-        together.moves = Database::position_games(&plain, &query, page(1))
-            .unwrap()
-            .moves;
-        let counted = together.moves.iter().flat_map(|row| &row.cells[..1]);
-        let counted = counted.flatten().map(|cell| cell.games).sum::<usize>();
-        assert_eq!(counted + ends_here(&expected), expected.total);
         assert_pages(&sources, &query, &together).unwrap();
+        assert_pages(&plain, &query, &together).unwrap();
     }
-}
-
-/// How many of these games end with the position.
-fn ends_here(found: &PositionComparison) -> usize {
-    found.rows.iter().filter(|game| game.san.is_none()).count()
 }
 
 #[test]
@@ -669,10 +669,7 @@ fn a_game_list_can_be_ordered_by_both_players() {
                 descending,
                 ..GameQuery::default()
             };
-            let mut expected: Vec<_> = (1..)
-                .zip(&games)
-                .map(|(n, g)| PgnGameRow::new(n, g))
-                .collect();
+            let mut expected = rows::of(&games);
             expected.sort_by(|a, b| by_column(order, a, b));
             assert_eq!(database.query(&query, None).unwrap().rows, expected);
             for (number, expected) in (1..).zip(expected.chunks(PAGE)) {
