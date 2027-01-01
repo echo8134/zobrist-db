@@ -16,8 +16,8 @@ use crate::storage::{BLOCK, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES}
 use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
-    Condition, Database, DatabaseId, DatabaseWriter, Name, OpenError, PendingWrite, PgnBatch,
-    PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
+    Condition, Database, DatabaseId, DatabaseWriter, Folder, Name, OpenError, PendingWrite,
+    PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
 };
 
 impl Database {
@@ -133,7 +133,7 @@ struct Addition {
 
 /// The unfinished file, and what the file that it replaces must still look like then.
 pub(super) struct Replacement {
-    parent: File,
+    folder: Folder,
     staging: Arc<StagingDirectory>,
     pub source: File,
     original: fs::Metadata,
@@ -147,10 +147,10 @@ impl Replacement {
         (source, original): (File, fs::Metadata),
         task: &PendingWrite,
     ) -> io::Result<(Self, File)> {
-        let parent = crate::open_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let folder = Folder::of(path)?;
         let (staging, file) = stage(path, task)?;
         let replacement = Self {
-            parent,
+            folder,
             staging,
             source,
             original,
@@ -175,7 +175,7 @@ impl Replacement {
         remember(&mut written)?;
         drop(written);
         publish_replacement(path, &self.staging, &prepared, &self.source, &self.original)?;
-        Ok(self.parent.sync_all().err())
+        Ok(self.folder.sync().err())
     }
 }
 
@@ -748,14 +748,13 @@ impl PgnBatch {
                 sync_error.map_or(Ok(report), Err)
             }
             Target::New(mut writer) => {
-                let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-                let parent = crate::open_directory(parent)?;
+                let folder = Folder::of(&path)?;
                 let prepared = writer.complete(&task)?;
                 task.begin_publication()?;
                 remember(&mut Database::open(&prepared).map_err(io::Error::other)?)?;
                 publish_new(&prepared, &path)?;
                 drop(writer);
-                parent.sync_all()?;
+                folder.sync()?;
                 Ok(report)
             }
         }
@@ -1048,11 +1047,11 @@ fn copy_verified(
     copy.source.file.sync_all()?;
     let games = copy.game_count();
     drop(copy);
-    let parent = crate::open_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let folder = Folder::of(&target)?;
     task.begin_publication()?;
     publish_new(&staging.file(&target)?, &target)?;
     drop(staging);
-    parent.sync_all()?;
+    folder.sync()?;
     Ok(games)
 }
 

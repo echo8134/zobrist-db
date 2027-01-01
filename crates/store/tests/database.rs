@@ -3691,28 +3691,40 @@ fn a_backup_clears_a_removed_tag_across_block_boundaries() -> Result<(), Box<dyn
     Ok(())
 }
 
-/// Fail the first system call of this kind *after* verifying and flushing the
-/// games. The callback runs immediately before the final publication step.
+/// Adds a downloaded game to the database at this path, or to a new one. Refuses a call as soon as
+/// only the step is left that makes the game visible. Returns also what the file held until then.
 #[cfg(target_os = "linux")]
-fn publication_error(path: &Path, call: i64) -> io::Result<Vec<u8>> {
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                let db = Database::open(path).map_err(io::Error::other)?;
-                let mut download = PgnBatch::new()?;
-                download.push("[Site \"new\"]\n\n1. e4 1-0\n")?;
-                let key = GameKey(&[("Site", |s| Some(s.into()))]);
-                let mut before = None;
-                let result = download.add_new_to_database(path, Some(db.id()), key, |_| {
-                    before = Some(fs::read(path)?);
-                    refuse_on_this_thread(&[(call, libc::EIO, Vec::new())])
-                });
-                assert!(result.is_err_and(|e| e.raw_os_error() == Some(libc::EIO)));
-                before.ok_or_else(|| io::Error::other("publication callback did not run"))
-            })
-            .join()
-            .map_err(|_| io::Error::other("publication test panicked"))?
-    })
+fn refusing_last_step(
+    path: &Path,
+    call: i64,
+    error: i32,
+) -> io::Result<(io::Result<AddedGames>, Vec<u8>)> {
+    let database = path.try_exists()?.then(|| Database::open(path));
+    let database = database.transpose().map_err(io::Error::other)?;
+    let id = database.map(|database| database.id());
+    let mut download = PgnBatch::new()?;
+    download.push("[Site \"new\"]\n\n1. e4 1-0\n")?;
+    let key = GameKey(&[("Site", |site| Some(site.into()))]);
+    let mut before = Vec::new();
+    let add = || {
+        download.add_new_to_database(path, id, key, |_| {
+            if id.is_some() {
+                before = fs::read(path)?;
+            }
+            refuse_on_this_thread(&[(call, error, Vec::new())])
+        })
+    };
+    // The refusal holds until this thread ends.
+    let added = std::thread::scope(|scope| scope.spawn(add).join());
+    let added = added.map_err(|_| io::Error::other("the download panicked"))?;
+    Ok((added, before))
+}
+
+/// An empty database that has to be replaced, because it has a second name.
+#[cfg(target_os = "linux")]
+fn with_a_second_name(path: &Path) -> io::Result<()> {
+    store(path, &[])?;
+    fs::hard_link(path, path.with_extension("second"))
 }
 
 #[cfg(target_os = "linux")]
@@ -3720,11 +3732,31 @@ fn publication_error(path: &Path, call: i64) -> io::Result<Vec<u8>> {
 fn replacing_a_file_reports_a_failed_directory_sync() -> io::Result<()> {
     let directory = Directory::new("directory-sync")?;
     let path = directory.0.join("games");
-    store(&path, &[])?;
-    // Two links force a replacement. Only the directory remains to be flushed.
-    fs::hard_link(&path, directory.0.join("other"))?;
-    publication_error(&path, libc::SYS_fsync)?;
+    with_a_second_name(&path)?;
+    // All other files are flushed before the last step.
+    let (added, _) = refusing_last_step(&path, libc::SYS_fsync, libc::EIO)?;
+    assert_eq!(added.unwrap_err().raw_os_error(), Some(libc::EIO));
     assert_eq!(read(&path).unwrap().len(), 1);
+    Ok(())
+}
+
+/// Some network folders answer like this, and the game is saved all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_game_is_saved_in_a_folder_that_cannot_be_synced() -> io::Result<()> {
+    let directory = Directory::new("no-directory-sync")?;
+    for error in [libc::EINVAL, libc::EOPNOTSUPP] {
+        let [new, replaced] = ["new", "replaced"].map(|name| {
+            let name = format!("{name}-{error}");
+            directory.0.join(name)
+        });
+        with_a_second_name(&replaced)?;
+        for path in [new, replaced] {
+            let (added, _) = refusing_last_step(&path, libc::SYS_fsync, error)?;
+            assert_eq!(added?.added, 1);
+            assert_eq!(read(&path).unwrap().len(), 1);
+        }
+    }
     Ok(())
 }
 
@@ -3735,7 +3767,8 @@ fn a_header_write_error_must_not_truncate_the_just_written_state() -> io::Result
     let path = directory.0.join("games");
     store(&path, &[])?;
     let first = fs::metadata(&path)?.len();
-    let prepared = publication_error(&path, libc::SYS_pwrite64)?;
+    let (added, prepared) = refusing_last_step(&path, libc::SYS_pwrite64, libc::EIO)?;
+    assert_eq!(added.unwrap_err().raw_os_error(), Some(libc::EIO));
     assert!(prepared.len() as u64 > first);
     // The system can report an error even if the new header reached the
     // disk. Either possible header needs all the data it might name.
