@@ -54,55 +54,9 @@ impl<'a> Bytes<'a> {
         out
     }
 
-    // Count pseudo-legal destinations in square order. King safety is tested
-    // only after decoding the ordinal, when UCI resolves it to a legal move.
     fn play(&mut self, line: &mut Cursor) -> Option<Move> {
-        let board = line.pos.board();
-        let side = line.pos.turn();
-        let own = board.by_color(side);
         let mut code = usize::from(self.byte());
-        let mut choices = Vec::new();
-        for from in own {
-            let role = board.role_at(from).unwrap();
-            let mut targets = board.attacks_from(from) & !own;
-            if role == Role::King {
-                targets |= line.pos.castles().castling_rights() & own;
-            } else if role == Role::Pawn {
-                let mut captures = board.by_color(!side);
-                if let Some(ep) = line.pos.maybe_ep_square() {
-                    captures.add(ep);
-                }
-                targets &= captures;
-                let step = side.fold_wb(8, -8);
-                let one = from.offset(step).unwrap();
-                if board.piece_at(one).is_none() {
-                    targets.add(one);
-                    if side.relative_rank(from.rank()) == Rank::Second {
-                        let two = one.offset(step).unwrap();
-                        if board.piece_at(two).is_none() {
-                            targets.add(two);
-                        }
-                    }
-                }
-            }
-            for to in targets {
-                if role == Role::Pawn && side.relative_rank(to.rank()) == Rank::Eighth {
-                    for promotion in [Role::Knight, Role::Bishop, Role::Rook, Role::Queen] {
-                        choices.push(UciMove::Normal {
-                            from,
-                            to,
-                            promotion: Some(promotion),
-                        });
-                    }
-                } else {
-                    choices.push(UciMove::Normal {
-                        from,
-                        to,
-                        promotion: None,
-                    });
-                }
-            }
-        }
+        let choices = choices(&line.pos);
         if code == 255 {
             let extra = if choices.len() > 255 {
                 self.byte()
@@ -119,6 +73,57 @@ impl<'a> Bytes<'a> {
         line.play(Some(mv));
         Some(mv)
     }
+}
+
+// Count pseudo-legal destinations in square order. King safety is tested
+// only after decoding the ordinal, when UCI resolves it to a legal move.
+pub(super) fn choices(pos: &Chess) -> Vec<UciMove> {
+    let board = pos.board();
+    let side = pos.turn();
+    let own = board.by_color(side);
+    let mut choices = Vec::new();
+    for from in own {
+        let role = board.role_at(from).unwrap();
+        let mut targets = board.attacks_from(from) & !own;
+        if role == Role::King {
+            targets |= pos.castles().castling_rights() & own;
+        } else if role == Role::Pawn {
+            let mut captures = board.by_color(!side);
+            if let Some(ep) = pos.maybe_ep_square() {
+                captures.add(ep);
+            }
+            targets &= captures;
+            let step = side.fold_wb(8, -8);
+            let one = from.offset(step).unwrap();
+            if board.piece_at(one).is_none() {
+                targets.add(one);
+                if side.relative_rank(from.rank()) == Rank::Second {
+                    let two = one.offset(step).unwrap();
+                    if board.piece_at(two).is_none() {
+                        targets.add(two);
+                    }
+                }
+            }
+        }
+        for to in targets {
+            if role == Role::Pawn && side.relative_rank(to.rank()) == Rank::Eighth {
+                for promotion in [Role::Knight, Role::Bishop, Role::Rook, Role::Queen] {
+                    choices.push(UciMove::Normal {
+                        from,
+                        to,
+                        promotion: Some(promotion),
+                    });
+                }
+            } else {
+                choices.push(UciMove::Normal {
+                    from,
+                    to,
+                    promotion: None,
+                });
+            }
+        }
+    }
+    choices
 }
 
 fn moves(

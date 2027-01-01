@@ -32,10 +32,11 @@ defaults:
     shell: bash
 
 jobs:
-  compare:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 5
     outputs:
+      candidate: ${{ steps.plan.outputs.candidate }}
       prove: ${{ steps.plan.outputs.prove }}
       control: ${{ steps.plan.outputs.control }}
     steps:
@@ -63,6 +64,14 @@ jobs:
           echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
           echo "control=$control" >> "$GITHUB_OUTPUT"
           echo "prove=$prove" >> "$GITHUB_OUTPUT"
+
+  compare:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *checkout
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with: &rust
           cache: false
@@ -75,8 +84,8 @@ jobs:
         run: python3 -B -m unittest discover -s tools/second-checker
       - name: Check stored games and search answers
         env:
-          CANDIDATE: ${{ steps.plan.outputs.candidate }}
-          CONTROL: ${{ steps.plan.outputs.control }}
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          CONTROL: ${{ needs.plan.outputs.control }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends strace zstd
@@ -97,17 +106,17 @@ jobs:
           retention-days: 14
 
   mutations:
-    needs: compare
-    if: needs.compare.outputs.prove == 'true'
+    needs: plan
+    if: needs.plan.outputs.prove == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CONTROL: ${{ needs.compare.outputs.control }}
+      CONTROL: ${{ needs.plan.outputs.control }}
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 12
       matrix:
-        group: [1, 2, 3, 4, 5, 6]
+        group: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: *checkout
@@ -131,8 +140,8 @@ jobs:
           retention-days: 14
 
   complete:
-    if: always() && needs.compare.outputs.prove == 'true'
-    needs: [compare, mutations]
+    if: always() && needs.plan.outputs.prove == 'true'
+    needs: [plan, compare, mutations]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -150,7 +159,7 @@ jobs:
           path: ${{ runner.temp }}/results
       - name: Require every fault from this checker and control
         env:
-          CONTROL: ${{ needs.compare.outputs.control }}
+          CONTROL: ${{ needs.plan.outputs.control }}
         run: |
           python3 -B tools/second-checker/mutations.py --control "$CONTROL" \
             --complete --out "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"

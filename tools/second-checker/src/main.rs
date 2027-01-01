@@ -1,5 +1,6 @@
 //! An oracle with no dependency on either library crate. Only the probe links them.
 mod disk;
+mod generated;
 mod search;
 
 use pgn_reader::{Nag, Outcome, RawComment, RawTag, Reader, SanPlus, Skip, Visitor};
@@ -268,6 +269,9 @@ impl Visitor for Pgn {
 
 fn main() {
     let args: Vec<_> = env::args().collect();
+    if args[1] == "trees" {
+        return generated::trees(args[2].parse().unwrap());
+    }
     let mut source = Reader::build(fs::File::open(&args[1]).unwrap())
         .set_supported_tag_line_length(1 << 18)
         .finish();
@@ -280,6 +284,9 @@ fn main() {
         args[2].parse::<usize>().unwrap(),
         "PGN game count"
     );
+    if args[3] == "facts" {
+        return generated::facts(&games);
+    }
     let file = fs::read(&args[3]).unwrap();
     let backup = match args[7].as_str() {
         "backup" => true,
@@ -288,7 +295,9 @@ fn main() {
     };
     let layout = disk::check(&file, &games, args[4].parse().unwrap(), backup);
     if let Some(export) = args.get(8) {
-        let mut written = Reader::new(fs::File::open(export).unwrap());
+        let mut written = Reader::build(fs::File::open(export).unwrap())
+            .set_supported_tag_line_length(1 << 18)
+            .finish();
         for (i, game) in games.iter().enumerate() {
             game.check(i + 1, &written.read_game(&mut Pgn).unwrap().unwrap());
         }

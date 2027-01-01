@@ -33,6 +33,37 @@ to test recovery. A writer must keep the recovery records if the base writes
 them. A new version or unknown trailer fails the run. Update the independent
 decoder and its examples alongside any layout change.
 
+## Repeat a generated failure
+
+Each ordinary run prints one seed derived from the candidate commit. The
+weekly run tries five consecutive seeds. Add `--seed 42` to run a specific
+seed, including with `--full`. Use the same checker revision and Python
+version. A search discrepancy triggers a replay that removes other queries,
+then games, as long as a discrepancy remains. The log shows the remaining
+request and PGN. Rebuilding smaller databases can lose the history of edits
+or cross an index threshold. Keep the seed for the complete reproduction.
+
+The probe gets requests and database paths. Only the independent reader
+sees the source PGN when computing answers. It supplies the boards, moves
+and annotations to `questions.py`, which scans them, groups matching copies
+by occurrence in each collection and orders the results. Checks include
+
+- all 12 conditions, including all three rating modes, alone, in conjunction
+  with other kinds and twice in one query, before and after append and
+  replacement in both scan and index mode
+- ordered and filtered positions from one to four sources, also the same
+  source twice, checking continuation counts per source, every origin on the
+  requested page, the first matching ply and page lookups
+- random legal variation trees through PGN import, export, copying, replacement
+  and upgrades. The independent reader supplies both move encodings to
+  `legacy.py`, which builds the five old layouts without using the library.
+
+Only comparisons with a nonempty expected page earn query coverage. Missing
+categories fail the run. The deterministic size sweep counts each completed
+case separately, including game counts through 262,145, the two index merge
+limits, common-position lists, text and move lengths, 16 KiB blocks,
+64 MiB segments and the three thresholds for rewriting a file.
+
 ## What the numbers mean
 
 The ordinary run samples standard games from January 2013, Chess960 games
@@ -61,7 +92,7 @@ the following after fetching the inputs for the base.
 
 ```sh
 cd tools/second-checker
-for group in 1 2 3 4 5 6
+for group in {1..12}
 do
     python3 -B mutations.py --control "$base" --group "$group" \
         --data "$data" --out "$results" || exit 1
@@ -72,8 +103,10 @@ python3 -B mutations.py --control "$base" --complete --out "$results"
 Each group runs its checks on the unmodified source first. It then builds
 a fresh copy for each fault in `faults.py`. A build failure, an edit that
 doesn't apply exactly once or a surviving fault fails the job. The last
-step requires all 108 discrepancies from the same checker and control
+step requires all 120 discrepancies from the same checker and control
 commits. They are counted separately from the ordinary run.
+The generated mutation cases use seed 1. Each size mutation runs the part
+of the sweep that exercises its boundary.
 
 When the library changes, update any obsolete source fragments in
 `faults.py` to cause the same mistake in the new code. Keep the fault

@@ -2,6 +2,7 @@
 """Check an immutable Store revision against a separate PGN reader and v6 decoder."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import itertools
 import os
@@ -83,7 +84,7 @@ def checker_revision():
             "uncommitted checker files")
     rev = resolve("HEAD")
     # Also refuse a checker copied into an untracked or ignored directory.
-    for path in [HERE / "check", *HERE.glob("*.py"), HERE / "probe.rs", *HERE.glob("src/*.rs"),
+    for path in [HERE / "check", *HERE.glob("*.py"), HERE / "probe.rs", *HERE.glob("probe/*.rs"), *HERE.glob("src/*.rs"),
                  HERE / "Cargo.toml", HERE / "Cargo.lock"]:
         require(git("show", f"{rev}:{path.relative_to(REPO)}") == path.read_bytes(),
                 f"checker differs from commit: {path.name}")
@@ -124,6 +125,12 @@ def snapshot(rev, root, tests=None):
     require(not probe.exists(), "probe already present in library")
     shutil.copyfile(HERE / "probe.rs", probe)
     sources[probe] = probe.read_bytes()
+    for module in HERE.glob("probe/*.rs"):
+        dest = probe.parent / "probe" / module.name
+        dest.parent.mkdir(exist_ok=True)
+        require(not dest.exists(), "probe module already present")
+        shutil.copyfile(module, dest)
+        sources[dest] = dest.read_bytes()
     return sources
 
 
@@ -252,7 +259,7 @@ class Trial:
         compare(output, b"saved\n", op)
         publication(target, before)
 
-    def verify(self, name, db, pgn, count, indexed, *, named=False):
+    def verify(self, name, db, pgn, count, indexed, *, named=False, exported=None):
         require(name not in self.plans and name not in self.finished, "duplicate step")
         copies = header_copies(db)
         if self.copies is None:
@@ -264,7 +271,7 @@ class Trial:
         dump = source.with_suffix(".dump")
         with dump.open("wb") as out:
             invoke([self.probe, "dump", db], stdout=out)
-        export = []
+        export = [exported] if exported else []
         if name in ("scan-create", "index-create"):
             written = source.with_suffix(".export")
             with written.open("wb") as out:
@@ -650,8 +657,34 @@ def damage_tests(root, env):
     print(f"{len(DAMAGE)} library damage tests passed", flush=True)
 
 
+def generated_checks(run, seeds, totals, pool):
+    import generated
+    import questions
+    import sizes
+
+    def part(test, *args):
+        path = run.path / "generated" / "-".join(map(str, (test.__name__, *args)))
+        path.mkdir()
+        trial = Trial(path, run.probe, run.oracle)
+        try:
+            test(trial, *args)
+        except (Difference, RuntimeError) as error:
+            raise type(error)(f"{path.name}: {error}") from error
+        require(not trial.plans and trial.games and trial.searches, f"short {test.__name__} run")
+        print(f"{path.name} checked {trial.games} games and {trial.searches} searches", flush=True)
+        return trial
+
+    trials = [pool.submit(part, test) for test in (sizes.counts, sizes.lengths, sizes.segments, sizes.rewrites)]
+    for seed in seeds:
+        print(f"generated checks --seed {seed}", flush=True)
+        for test in (generated.trees, questions.questions):
+            trials.append(pool.submit(part, test, seed))
+    require(len(trials) == 4 + 2 * len(seeds) and seeds, "missing generated checks")
+    for result in trials:
+        totals.append(result.result())
+
+
 def run(args, work, totals, rev, baseline):
-    import edges
     if baseline:
         different(rev, baseline)
     root = work / "source"
@@ -659,12 +692,27 @@ def run(args, work, totals, rev, baseline):
     files = corpus(work, args.data)
     oracle = work / "oracle/release/second-checker"
     env = dict(os.environ, TMPDIR=str(work), CARGO_TARGET_DIR=str(work / "oracle"))
-    sp.run(["cargo", "build", "--release", "--offline", "--locked"], cwd=HERE, env=env, check=True)
-    probe, env = build(root, work, rev, sources, release=True)
+    with ThreadPoolExecutor(max_workers=1) as builds:
+        independent = builds.submit(sp.run, ["cargo", "build", "--release", "--offline", "--locked"],
+                                    cwd=HERE, env=env, check=True)
+        probe, env = build(root, work, rev, sources, release=True)
+        independent.result()
     run = Trial(work, probe, oracle)
     totals.append(run)
     run.quick(root, files)
     damage_tests(root, env)
+    seeds = [args.seed] if args.seed is not None else [int(rev[:8], 16) + i for i in range(5 if args.full else 1)]
+    # Publication checks inspect their whole directory. Keep concurrent work
+    # below a pre-existing directory, with a private folder for each trial.
+    (work / "generated").mkdir()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        existing = pool.submit(remaining, run, args, work, rev, baseline, files)
+        generated_checks(run, seeds, totals, pool)
+        existing.result()
+
+
+def remaining(run, args, work, rev, baseline, files):
+    import edges
     edges.history(run)
     edges.exchanges(run)
     edges.boundaries(run)
@@ -692,6 +740,7 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--seed", type=int, help="repeat just this generated seed, also with --full")
     args = parser.parse_args()
     totals = []
     status = "failed"

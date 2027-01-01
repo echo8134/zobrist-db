@@ -1,5 +1,8 @@
 //! Built as an example in a disposable copy of the exact library revision.
 //! Only emits observations. This process never receives the expected answers.
+#[path = "probe/questions.rs"]
+mod questions;
+
 use std::io::{self, BufRead, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
@@ -352,6 +355,27 @@ fn main() {
     }
     let path = Path::new(&args[2]);
     match command {
+        "questions" => return questions::ask(&args[2..]),
+        "import" => {
+            let report = zobrist_store::import_pgn(Path::new(&args[3]), path, |_| Ok(())).unwrap();
+            println!(
+                "{} {} {} {} {}",
+                report.games,
+                report.main_line_moves,
+                report.variations,
+                report.comments,
+                report.problems
+            );
+            return;
+        }
+        "export-file" => {
+            let mut db = Database::open(path).unwrap();
+            let report =
+                zobrist_store::export_pgn(&mut db, Path::new(&args[3]), &PendingWrite::default())
+                    .unwrap();
+            println!("{} {}", report.games, report.problems);
+            return;
+        }
         "pgn" => {
             let saved = add_pgn_game(path, &one(&args[3]), None).unwrap();
             assert_eq!(saved, (NonZeroU64::MIN, None));
@@ -422,6 +446,32 @@ fn main() {
                 let (time, count) = save.unwrap();
                 println!("{count}:{time}");
             }
+            return;
+        }
+        "batch" => {
+            let mut batch = PgnBatch::new().unwrap();
+            pgn::read_complete_games(File::open(&args[3]).unwrap(), |entry| {
+                let Entry::Game {
+                    game,
+                    problem: None,
+                    ..
+                } = entry
+                else {
+                    panic!("bad batch game")
+                };
+                batch.push_game(&game).unwrap();
+            })
+            .unwrap();
+            let id = Database::open(path).unwrap().id();
+            let report = batch
+                .add_new_to_database(
+                    path,
+                    Some(id),
+                    GameKey(&[("Event", |s| Some(s.into()))]),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            println!("{} {} {}", report.added, report.skipped, report.left_out);
             return;
         }
         "copy" | "download" => {
