@@ -1754,16 +1754,19 @@ fn a_collection_has_the_documented_layout() {
     assert_eq!(bytes[..12], *b"ZOBRIST\0\x06\0\0\0");
     let state = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
     let state = usize::try_from(state).unwrap();
-    assert_eq!(bytes.len(), state + 68 + 68 + 16);
+    let end = state + 68 + 68 + 16;
+    assert_eq!(bytes.len(), end + 32);
     // Leave out the ID, the time and name of the save, its checksum and that of the state.
     bytes[24..28].fill(0);
+    bytes[end + 28..].fill(0);
     bytes[state + 8..state + 16].fill(0);
     bytes[state + 24..state + 36].fill(0);
     bytes[state + 52..state + 68].fill(0);
-    // Raise the format version whenever this changes.
+    // Raise the format version whenever this changes, unless the program before the change reads and
+    // extends the new files too.
     assert_eq!(
         (bytes.len(), crc32fast::hash(&bytes)),
-        (16809, 2_344_971_110)
+        (16841, 3_056_368_113)
     );
 }
 
@@ -2039,7 +2042,7 @@ fn a_missing_index_is_reported_only_for_many_games() {
         let stored = indexes(&bytes).len();
         // The newest state names no index any more.
         bytes[state + 48..state + 52].fill(0);
-        bytes.truncate(bytes.len() - 16 * stored);
+        bytes.truncate(bytes.len() - 32 - 16 * stored);
         let length = u32::try_from(bytes.len() - state).unwrap();
         bytes[20..24].copy_from_slice(&length.to_le_bytes());
         let checksum = crc32fast::hash(&bytes[state..]);

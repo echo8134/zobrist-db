@@ -46,9 +46,19 @@
 //! The ID is 16 random bytes that a collection gets when it is created. Every later state repeats
 //! it, also in a new file, so a collection keeps its ID for life. A backup has the same one.
 //!
-//! An append writes its segment and the new state behind the newest state and syncs them. Then it
-//! replaces bytes 12 to 27 in one write. They lie in one disk sector, so after a crash the file
-//! has either the old games or also the new ones. Readers ignore what follows the newest state.
+//! Behind each state lie 32 bytes: bytes 12 to 27 of the header as they were before this state was
+//! saved, and then as they are once the header names it. The first files of version 6 lack them.
+//!
+//! An append writes its segment and the new state behind those of the last save and syncs them.
+//! Then it replaces bytes 12 to 27, so after a crash the file has either the old games or also the
+//! new ones. Readers ignore what follows the newest state.
+//!
+//! A crash can also tear the header, so that it has only some of the new bytes. Readers see this if
+//! the last 16 bytes of the file name the state right before the 32 bytes, and each byte of the
+//! header is the old or the new one, but not all are the old ones. The old place has to name a
+//! sound state too, because a save that did not finish can leave an end that looks alike. They take
+//! the last 16 bytes then. If the checksum of that state does not fit, the file is damaged. Every
+//! append first writes and syncs the whole header.
 //!
 //! ## Segments
 //!
@@ -396,7 +406,7 @@ impl Database {
         })
     }
 
-    /// The newest state of the file at this path. This reads only its header.
+    /// The newest state of the file at this path. This reads only the header and the end of the file.
     pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
         let source = Source::new(File::open(path).map_err(OpenError::Read)?);
         Ok(StateName {
