@@ -1136,9 +1136,18 @@ fn a_database_continues_an_earlier_one_after_later_saves() {
         grown.file_identity().unwrap()
     );
     assert!(rewritten.continues(&grown));
-    // Nothing in the new file tells the replaced game from one of another database.
-    assert!(!rewritten.continues(&first));
+    assert!(rewritten.continues(&first));
     assert!(!grown.continues(&rewritten));
+
+    // A copy has the same ID, but not the saves that followed.
+    let copy = directory.0.join("copy");
+    fs::copy(&path, &copy).unwrap();
+    append_database_game(&path, &games[0]).unwrap();
+    let others = [6, 7].map(|number| small_game(number).unwrap());
+    copy_games(&others, &copy, &PendingWrite::default()).unwrap();
+    let last = open();
+    fs::rename(&copy, &path).unwrap();
+    assert!(!open().continues(&last));
 }
 
 #[test]
