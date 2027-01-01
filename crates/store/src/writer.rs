@@ -17,13 +17,11 @@ use crate::codec::{Decoder, Encoder, damaged};
 use crate::index_file::{Covered, PositionIndex};
 use crate::packing;
 use crate::storage::{
-    ANNOTATIONS, BLOCK, Blocks, GAMES, MOVES, NAMES, NEWEST, PARTS, PartReader, Place, Save,
-    Segment, Source, State, StoredSegment, VALUES,
+    ANNOTATIONS, BLOCK, Blocks, GAMES, MOVES, NAMES, NEWEST, PARTS, PLACES, PartReader, Place,
+    Save, Segment, Source, State, StoredSegment, VALUES,
 };
 use crate::unused::{self, Unused};
-use crate::{
-    Database, DatabaseId, MAGIC, OpenError, PendingWrite, StagingDirectory, VERSION, open_directory,
-};
+use crate::{Database, DatabaseId, MAGIC, PendingWrite, StagingDirectory, VERSION, open_directory};
 
 /// Games wait in memory until they have this many bytes, and larger segments stay as they are.
 const SEGMENT: u64 = 64 * 1024 * 1024;
@@ -177,6 +175,8 @@ impl Exchange {
 pub(super) struct Growth {
     output: Output,
     state: State,
+    /// The place of the state before, if this file has it.
+    earlier: Place,
     /// The index of the earlier games, whose places `state` names.
     index: Option<Arc<PositionIndex>>,
     pub encoder: Encoder,
@@ -202,6 +202,7 @@ impl Growth {
                 id,
                 ..State::default()
             },
+            earlier: Place::default(),
             index: None,
             encoder: Encoder::default(),
             parts: Default::default(),
@@ -209,16 +210,13 @@ impl Growth {
         })
     }
 
-    /// Continues a collection behind its newest state. Something can lie there already, if an
-    /// append did not finish.
+    /// Continues a collection in its file, which `end` cuts where its newest save ends.
     pub(super) fn extend(earlier: &Database, exchange: Option<&mut Exchange>) -> io::Result<Self> {
-        let end = earlier.place.end();
-        let named = Place::named(&earlier.source, VERSION).map_err(OpenError::into_io)?;
-        if named != earlier.place {
-            // The state behind a torn header is found only while nothing follows it.
-            earlier.publish()?;
-            earlier.source.file.sync_data()?;
-        }
+        // A torn header leads to the newest state only while nothing follows that. The last save
+        // can have ended before it knew that the disk has the whole header.
+        earlier.publish()?;
+        earlier.source.file.sync_data()?;
+        let end = earlier.end()?;
         earlier.source.file.set_len(end)?;
         let mut growth = Self {
             output: Output::new(Arc::clone(&earlier.source), end),
@@ -226,6 +224,7 @@ impl Growth {
                 previous: earlier.place.offset,
                 ..State::clone(&earlier.state)
             },
+            earlier: earlier.place,
             index: earlier.index.clone(),
             encoder: Encoder::default(),
             parts: Default::default(),
@@ -561,6 +560,8 @@ impl Growth {
         let bytes = self.state.bytes();
         let place = Place::of(self.output.offset, &bytes)?;
         self.output.write(&bytes)?;
+        self.output.write(&self.earlier.bytes())?;
+        self.output.write(&place.bytes())?;
         self.output.flush()?;
         Database::at(self.output.source, place).map_err(io::Error::other)
     }
@@ -639,9 +640,17 @@ impl Database {
         })
     }
 
+    /// Where the save ends that wrote the newest state. An append that did not finish can have
+    /// left something behind it.
+    pub(super) fn end(&self) -> io::Result<u64> {
+        let size = self.source.file.metadata()?.len();
+        // The first files of this version have no places behind their states.
+        Ok(size.min(self.place.end() + PLACES))
+    }
+
     /// Lets the header of the file name the state that this database shows. In a file that others
-    /// can open, this state has to be synced before and to end the file. Otherwise `Place::newest`
-    /// cannot find it if a crash leaves only a part of these bytes.
+    /// can open, this state has to be synced before and its places have to end the file. Otherwise
+    /// `Place::newest` cannot find it if a crash leaves only a part of these bytes.
     pub(super) fn publish(&self) -> io::Result<()> {
         self.source.write(&self.place.bytes(), NEWEST)
     }

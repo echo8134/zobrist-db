@@ -23,8 +23,6 @@ const VERSION_2: &[u8] = include_bytes!("fixtures/version-2.zobrist");
 const VERSION_3: &[u8] = include_bytes!("fixtures/version-3.zobrist");
 /// The same collection once more, upgraded to version 4.
 const VERSION_4: &[u8] = include_bytes!("fixtures/version-4.zobrist");
-/// Three games, of which the second was replaced later.
-const VERSION_5: &[u8] = include_bytes!("fixtures/version-5.zobrist");
 
 struct Directory(PathBuf);
 
@@ -359,41 +357,6 @@ fn a_collection_of_version_3_or_4_keeps_every_kind_of_move() -> Result<()> {
         let counts: Vec<_> = saves.iter().map(|(_, games)| *games).collect();
         assert_eq!(counts, saved);
         assert_eq!(directory.files()?, 1);
-    }
-    Ok(())
-}
-
-#[test]
-fn an_earlier_version_with_a_torn_header_keeps_its_newest_games() -> Result<()> {
-    let directory = Directory::new("torn")?;
-    let path = directory.0.join("games.zobrist");
-    for (sound, start, segment) in [(VERSION_3, 44, 60), (VERSION_5, 60, 68)] {
-        let number = |place: usize| {
-            let bytes = sound[place..place + 8].try_into().unwrap();
-            usize::try_from(u64::from_le_bytes(bytes)).unwrap()
-        };
-        let count = |place| number(place) % (1 << 32);
-        fs::write(&path, sound)?;
-        upgrade(&path)?;
-        let games = Database::open(&path)?
-            .games()?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        // The place that the header named before the last save.
-        let before = number(number(12));
-        let length = start + segment * count(before + 36) + 16 * count(before + 40);
-        let checksum = crc32fast::hash(&sound[before..before + length]);
-        let mut place = before.to_le_bytes().to_vec();
-        place.extend(u32::try_from(length)?.to_le_bytes());
-        place.extend(checksum.to_le_bytes());
-        for written in 1..16 {
-            let mut bytes = sound.to_vec();
-            bytes[12 + written..28].copy_from_slice(&place[written..]);
-            fs::write(&path, &bytes)?;
-            upgrade(&path)?;
-            let mut database = Database::open(&path)?;
-            let read: Vec<_> = database.games()?.collect::<std::result::Result<_, _>>()?;
-            assert!(read == games, "{written} bytes were written");
-        }
     }
     Ok(())
 }

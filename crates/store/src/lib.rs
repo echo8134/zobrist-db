@@ -46,15 +46,18 @@
 //! The ID is 16 random bytes that a collection gets when it is created. Every later state repeats
 //! it, also in a new file, so a collection keeps its ID for life. A backup has the same one.
 //!
-//! An append writes its segment and the new state behind the newest state and syncs them. Then it
-//! replaces bytes 12 to 27, so after a crash the file has either the old games or also the new
-//! ones. Readers ignore what follows the newest state.
+//! Behind each state lie 32 bytes: bytes 12 to 27 of the header as they were before this state was
+//! saved, and then as they are once the header names it. The first files of version 6 lack them.
+//!
+//! An append writes its segment and the new state behind those of the last save and syncs them.
+//! Then it replaces bytes 12 to 27, so after a crash the file has either the old games or also the
+//! new ones. Readers ignore what follows the newest state.
 //!
 //! A crash can also tear the header, so that it has only some of the new bytes. It names no state
-//! then. Readers take the state that ends the file, but only if each of the bytes 12 to 27 is that
-//! of its place or that of the place of the state before it, and if both have the same ID.
-//! Otherwise the file is damaged, since later games could be missing. The next append first writes
-//! and syncs the whole header.
+//! then. Readers take the last 16 bytes of the file instead, but only if they name the state right
+//! before these 32 bytes, if its checksum fits, and if each byte of the header is among the 32 in
+//! its place, once from the old header or once from the new one. Otherwise the file is damaged,
+//! since later games could be missing. Every append first writes and syncs the whole header.
 //!
 //! ## Segments
 //!

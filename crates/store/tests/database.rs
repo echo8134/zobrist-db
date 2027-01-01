@@ -3,6 +3,7 @@
 use std::error::Error;
 use std::io::{Cursor, Seek, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -69,6 +70,12 @@ fn number(bytes: &[u8], start: usize) -> usize {
     usize::from_le_bytes(array::from_fn(|index| bytes[start + index]))
 }
 
+/// Where the newest state lies in a collection.
+fn newest(bytes: &[u8]) -> Range<usize> {
+    let state = number(bytes, 12);
+    state..state + number(bytes, 20) % (1 << 32)
+}
+
 /// Changes the only segment of a collection without an index and makes all checksums fit. The
 /// change gets the segment without its packing, and where each of the five parts starts.
 fn changed(
@@ -109,7 +116,7 @@ fn changed(
     let table = [ends, checksums].concat();
     file.extend(&table);
     let moved = file.len();
-    file.extend(&bytes[state..]);
+    file.extend(&bytes[newest(bytes)]);
     let segment = moved + 68;
     file[segment + 56..segment + 64].copy_from_slice(&packed);
     file[segment + 64..segment + 68].copy_from_slice(&crc32fast::hash(&table).to_le_bytes());
@@ -135,17 +142,28 @@ fn noise(length: usize) -> String {
 /// on them.
 fn undated(mut bytes: Vec<u8>) -> Vec<u8> {
     let state = number(&bytes, 12);
-    for range in [24..28, state + 8..state + 16, state + 24..state + 36] {
+    for range in [state + 8..state + 16, state + 24..state + 36] {
         bytes[range].fill(0);
     }
-    bytes
+    without_checksum(bytes)
 }
 
 /// The bytes of a collection without its ID and the checksum that depends on it.
 fn without_id(mut bytes: Vec<u8>) -> Vec<u8> {
     let state = number(&bytes, 12);
-    for range in [24..28, state + 52..state + 68] {
-        bytes[range].fill(0);
+    bytes[state + 52..state + 68].fill(0);
+    without_checksum(bytes)
+}
+
+/// The bytes of a collection without the checksum of its newest state, in the header and behind
+/// the state.
+fn without_checksum(mut bytes: Vec<u8>) -> Vec<u8> {
+    let end = newest(&bytes).end;
+    for start in [24, end + 28] {
+        // The first files of this version have nothing behind a state.
+        if let Some(checksum) = bytes.get_mut(start..start + 4) {
+            checksum.fill(0);
+        }
     }
     bytes
 }
@@ -596,7 +614,7 @@ fn append_database_game_requires_an_existing_writable_unlocked_database() {
     assert_eq!(fs::read(&path).unwrap(), original);
 
     let mut damaged = original;
-    damaged.pop();
+    damaged.truncate(damaged.len() - 33);
     fs::write(&path, &damaged).unwrap();
     assert!(append_database_game(&path, &game).is_err());
     assert_eq!(fs::read(&path).unwrap(), damaged);
@@ -712,9 +730,9 @@ fn whatever_is_saved_after_a_torn_header_keeps_every_game() {
         };
         let is_whole = || {
             let bytes = fs::read(&path).unwrap();
-            let state = number(&bytes, 12);
-            let checksum = crc32fast::hash(&bytes[state..]).to_le_bytes();
-            bytes[24..28] == checksum && bytes.len() == state + number(&bytes, 20) % (1 << 32)
+            let state = newest(&bytes);
+            bytes[12..28] == bytes[state.end + 16..]
+                && bytes[24..28] == crc32fast::hash(&bytes[state]).to_le_bytes()
         };
         let first = Database::open(&path).unwrap();
 
@@ -742,43 +760,29 @@ fn whatever_is_saved_after_a_torn_header_keeps_every_game() {
 }
 
 #[test]
-fn a_comment_that_imitates_a_state_is_never_opened() {
-    let directory = Directory::new("imitation").unwrap();
+fn a_file_without_places_behind_its_state_grows_like_any_other() {
+    let directory = Directory::new("without-places").unwrap();
     let path = directory.0.join("games");
-    let mut game = GameBuilder::new(Vec::new(), ChessPosition::default());
-    game.comment("x".repeat(136));
-    store(&path, &[game.finish(Outcome::Unknown)]).unwrap();
-    let stored = changed(&fs::read(&path).unwrap(), |_, _| ()).unwrap();
-    let text = stored.windows(136).position(|bytes| bytes == [b'x'; 136]);
-    let text = text.unwrap();
-    // Two states without games, of which the second names the first as the one before it.
-    let imitation = |previous: usize| {
-        let mut states = (0_u64..).map(|name| {
-            let mut state = [previous.to_le_bytes(), [0; 8], [0; 8], name.to_le_bytes()].concat();
-            state.extend(crc32fast::hash(&state).to_le_bytes());
-            state.resize(68, 0);
-            state
-        });
-        states.find(|state| str::from_utf8(state).is_ok()).unwrap()
-    };
-    let states = [imitation(0), imitation(text)].concat();
-    let change = |content: &mut [u8], _| {
-        let text = content.windows(136).position(|bytes| bytes == [b'x'; 136]);
-        content[text.unwrap()..][..136].copy_from_slice(&states);
-    };
-    let mut bytes = changed(&fs::read(&path).unwrap(), change).unwrap();
-    assert!(bytes[text..text + 136] == states);
+    let games = [0, 1, 2, 3].map(|number| small_game(number).unwrap());
+    store(&path, &games[..2]).unwrap();
+    let before = fs::read(&path).unwrap();
+    append_database_game(&path, &games[2]).unwrap();
+    // The first files of this version have nothing behind a state.
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.truncate(bytes.len() - 32);
     fs::write(&path, &bytes).unwrap();
-    assert_eq!(read(&path).unwrap()[0].counts().comments, 1);
-    // The imitation is as good as a state, and only the header tells them apart.
-    bytes.truncate(text + 136);
-    fs::write(&path, &bytes).unwrap();
+    assert_eq!(read(&path).unwrap(), games[..3]);
+
+    tear(&path, &before).unwrap();
+    let torn = fs::read(&path).unwrap();
     assert!(matches!(Database::open(&path), Err(OpenError::Damaged)));
-    bytes[12..20].copy_from_slice(&(text + 68).to_le_bytes());
-    bytes[20..24].copy_from_slice(&68_u32.to_le_bytes());
-    bytes[24..28].copy_from_slice(&crc32fast::hash(&states[68..]).to_le_bytes());
+    assert!(append_database_game(&path, &games[3]).is_err());
+    assert_eq!(fs::read(&path).unwrap(), torn);
+
     fs::write(&path, &bytes).unwrap();
-    assert_eq!(read(&path).unwrap(), []);
+    append_database_game(&path, &games[3]).unwrap();
+    tear(&path, &bytes).unwrap();
+    assert_eq!(read(&path).unwrap(), games);
 }
 
 #[test]
@@ -794,6 +798,7 @@ fn a_changed_byte_after_games_were_added_never_changes_a_game() {
     append_database_game(&path, &games[9]).unwrap();
     let database = id(&path).unwrap();
     let bytes = fs::read(&path).unwrap();
+    let state = newest(&bytes);
     tear(&path, &before).unwrap();
     // Here the header has the whole checksum of the state before, so it says nothing about the
     // newest one.
@@ -808,6 +813,7 @@ fn a_changed_byte_after_games_were_added_never_changes_a_game() {
             // Only bytes that a later append has superseded may change unnoticed.
             match read(&path) {
                 Ok(found) => {
+                    assert!(!state.contains(&offset), "changed byte {offset}");
                     assert!(found == games, "changed byte {offset}");
                     assert_eq!(id(&path).unwrap(), database, "changed byte {offset}");
                 }
@@ -819,14 +825,13 @@ fn a_changed_byte_after_games_were_added_never_changes_a_game() {
     }
     let mut changed = bytes.clone();
     // An impossible number of tag values, with a checksum that fits.
-    let state = number(&bytes, 12);
-    changed[state + 36..state + 44].copy_from_slice(&u64::MAX.to_le_bytes());
-    let checksum = crc32fast::hash(&changed[state..]).to_le_bytes();
+    changed[state.start + 36..][..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    let checksum = crc32fast::hash(&changed[state.clone()]).to_le_bytes();
     changed[24..28].copy_from_slice(&checksum);
     fs::write(&path, &changed).unwrap();
     assert!(matches!(Database::open(&path), Err(OpenError::Damaged)));
     // Cut anywhere, also where an earlier state ends.
-    for length in 28..bytes.len() {
+    for length in 28..state.end {
         fs::write(&path, &bytes[..length]).unwrap();
         assert!(matches!(Database::open(&path), Err(OpenError::Damaged)));
         assert!(append_database_game(&path, &games[1]).is_err());
@@ -1440,7 +1445,7 @@ fn a_database_continues_an_earlier_one_after_later_saves() {
     bytes[state + 8..state + 16].copy_from_slice(&saved.to_le_bytes());
     let checksum = crc32fast::hash(&bytes[state..state + 32]).to_le_bytes();
     bytes[state + 32..state + 36].copy_from_slice(&checksum);
-    let checksum = crc32fast::hash(&bytes[state..]).to_le_bytes();
+    let checksum = crc32fast::hash(&bytes[newest(&bytes)]).to_le_bytes();
     bytes[24..28].copy_from_slice(&checksum);
     fs::write(&copy, bytes).unwrap();
     fs::rename(&copy, &path).unwrap();
@@ -1533,7 +1538,7 @@ fn a_database_saved_at_the_same_time_with_as_many_games_is_another_one() {
         bytes[state + 8..state + 16].copy_from_slice(&time.to_le_bytes());
         let checksum = crc32fast::hash(&bytes[state..state + 32]).to_le_bytes();
         bytes[state + 32..state + 36].copy_from_slice(&checksum);
-        let checksum = crc32fast::hash(&bytes[state..]).to_le_bytes();
+        let checksum = crc32fast::hash(&bytes[newest(&bytes)]).to_le_bytes();
         bytes[24..28].copy_from_slice(&checksum);
         fs::write(&other, bytes).unwrap();
 
@@ -1639,12 +1644,14 @@ fn both_versions_of_the_fixture_read_as_two_games_and_rebuild_byte_for_byte() {
     store(&path, &expected).unwrap();
     let written = |path: &Path| without_id(undated(fs::read(path).unwrap()));
     let fixture = written(&fixture);
-    assert_eq!(written(&path), fixture);
+    // The fixture is one of the first files of this version, with nothing behind its state.
+    let rebuilt = written(&path);
+    assert_eq!(rebuilt[..rebuilt.len() - 32], fixture);
 
     let path = directory.0.join("version-1");
     fs::copy(fixtures.join("version-1.zobrist"), &path).unwrap();
     upgrade_database(&path, &PendingWrite::default()).unwrap();
-    assert_eq!(written(&path), fixture);
+    assert_eq!(written(&path), rebuilt);
 }
 
 #[test]
