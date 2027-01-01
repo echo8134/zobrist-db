@@ -1,0 +1,18 @@
+A save through a symbolic link syncs the folder of the link instead of that of the file.
+Noticed by: interrupted_linked
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -209,11 +209,6 @@ impl Addition {
+         exchange: impl Fn(&Database) -> io::Result<Option<Exchange>>,
+     ) -> io::Result<Self> {
+         // The file is written in its own folder, so a link to it stays one.
+-        let linked = path
+-            .is_symlink()
+-            .then(|| crate::pgn_file::resolve_file(path))
+-            .transpose()?;
+-        let path = linked.as_deref().unwrap_or(path);
+         let mut alone = open_alone(path)?;
+         if let Some(target) = &alone
+             // Another append can have replaced the file before this one could lock it.
