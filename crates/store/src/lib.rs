@@ -47,8 +47,13 @@
 //! it, also in a new file, so a collection keeps its ID for life. A backup has the same one.
 //!
 //! An append writes its segment and the new state behind the newest state and syncs them. Then it
-//! replaces bytes 12 to 27 in one write. They lie in one disk sector, so after a crash the file
-//! has either the old games or also the new ones. Readers ignore what follows the newest state.
+//! replaces bytes 12 to 27, so after a crash the file has either the old games or also the new
+//! ones. Readers ignore what follows the newest state.
+//!
+//! A crash can also tear the header, so that it has only some of the new bytes. It names no state
+//! then. Readers take the state that ends the file, but only if each of the bytes 12 to 27 is that
+//! of its place or that of the place of the state before it. Otherwise the file is damaged, since
+//! later games could be missing. The next append first writes and syncs the whole header.
 //!
 //! ## Segments
 //!
@@ -339,10 +344,10 @@ impl Database {
     /// Opens the database in a file that the caller has opened or locked.
     pub fn from_file(file: File) -> Result<Self, OpenError> {
         let source = Arc::new(Source::new(file));
-        let mut place = Place::newest(&source, VERSION)?;
+        let mut place = Place::named(&source, VERSION)?;
         loop {
             let opened = Self::at(Arc::clone(&source), place);
-            // An append can replace the place while it is read.
+            // A crash can leave a torn place, and an append can replace it while it is read.
             let current = match opened {
                 Err(OpenError::Damaged) => Place::newest(&source, VERSION)?,
                 _ => place,
@@ -396,7 +401,7 @@ impl Database {
         })
     }
 
-    /// The newest state of the file at this path. This reads only its header.
+    /// The newest state of the file at this path. This reads only its header and that state.
     pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
         let source = Source::new(File::open(path).map_err(OpenError::Read)?);
         Ok(StateName {

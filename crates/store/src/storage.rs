@@ -30,6 +30,8 @@ const UNPACKED_SEGMENT_ENTRY: u64 = 60;
 const INDEX_ENTRY: u64 = 16;
 /// The least bytes of a state in any version.
 const STATE_START: usize = 44;
+/// The most bytes of a state that a torn header can lead to, enough for 15,000 segments.
+const LONGEST: u64 = 1024 * 1024;
 
 /// An open file. Its size is that of the time when it was opened or last written.
 #[derive(Debug)]
@@ -104,8 +106,63 @@ pub(super) struct Place {
 }
 
 impl Place {
-    /// Reads the header of a collection with this format version.
+    /// The place of the newest state in a collection with this format version, also if a crash has
+    /// torn the header. If anything else is damaged, no state lies at this place.
     pub(super) fn newest(source: &Source, version: u32) -> Result<Self, OpenError> {
+        let named = Self::named(source, version)?;
+        let mut newest = named.read(source).map(|_| named);
+        if matches!(newest, Err(OpenError::Damaged)) {
+            newest = named.torn(source, version);
+        }
+        match newest {
+            // A save can have replaced the header in the meantime.
+            Err(OpenError::Damaged) => Self::named(source, version),
+            newest => newest,
+        }
+    }
+
+    /// Finds the newest state if a crash interrupted the write that lets this header name it. Each
+    /// byte then belongs to the place of that state or still to that of the one before it. The
+    /// newest state was synced before and ends the file. Everything else is damage, because it
+    /// could hide that later games are missing.
+    fn torn(self, source: &Source, version: u32) -> Result<Self, OpenError> {
+        let read = |bytes: Range<u64>| -> Result<Vec<u8>, OpenError> {
+            let length = bytes.end.saturating_sub(bytes.start).min(LONGEST);
+            let length = usize::try_from(length).map_err(|_| OpenError::Damaged)?;
+            let mut buffer = vec![0; length];
+            source.read(&mut buffer, bytes.start)?;
+            Ok(buffer)
+        };
+        let size = source.file.metadata()?.len();
+        let tail = read(size.saturating_sub(LONGEST).max(HEADER)..size)?;
+        let mut ends = (0..tail.len()).rev().map(|start| &tail[start..]);
+        let state = ends.find(|end| State::length(version, end) == Some(end.len()));
+        let state = state.ok_or(OpenError::Damaged)?;
+        let newest = Self::of(size - state.len() as u64, state)?;
+        let previous = Save::from_bytes(version, &mut &*state)?.previous;
+        let state = read(previous..newest.offset)?;
+        let length = State::length(version, &state).ok_or(OpenError::Damaged)?;
+        let earlier = Self::of(previous, &state[..length])?;
+        let places = newest.bytes().into_iter().zip(earlier.bytes());
+        let mut bytes = self.bytes().into_iter().zip(places);
+        if bytes.all(|(byte, (new, old))| byte == new || byte == old) {
+            Ok(newest)
+        } else {
+            Err(OpenError::Damaged)
+        }
+    }
+
+    /// The place of a state with these bytes.
+    pub(super) fn of(offset: u64, state: &[u8]) -> io::Result<Self> {
+        Ok(Self {
+            offset,
+            length: u32::try_from(state.len()).map_err(io::Error::other)?,
+            checksum: crc32fast::hash(state),
+        })
+    }
+
+    /// What the header of a collection with this format version names, whatever lies there.
+    pub(super) fn named(source: &Source, version: u32) -> Result<Self, OpenError> {
         let mut magic = [0; MAGIC.len()];
         match source.read(&mut magic, 0) {
             Ok(()) if &magic == MAGIC => {}
@@ -467,6 +524,29 @@ impl State {
         Self::of_version(VERSION, source, place)
     }
 
+    /// The length of the state that these bytes start with, if its first checksum fits and they
+    /// hold all of it.
+    fn length(version: u32, bytes: &[u8]) -> Option<usize> {
+        let segment_entry = if version >= 4 {
+            SEGMENT_ENTRY
+        } else {
+            UNPACKED_SEGMENT_ENTRY
+        };
+        let id = if version >= 5 { 16 } else { 0 };
+        // The checksum and the number of tag values come first.
+        let counts = Save::checked(version) + 12;
+        let count = |start: usize| {
+            let count = bytes.get(start..)?.first_chunk()?;
+            Some(u64::from(u32::from_le_bytes(*count)))
+        };
+        let entries = count(counts)? * segment_entry + count(counts + 4)? * INDEX_ENTRY;
+        let length = usize::try_from(entries)
+            .ok()?
+            .checked_add(counts + 8 + id)?;
+        let is_state = length <= bytes.len() && Save::from_bytes(version, &mut &*bytes).is_ok();
+        is_state.then_some(length)
+    }
+
     /// Reads a state of this version, which is at least 2.
     pub(super) fn of_version(
         version: u32,
@@ -474,12 +554,11 @@ impl State {
         place: Place,
     ) -> Result<Self, OpenError> {
         let packed = version >= 4;
-        let (segment_entry, block_entry) = if packed {
-            (SEGMENT_ENTRY, 8)
-        } else {
-            (UNPACKED_SEGMENT_ENTRY, 4)
-        };
+        let block_entry = if packed { 8 } else { 4 };
         let bytes = place.read(source)?;
+        if Self::length(version, &bytes) != Some(bytes.len()) {
+            return Err(OpenError::Damaged);
+        }
         let mut input = bytes.as_slice();
         let save = Save::from_bytes(version, &mut input)?;
         let values = u64::from_le_bytes(read_bytes(&mut input)?);
@@ -491,11 +570,6 @@ impl State {
             // Earlier versions had none, so the upgrade gives the collection this one.
             DatabaseId::random()?
         };
-        if input.len() as u64
-            != u64::from(segments) * segment_entry + u64::from(indexes) * INDEX_ENTRY
-        {
-            return Err(OpenError::Damaged);
-        }
         let mut state = Self {
             previous: save.previous,
             saved: save.saved,

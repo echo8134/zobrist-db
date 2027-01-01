@@ -21,7 +21,9 @@ use crate::storage::{
     Segment, Source, State, StoredSegment, VALUES,
 };
 use crate::unused::{self, Unused};
-use crate::{Database, DatabaseId, MAGIC, PendingWrite, StagingDirectory, VERSION, open_directory};
+use crate::{
+    Database, DatabaseId, MAGIC, OpenError, PendingWrite, StagingDirectory, VERSION, open_directory,
+};
 
 /// Games wait in memory until they have this many bytes, and larger segments stay as they are.
 const SEGMENT: u64 = 64 * 1024 * 1024;
@@ -211,6 +213,12 @@ impl Growth {
     /// append did not finish.
     pub(super) fn extend(earlier: &Database, exchange: Option<&mut Exchange>) -> io::Result<Self> {
         let end = earlier.place.end();
+        let named = Place::named(&earlier.source, VERSION).map_err(OpenError::into_io)?;
+        if named != earlier.place {
+            // The state behind a torn header is found only while nothing follows it.
+            earlier.publish()?;
+            earlier.source.file.sync_data()?;
+        }
         earlier.source.file.set_len(end)?;
         let mut growth = Self {
             output: Output::new(Arc::clone(&earlier.source), end),
@@ -551,11 +559,7 @@ impl Growth {
     /// Writes the new state. Returns the collection as it will be once the header names it.
     fn write_state(mut self) -> io::Result<Database> {
         let bytes = self.state.bytes();
-        let place = Place {
-            offset: self.output.offset,
-            length: u32::try_from(bytes.len()).map_err(io::Error::other)?,
-            checksum: crc32fast::hash(&bytes),
-        };
+        let place = Place::of(self.output.offset, &bytes)?;
         self.output.write(&bytes)?;
         self.output.flush()?;
         Database::at(self.output.source, place).map_err(io::Error::other)
@@ -635,9 +639,10 @@ impl Database {
         })
     }
 
-    /// Lets the header of the file name the state that this database shows.
+    /// Lets the header of the file name the state that this database shows. In a file that others
+    /// can open, this state has to be synced before and to end the file. Otherwise `Place::newest`
+    /// cannot find it if a crash leaves only a part of these bytes.
     pub(super) fn publish(&self) -> io::Result<()> {
-        // The bytes lie in one sector, so that a crash cannot separate them.
         self.source.write(&self.place.bytes(), NEWEST)
     }
 }
