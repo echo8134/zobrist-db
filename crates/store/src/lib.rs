@@ -397,10 +397,11 @@ impl Database {
 
     /// Whether this is the `earlier` database, maybe after later saves. It can then hold more games
     /// and replaced ones, but every game keeps its number. What cannot be read counts as another
-    /// database, and so does a copy that was saved on its own.
+    /// database, and so do a copy that was saved on its own and a new file in which an earlier game
+    /// was replaced.
     ///
-    /// This reads only the places of the later saves, but those of all saves if one of them has
-    /// written a new file.
+    /// This reads only the places of the later saves, but all earlier games if a save has written a
+    /// new file.
     #[must_use]
     pub fn continues(&self, earlier: &Self) -> bool {
         if self.id() != earlier.id() {
@@ -418,12 +419,14 @@ impl Database {
                 .is_some_and(|(offset, _)| offset == place.offset)
                 && place.read(&self.source).is_ok();
         }
-        // A save that writes a new file keeps the list of the earlier saves.
+        // A save that writes a new file keeps the list of the earlier saves and copies the bytes of
+        // the earlier games. A copy can have been saved at the same time with as many games, so
+        // neither the ID nor the list tells.
         let saves = |database: &Self| database.saves().collect::<Result<Vec<_>, _>>();
         let (Ok(saves), Ok(known)) = (saves(self), saves(earlier)) else {
             return false;
         };
-        saves.ends_with(&known)
+        saves.ends_with(&known) && self.starts_with_games_of(earlier).unwrap_or(false)
     }
 
     /// Reads every block of games and compares its checksum with the stored one.

@@ -129,16 +129,19 @@ fn noise(length: usize) -> String {
     characters.take(length).collect()
 }
 
-/// The bytes of a collection without its ID, the time of its save and the checksums that depend on
-/// them.
+/// The bytes of a collection without the time of its save and the checksums that depend on it.
 fn undated(mut bytes: Vec<u8>) -> Vec<u8> {
     let state = number(&bytes, 12);
-    for range in [
-        24..28,
-        state + 8..state + 16,
-        state + 24..state + 28,
-        state + 44..state + 60,
-    ] {
+    for range in [24..28, state + 8..state + 16, state + 24..state + 28] {
+        bytes[range].fill(0);
+    }
+    bytes
+}
+
+/// The bytes of a collection without its ID and the checksum that depends on it.
+fn without_id(mut bytes: Vec<u8>) -> Vec<u8> {
+    let state = number(&bytes, 12);
+    for range in [24..28, state + 44..state + 60] {
         bytes[range].fill(0);
     }
     bytes
@@ -1136,18 +1139,31 @@ fn a_database_continues_an_earlier_one_after_later_saves() {
         grown.file_identity().unwrap()
     );
     assert!(rewritten.continues(&grown));
-    assert!(rewritten.continues(&first));
+    // Nothing in the new file tells the replaced game from one of a copy.
+    assert!(!rewritten.continues(&first));
     assert!(!grown.continues(&rewritten));
 
-    // A copy has the same ID, but not the saves that followed.
+    // A copy that was saved on its own has the same ID. Even its saves can look the same, if it got
+    // as many games in the same millisecond.
     let copy = directory.0.join("copy");
     fs::copy(&path, &copy).unwrap();
     append_database_game(&path, &games[0]).unwrap();
-    let others = [6, 7].map(|number| small_game(number).unwrap());
-    copy_games(&others, &copy, &PendingWrite::default()).unwrap();
+    append_database_game(&copy, &small_game(6).unwrap()).unwrap();
     let last = open();
+    let mut bytes = fs::read(&copy).unwrap();
+    let state = number(&bytes, 12);
+    let (saved, _) = last.saves().next().unwrap().unwrap();
+    bytes[state + 8..state + 16].copy_from_slice(&saved.to_le_bytes());
+    let checksum = crc32fast::hash(&bytes[state..state + 24]).to_le_bytes();
+    bytes[state + 24..state + 28].copy_from_slice(&checksum);
+    let checksum = crc32fast::hash(&bytes[state..]).to_le_bytes();
+    bytes[24..28].copy_from_slice(&checksum);
+    fs::write(&copy, bytes).unwrap();
     fs::rename(&copy, &path).unwrap();
-    assert!(!open().continues(&last));
+    let diverged = open();
+    let history = |database: &Database| database.saves().map(Result::unwrap).collect::<Vec<_>>();
+    assert_eq!(history(&diverged), history(&last));
+    assert!(!diverged.continues(&last));
 }
 
 #[test]
@@ -1304,13 +1320,14 @@ fn both_versions_of_the_fixture_read_as_two_games_and_rebuild_byte_for_byte() {
     let directory = Directory::new("fixture").unwrap();
     let path = directory.0.join("games");
     store(&path, &expected).unwrap();
-    let fixture = undated(fs::read(fixture).unwrap());
-    assert_eq!(undated(fs::read(path).unwrap()), fixture);
+    let written = |path: &Path| without_id(undated(fs::read(path).unwrap()));
+    let fixture = written(&fixture);
+    assert_eq!(written(&path), fixture);
 
     let path = directory.0.join("version-1");
     fs::copy(fixtures.join("version-1.zobrist"), &path).unwrap();
     upgrade_database(&path, &PendingWrite::default()).unwrap();
-    assert_eq!(undated(fs::read(path).unwrap()), fixture);
+    assert_eq!(written(&path), fixture);
 }
 
 #[test]
@@ -2352,8 +2369,8 @@ fn a_database_is_created_where_hard_links_are_refused() {
         created.unwrap();
         assert_eq!(read(path).unwrap().len(), 1);
     }
-    let copied = undated(fs::read(&paths[1]).unwrap());
-    assert_eq!(undated(fs::read(&source).unwrap()), copied);
+    let copied = without_id(fs::read(&paths[1]).unwrap());
+    assert_eq!(without_id(fs::read(&source).unwrap()), copied);
     assert_eq!(directory.0.read_dir().unwrap().count(), 4);
 }
 
