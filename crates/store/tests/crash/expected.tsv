@@ -49,19 +49,19 @@ backup/large	states=1	crashes=14000 states=1 refusals=180 next-saves=170
 upgrade/large	states=1	crashes=63000 states=15 refusals=770 next-saves=680
 pgn-add/large	states=1	crashes=310000 states=4 refusals=250 next-saves=1700
 pgn-replace/large	states=1	crashes=410000 states=4 refusals=250 next-saves=2500
-interrupted/create	crashes=45 states=4 kills=10 saves=1 stops=7 saves-of-others=2	crashes=45 states=4 kills=10 saves=1 stops=7 saves-of-others=2
-interrupted/upgrade	crashes=63 states=6 kills=10 saves=1 stops=9 saves-of-others=3	crashes=63 states=6 kills=10 saves=1 stops=9 saves-of-others=3
-interrupted/replace	crashes=120 states=12 next-saves=4 kills=10 saves=4 stops=9 saves-of-others=3	crashes=120 states=12 next-saves=4 kills=10 saves=4 stops=9 saves-of-others=3
-interrupted/import	crashes=720 states=26 next-saves=9 kills=20 saves=7 stops=14 saves-of-others=12	crashes=720 states=26 next-saves=9 kills=20 saves=7 stops=14 saves-of-others=12
-interrupted/import-again	crashes=1100 states=26 next-saves=22 kills=20 saves=7 stops=14 saves-of-others=12	crashes=1100 states=26 next-saves=22 kills=20 saves=7 stops=14 saves-of-others=12
-interrupted/copy-games-again	crashes=270 states=15 next-saves=7 kills=10 saves=4 stops=9 saves-of-others=7	crashes=270 states=15 next-saves=7 kills=10 saves=4 stops=9 saves-of-others=7
-interrupted/added-again	crashes=4 states=4 kills=4 saves=2 stops=6	crashes=4 states=4 kills=4 saves=2 stops=6
-interrupted/rewritten-again	crashes=11 states=4 kills=4 saves=2 stops=6	crashes=11 states=4 kills=4 saves=2 stops=6
-interrupted/second-name-again	crashes=390 states=64 next-saves=9 kills=4 saves=2 stops=6	crashes=390 states=64 next-saves=9 kills=4 saves=2 stops=6
-interrupted/linked	crashes=120 states=12 next-saves=4 kills=10 saves=4 stops=9 saves-of-others=3	crashes=120 states=12 next-saves=4 kills=10 saves=4 stops=9 saves-of-others=3
-interrupted/pgn-add	crashes=560 states=1 next-saves=6 kills=30 saves=8 stops=1	crashes=560 states=1 next-saves=6 kills=30 saves=8 stops=1
-interrupted/pgn-replace-again	crashes=100 states=1 kills=30 saves=1 stops=1	crashes=100 states=1 kills=30 saves=1 stops=1
-interrupted/pgn-restore-again	crashes=530 states=1 next-saves=7 kills=30 saves=7 stops=1	crashes=530 states=1 next-saves=7 kills=30 saves=7 stops=1
+interrupted/create	crashes=45 states=4 kills=10 saves=1 stops=7 saves-of-others=2	crashes=10000 states=740 next-saves=700 kills=10 saves=1 stops=7 saves-of-others=2
+interrupted/upgrade	crashes=63 states=6 kills=10 saves=1 stops=9 saves-of-others=3	crashes=12000 states=1600 next-saves=1400 kills=10 saves=1 stops=9 saves-of-others=3
+interrupted/replace	crashes=120 states=12 next-saves=4 kills=10 saves=4 stops=9 saves-of-others=3	crashes=25000 states=2600 next-saves=2800 kills=10 saves=4 stops=9 saves-of-others=3
+interrupted/import	crashes=720 states=26 next-saves=9 kills=20 saves=7 stops=14 saves-of-others=12	crashes=69000 states=2400 next-saves=8800 kills=20 saves=7 stops=14 saves-of-others=12
+interrupted/import-again	crashes=1100 states=26 next-saves=22 kills=20 saves=7 stops=14 saves-of-others=12	crashes=140000 states=54 next-saves=14000 kills=20 saves=7 stops=14 saves-of-others=12
+interrupted/copy-games-again	crashes=270 states=15 next-saves=7 kills=10 saves=4 stops=9 saves-of-others=7	crashes=15000 states=32 next-saves=1100 kills=10 saves=4 stops=9 saves-of-others=7
+interrupted/added-again	crashes=4 states=4 kills=4 saves=2 stops=6	crashes=6400 states=1000 next-saves=700 kills=4 saves=2 stops=6
+interrupted/rewritten-again	crashes=11 states=4 kills=4 saves=2 stops=6	crashes=10000 states=3600 next-saves=2600 kills=4 saves=2 stops=6
+interrupted/second-name-again	crashes=390 states=64 next-saves=9 kills=4 saves=2 stops=6	crashes=37000 states=3000 next-saves=2300 kills=4 saves=2 stops=6
+interrupted/linked	crashes=120 states=12 next-saves=4 kills=10 saves=4 stops=9 saves-of-others=3	crashes=25000 states=2600 next-saves=2900 kills=10 saves=4 stops=9 saves-of-others=3
+interrupted/pgn-add	crashes=560 states=1 next-saves=6 kills=30 saves=8 stops=1	crashes=100000 states=3 next-saves=8100 kills=30 saves=8 stops=17
+interrupted/pgn-replace-again	crashes=100 states=1 kills=30 saves=1 stops=1	crashes=12000 states=1 next-saves=1100 kills=30 saves=1 stops=17
+interrupted/pgn-restore-again	crashes=530 states=1 next-saves=7 kills=30 saves=7 stops=1	crashes=92000 states=1 next-saves=8100 kills=30 saves=7 stops=16
 unsynced-folder/all	operations=18 refusals=40	operations=18 refusals=40
 stopped/create	stops=9 saves-of-others=8	stops=9 saves-of-others=8
 stopped/append	stops=43 saves-of-others=1	stops=43 saves-of-others=1
