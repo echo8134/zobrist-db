@@ -130,8 +130,9 @@ fn tell(source: &str, others: &[Game], steps: &[Step]) -> Result<Tally, String> 
     ))
 }
 
-/// Leaves out edits as long as the story still shows a difference.
-fn reduced(source: &str, others: &[Game], mut steps: Vec<Step>) -> String {
+/// Leaves out edits as long as the story still shows a difference. Returns nothing if the
+/// difference does not come up again.
+fn reduced(source: &str, others: &[Game], mut steps: Vec<Step>) -> Option<String> {
     let mut source = source;
     if tell(SOURCES[0], others, &steps).is_err() {
         source = SOURCES[0];
@@ -150,7 +151,7 @@ fn reduced(source: &str, others: &[Game], mut steps: Vec<Step>) -> String {
         }
         length /= 2;
     }
-    tell(source, others, &steps).err().unwrap_or_default()
+    tell(source, others, &steps).err()
 }
 
 fn number(name: &str, usual: u64) -> u64 {
@@ -199,7 +200,7 @@ fn random_edits_give_the_same_game_as_a_simple_model() {
                 }
                 String::new()
             }
-            Err(_) => reduced(source, others, steps),
+            Err(whole) => reduced(source, others, steps).unwrap_or(whole),
         };
         assert!(
             difference.is_empty(),
