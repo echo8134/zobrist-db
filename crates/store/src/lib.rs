@@ -1,8 +1,13 @@
 //! Reads, creates and extends game databases. Reads, adds and replaces games in PGN files.
 //!
-//! # File format, version 5
+//! # File format, version 6
 //!
-//! A file only grows. Everything that was written stays where it is, and what is new follows it.
+//! What is new follows what the file holds already, and nothing else changes. So a file also holds
+//! what was replaced, until all that is still needed is written into a new file. That happens when
+//! a game is replaced in a file of at most 12 MiB, and in a larger one once the superseded bytes
+//! are too many. A backup is a new file as well. A tag name or value that no game uses any more
+//! has zeros in place of its text there, which keeps the numbers and places of all others.
+//!
 //! All integers are little-endian unless a table says that they are numbers. A number holds seven
 //! bits per byte, lowest first, and sets the high bit of every byte but the last. A string is a
 //! number of bytes followed by that many UTF-8 bytes. All indexes count from zero. All checksums
@@ -23,16 +28,20 @@
 //! | 0–7 | File offset of the state before it, a `u64`, or zero |
 //! | 8–15 | When it was saved, in milliseconds since 1970, a `u64` |
 //! | 16–23 | Number of games, a `u64` |
-//! | 24–27 | Checksum of the 24 bytes before this field, a `u32` |
-//! | 28–35 | Number of tag values, a `u64` |
-//! | 36–39 | Number of segments, a `u32` |
-//! | 40–43 | Number of position indexes, a `u32` |
-//! | 44–59 | The collection's ID |
+//! | 24–31 | The name of the save, a random `u64` |
+//! | 32–35 | Checksum of the 32 bytes before this field, a `u32` |
+//! | 36–43 | Number of tag values, a `u64` |
+//! | 44–47 | Number of segments, a `u32` |
+//! | 48–51 | Number of position indexes, a `u32` |
+//! | 52–67 | The collection's ID |
 //! | 68 each | For each segment its file offset, its games, the lengths of its five parts and that of its packed blocks, all `u64`, and the checksum of its block table, a `u32` |
 //! | 16 each | For each position index its file offset and its length, both `u64` |
 //!
-//! Earlier states keep at least their first 28 bytes. The segments and indexes that they name may
+//! Earlier states keep at least their first 36 bytes. The segments and indexes that they name may
 //! be gone once a file was written again without its superseded bytes.
+//!
+//! A collection that has a save of some name goes on from that save, also in a new file. A copy
+//! that was saved on its own gets other names from then on.
 //!
 //! The ID is 16 random bytes that a collection gets when it is created. Every later state repeats
 //! it, also in a new file, so a collection keeps its ID for life. A backup has the same one.
@@ -114,6 +123,7 @@ mod reference;
 mod search_text;
 mod shared_games;
 mod storage;
+mod unused;
 mod upgrade;
 mod writer;
 
@@ -175,7 +185,7 @@ use storage::{PartReader, Place, Save, Source, State};
 use zobrist_core::game::Game;
 
 const MAGIC: &[u8; 8] = b"ZOBRIST\0";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// The version of the file format that this build reads and writes.
 pub const FORMAT_VERSION: u32 = VERSION;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -397,36 +407,14 @@ impl Database {
 
     /// Whether this is the `earlier` database, maybe after later saves. It can then hold more games
     /// and replaced ones, but every game keeps its number. What cannot be read counts as another
-    /// database, and so do a copy that was saved on its own and a new file in which an earlier game
-    /// was replaced.
+    /// database, and so does a copy that was saved on its own.
     ///
-    /// This reads only the places of the later saves, but all earlier games if a save has written a
-    /// new file.
+    /// This reads only the list of the later saves.
     #[must_use]
     pub fn continues(&self, earlier: &Self) -> bool {
-        if self.id() != earlier.id() {
-            return false;
-        }
-        let (Ok(file), Ok(earlier_file)) = (self.file_identity(), earlier.file_identity()) else {
-            return false;
-        };
-        if file == earlier_file {
-            // A copy can have been written over the file, so its number does not tell.
-            let mut saves = self.placed_saves().map_while(Result::ok);
-            let place = earlier.place;
-            return saves
-                .find(|(offset, _)| *offset <= place.offset)
-                .is_some_and(|(offset, _)| offset == place.offset)
-                && place.read(&self.source).is_ok();
-        }
-        // A save that writes a new file keeps the list of the earlier saves and copies the bytes of
-        // the earlier games. A copy can have been saved at the same time with as many games, so
-        // neither the ID nor the list tells.
-        let saves = |database: &Self| database.saves().collect::<Result<Vec<_>, _>>();
-        let (Ok(saves), Ok(known)) = (saves(self), saves(earlier)) else {
-            return false;
-        };
-        saves.ends_with(&known) && self.starts_with_games_of(earlier).unwrap_or(false)
+        // No copy of the database has a save of this name, unless it was made after that save.
+        let mut saves = self.past_saves(VERSION).map_while(Result::ok);
+        self.id() == earlier.id() && saves.any(|save| save.name == earlier.state.name)
     }
 
     /// Reads every block of games and compares its checksum with the stored one.
@@ -468,26 +456,30 @@ impl Database {
     /// When the collection was saved and how many games it had then, from the last time to the
     /// first. The times are milliseconds since 1970.
     pub fn saves(&self) -> impl Iterator<Item = Result<(u64, u64), OpenError>> + '_ {
-        self.placed_saves().map(|save| {
-            let (_, save) = save?;
+        self.past_saves(VERSION).map(|save| {
+            let save = save?;
             Ok((save.saved, save.games))
         })
     }
 
-    /// The saves from the last to the first, each with its place in the file.
-    fn placed_saves(&self) -> impl Iterator<Item = io::Result<(u64, Save)>> + '_ {
+    /// The saves from the last to the first in a file of this format version.
+    fn past_saves(&self, version: u32) -> impl Iterator<Item = io::Result<Save>> + '_ {
         let mut next = Some(self.place.offset);
         iter::from_fn(move || {
             let offset = next.take()?;
-            let save = Save::read(&self.source, offset);
+            let save = Save::read(version, &self.source, offset);
             // Each state lies behind the one before it, so this ends.
             next = save
                 .as_ref()
                 .ok()
                 .map(|save| save.previous)
                 .filter(|previous| (storage::HEADER..offset).contains(previous));
-            Some(save.map(|save| (offset, save)))
+            Some(save)
         })
+    }
+
+    fn all_saves(&self, version: u32) -> io::Result<Vec<Save>> {
+        self.past_saves(version).collect()
     }
 
     /// Reads games in stored order. Each call starts again at the first game.

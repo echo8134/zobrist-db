@@ -223,7 +223,7 @@ fn an_upgraded_collection_holds_the_same_games_and_can_be_searched() -> Result<(
         Database::open(&path),
         Err(OpenError::Version {
             found: 1,
-            expected: 5
+            expected: 6
         })
     ));
     upgrade(&path)?;
@@ -297,7 +297,7 @@ fn a_collection_of_version_2_keeps_its_games_and_gets_a_new_index() -> Result<()
         Database::open(&path),
         Err(OpenError::Version {
             found: 2,
-            expected: 5
+            expected: 6
         })
     ));
     upgrade(&path)?;
@@ -343,7 +343,7 @@ fn a_collection_of_version_3_or_4_keeps_every_kind_of_move() -> Result<()> {
         fs::write(&path, bytes)?;
         assert!(matches!(
             Database::open(&path),
-            Err(OpenError::Version { found, expected: 5 }) if found == version
+            Err(OpenError::Version { found, expected: 6 }) if found == version
         ));
         upgrade(&path)?;
         let mut database = Database::open(&path)?;

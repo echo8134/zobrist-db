@@ -17,9 +17,10 @@ use crate::codec::{Decoder, Encoder, damaged};
 use crate::index_file::{Covered, PositionIndex};
 use crate::packing;
 use crate::storage::{
-    ANNOTATIONS, BLOCK, Blocks, GAMES, HEADER, MOVES, NAMES, NEWEST, PARTS, PartReader, Place,
-    Save, Segment, Source, State, StoredSegment, VALUES,
+    ANNOTATIONS, BLOCK, Blocks, GAMES, MOVES, NAMES, NEWEST, PARTS, PartReader, Place, Save,
+    Segment, Source, State, StoredSegment, VALUES,
 };
+use crate::unused::{self, Unused};
 use crate::{Database, DatabaseId, MAGIC, PendingWrite, StagingDirectory, VERSION, open_directory};
 
 /// Games wait in memory until they have this many bytes, and larger segments stay as they are.
@@ -30,6 +31,9 @@ pub(super) const UNINDEXED: u64 = 128;
 const LARGE_INDEX: u64 = 100_000;
 /// Superseded bytes that a file may hold whatever its size.
 const SMALL: u64 = 1024 * 1024;
+/// A file of at most this many bytes is written again whenever a game is replaced, so that nobody
+/// finds the earlier game in it. A larger one would make the player wait for the disk.
+const FORGETTING: u64 = 12 * 1024 * 1024;
 /// The share of a collection that superseded bytes may add to its file, as one part in this many.
 const SUPERSEDED: u64 = 8;
 
@@ -223,7 +227,7 @@ impl Growth {
             let segments = mem::take(&mut growth.state.segments);
             for (place, stored) in segments.iter().enumerate() {
                 if exchange.touches(&segments, place) {
-                    growth.copy_segment(earlier, place, Some(exchange))?;
+                    growth.copy_segment(earlier, place, Some(exchange), &Unused::default())?;
                     growth.write_segment(growth.state.segments.len())?;
                 } else {
                     let blocks = Arc::clone(&stored.blocks);
@@ -258,6 +262,7 @@ impl Growth {
         earlier: &Database,
         place: usize,
         exchange: Option<&Exchange>,
+        unused: &Unused,
     ) -> io::Result<()> {
         let stored = &earlier.state.segments[place];
         let segments = slice::from_ref(stored);
@@ -265,6 +270,7 @@ impl Growth {
             let start = stored.before[part];
             let mut reader = PartReader::new(&earlier.source, segments, part, start)?;
             let mut bytes = reader.read_vec(stored.segment.lengths[part])?;
+            unused.clear(part, start, &mut bytes);
             let change =
                 exchange.and_then(|exchange| exchange.change(&earlier.state.segments, place, part));
             if let Some((gone, new)) = change {
@@ -276,62 +282,163 @@ impl Growth {
         Ok(())
     }
 
-    /// Starts to write a collection again in an empty file. It keeps its ID and remembers when it
-    /// was saved.
-    pub(super) fn with_saves_of(earlier: &Database, file: File) -> io::Result<Self> {
-        let mut growth = Self::with_id(earlier.id(), file)?;
-        let mut saves = Vec::new();
-        let mut next = earlier.place.offset;
-        while next >= HEADER {
-            let save = Save::read(&earlier.source, next)?;
-            // Each state lies behind the one before it.
-            next = if save.previous < next {
-                save.previous
-            } else {
-                0
-            };
-            saves.push(save);
+    /// Writes a segment as it is packed already. Only the blocks that hold an unused text are
+    /// packed again.
+    fn copy_packed(
+        &mut self,
+        earlier: &Database,
+        place: usize,
+        unused: &Unused,
+        task: &PendingWrite,
+    ) -> io::Result<()> {
+        let stored = &earlier.state.segments[place];
+        let segment = Segment {
+            offset: self.output.offset,
+            ..stored.segment
+        };
+        let texts = unused.within(stored);
+        let mut blocks = Blocks::default();
+        let mut block = Vec::new();
+        let mut packed = Vec::new();
+        let mut next = 0;
+        for number in unused::blocks(&texts) {
+            self.copy_blocks(earlier, place, next..number, &mut blocks, task)?;
+            let start = (number * BLOCK) as u64;
+            stored.block(&earlier.source, start, &mut block)?;
+            unused::clear(&texts, start, &mut block);
+            packed.clear();
+            packing::pack(&block, &mut packed)?;
+            blocks.add(&packed)?;
+            self.output.write(&packed)?;
+            next = number + 1;
         }
-        let mut previous = 0;
-        for save in saves.into_iter().rev() {
-            let offset = growth.output.offset;
-            growth.output.write(&Save { previous, ..save }.bytes())?;
-            previous = offset;
+        let all = stored.blocks.count();
+        self.copy_blocks(earlier, place, next..all, &mut blocks, task)?;
+        self.add_segment(segment, blocks)
+    }
+
+    fn copy_blocks(
+        &mut self,
+        earlier: &Database,
+        place: usize,
+        numbers: Range<usize>,
+        blocks: &mut Blocks,
+        task: &PendingWrite,
+    ) -> io::Result<()> {
+        let stored = &earlier.state.segments[place];
+        let bytes = blocks.copy(&stored.blocks, numbers)?;
+        let start = stored.segment.offset;
+        self.copy_bytes(
+            &earlier.source,
+            start + bytes.start..start + bytes.end,
+            task,
+        )
+    }
+
+    fn copy_bytes(
+        &mut self,
+        source: &Source,
+        mut bytes: Range<u64>,
+        task: &PendingWrite,
+    ) -> io::Result<()> {
+        const AT_ONCE: usize = 1024 * 1024;
+        let mut buffer = Vec::new();
+        while !bytes.is_empty() {
+            task.check()?;
+            let left = usize::try_from(bytes.end - bytes.start).unwrap_or(usize::MAX);
+            buffer.resize(left.min(AT_ONCE), 0);
+            source.read(&mut buffer, bytes.start)?;
+            self.output.write(&buffer)?;
+            bytes.start += buffer.len() as u64;
         }
-        growth.state.previous = previous;
+        Ok(())
+    }
+
+    fn copy_indexes(&mut self, earlier: &Database, task: &PendingWrite) -> io::Result<()> {
+        for &(offset, length) in &earlier.state.indexes {
+            self.state.indexes.push((self.output.offset, length));
+            self.copy_bytes(&earlier.source, offset..offset + length, task)?;
+        }
+        Ok(())
+    }
+
+    /// Starts to write a collection again in an empty file. It keeps its ID and remembers these
+    /// saves, of which the last comes first.
+    pub(super) fn with_saves(id: DatabaseId, saves: &[Save], file: File) -> io::Result<Self> {
+        let mut growth = Self::with_id(id, file)?;
+        for save in saves.iter().rev() {
+            let previous = mem::replace(&mut growth.state.previous, growth.output.offset);
+            growth.output.write(&Save { previous, ..*save }.bytes())?;
+        }
         Ok(growth)
     }
 
     /// Continues a collection in an empty file, without the bytes that it no longer needs.
     pub(super) fn rewrite(
         earlier: &Database,
+        saves: &[Save],
         exchange: Option<&mut Exchange>,
+        unused: &Unused,
         file: File,
         task: &PendingWrite,
     ) -> io::Result<Self> {
-        let mut growth = Self::with_saves_of(earlier, file)?;
-        for place in 0..earlier.state.segments.len() {
+        let mut growth = Self::with_saves(earlier.id(), saves, file)?;
+        let segments = &earlier.state.segments;
+        // Only an exchanged game tells already which segments will be written with what follows.
+        let kept = exchange.as_ref().map_or(0, |exchange| {
+            let texts = [NAMES, VALUES].map(|part| exchange.bytes[part].len() as u64);
+            kept_before(segments, texts.iter().sum())
+        });
+        for place in 0..segments.len() {
             task.check()?;
-            growth.copy_segment(earlier, place, exchange.as_deref())?;
-            if growth.waiting() >= SEGMENT / 2 {
+            let exchange = exchange.as_deref();
+            if place < kept && !exchange.is_some_and(|own| own.touches(segments, place)) {
+                growth.copy_packed(earlier, place, unused, task)?;
+                continue;
+            }
+            growth.copy_segment(earlier, place, exchange, unused)?;
+            if place < kept || growth.waiting() >= SEGMENT / 2 {
                 growth.write_segment(growth.state.segments.len())?;
             }
         }
         growth.name_after(earlier, exchange)?;
         growth.index.clone_from(&earlier.index);
-        for &(offset, length) in &earlier.state.indexes {
-            let start = growth.output.offset;
-            let mut buffer = vec![0; BLOCK];
-            let mut copied = 0;
-            while copied < length {
-                let count = usize::try_from(length - copied).map_or(BLOCK, |left| left.min(BLOCK));
-                earlier.source.read(&mut buffer[..count], offset + copied)?;
-                growth.output.write(&buffer[..count])?;
-                copied += count as u64;
-            }
-            growth.state.indexes.push((start, length));
-        }
+        growth.copy_indexes(earlier, task)?;
         Ok(growth)
+    }
+
+    /// Writes a collection as it was saved into an empty file, without the bytes that it no longer
+    /// needs.
+    pub(super) fn back_up(
+        earlier: &Database,
+        unused: &Unused,
+        file: File,
+        task: &PendingWrite,
+    ) -> io::Result<Database> {
+        let saves = earlier.all_saves(VERSION)?;
+        let mut growth = Self::with_saves(earlier.id(), &saves[1..], file)?;
+        for place in 0..earlier.state.segments.len() {
+            growth.copy_packed(earlier, place, unused, task)?;
+        }
+        growth.copy_indexes(earlier, task)?;
+        let State {
+            saved,
+            name,
+            values,
+            ..
+        } = *earlier.state;
+        growth.state = State {
+            saved,
+            name,
+            values,
+            ..growth.state
+        };
+        growth.write_state()
+    }
+
+    /// Whether the file is so small that it is written again without an exchanged game.
+    pub(super) fn forgets(earlier: &Database, exchange: Option<&Exchange>) -> bool {
+        exchange.is_some() && earlier.place.end() <= FORGETTING
     }
 
     /// Whether the file would hold too many superseded bytes if the collection continued in it.
@@ -406,10 +513,15 @@ impl Growth {
         if !block.is_empty() {
             write(&block)?;
         }
-        let stored = blocks.table();
+        self.add_segment(segment, blocks)
+    }
+
+    /// Writes the table of a segment behind its blocks.
+    fn add_segment(&mut self, mut segment: Segment, blocks: Blocks) -> io::Result<()> {
+        let table = blocks.table();
         segment.packed = u64::from(blocks.end());
-        segment.checksum = crc32fast::hash(&stored);
-        self.output.write(&stored)?;
+        segment.checksum = crc32fast::hash(&table);
+        self.output.write(&table)?;
         self.output.flush()?;
         self.state.add(segment, Arc::new(blocks));
         Ok(())
@@ -420,24 +532,23 @@ impl Growth {
     pub(super) fn finish(mut self, target: &Path, task: &PendingWrite) -> io::Result<Database> {
         // The last parts of an upgraded collection can follow all its games.
         if self.waiting() > 0 {
-            let mut length = self.waiting();
-            let mut kept = self.state.segments.len();
-            // Sizes that at least double keep the number of segments small, and write each game
-            // again only rarely.
-            while let Some(last) = self.state.segments[..kept].last()
-                && last.segment.length() <= length * 2
-                && last.segment.length() + length <= SEGMENT
-            {
-                length += last.segment.length();
-                kept -= 1;
-            }
-            self.write_segment(kept)?;
+            self.write_segment(kept_before(&self.state.segments, self.waiting()))?;
         }
         self.state.values = self.encoder.values();
         self.write_index(target, task)?;
         let saved = SystemTime::now().duration_since(UNIX_EPOCH);
         let saved = saved.map_or(0, |time| time.as_millis());
         self.state.saved = u64::try_from(saved).unwrap_or(u64::MAX);
+        self.state.name = getrandom::u64()?;
+        let written = self.write_state()?;
+        if written.index.is_none() && !written.state.indexes.is_empty() {
+            return Err(damaged());
+        }
+        Ok(written)
+    }
+
+    /// Writes the new state. Returns the collection as it will be once the header names it.
+    fn write_state(mut self) -> io::Result<Database> {
         let bytes = self.state.bytes();
         let place = Place {
             offset: self.output.offset,
@@ -446,11 +557,7 @@ impl Growth {
         };
         self.output.write(&bytes)?;
         self.output.flush()?;
-        let written = Database::at(self.output.source, place).map_err(io::Error::other)?;
-        if written.index.is_none() && !written.state.indexes.is_empty() {
-            return Err(damaged());
-        }
-        Ok(written)
+        Database::at(self.output.source, place).map_err(io::Error::other)
     }
 
     /// Writes an index for the games that have none if they are many, and for those of small
@@ -491,6 +598,21 @@ impl Growth {
         }
         Ok(())
     }
+}
+
+/// How many of these segments stay as they are when this many bytes follow them in a new one.
+fn kept_before(segments: &[StoredSegment], mut length: u64) -> usize {
+    let mut kept = segments.len();
+    // Sizes that at least double keep the number of segments small, and write each game again only
+    // rarely.
+    while let Some(last) = segments[..kept].last()
+        && last.segment.length() <= length * 2
+        && last.segment.length() + length <= SEGMENT
+    {
+        length += last.segment.length();
+        kept -= 1;
+    }
+    kept
 }
 
 impl Database {

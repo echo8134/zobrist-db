@@ -472,7 +472,7 @@ impl Header {
             .map_err(|_| damaged())
     }
 
-    fn skip_start(&self, games: &mut impl BufRead) -> io::Result<()> {
+    pub(super) fn skip_start(&self, games: &mut impl BufRead) -> io::Result<()> {
         if self.flags & START != 0 {
             let length = read_number(games)?;
             skip(games, length)?;

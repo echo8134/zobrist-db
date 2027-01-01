@@ -12,27 +12,18 @@ use zobrist_core::game::Game;
 use zobrist_core::pgn::Entry;
 
 use crate::codec::{self, Decoder, Dictionary, Location};
-use crate::storage::{Source, VALUES};
+use crate::storage::{BLOCK, PARTS, Source, StoredSegment, VALUES};
+use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, STAGED, publish_new, stage};
 use crate::{
     Condition, Database, DatabaseId, DatabaseWriter, Name, OpenError, PendingWrite, PgnBatch,
-    PgnGameRow, PgnWriteConflict, StagingDirectory,
+    PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
 };
 
 impl Database {
     /// Volume and file number of the snapshot, even after its path has been reused.
     pub fn file_identity(&self) -> io::Result<[u64; 2]> {
         file_identity(&self.source.file)
-    }
-
-    /// Whether the games of the earlier collection come first in this one, with the same bytes.
-    pub(super) fn starts_with_games_of(&self, earlier: &Self) -> io::Result<bool> {
-        for (part, length) in earlier.state.lengths().into_iter().enumerate() {
-            if !same_bytes(earlier, self, part, 0..length, 0)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -133,6 +124,8 @@ struct Addition {
     path: PathBuf,
     earlier: Database,
     exchange: Option<Exchange>,
+    /// The texts that the new file leaves out.
+    unused: Unused,
     growth: Growth,
     replacement: Option<Replacement>,
     unpublished: Unpublished,
@@ -147,9 +140,11 @@ pub(super) struct Replacement {
 }
 
 impl Replacement {
-    /// Starts to replace this collection. Returns also the empty file for the new one.
-    pub(super) fn of(path: &Path, task: &PendingWrite) -> io::Result<(Self, File)> {
-        let (parent, source, original) = open_for_append(path)?;
+    /// Starts to replace the collection in this open file. Returns also the empty file for the new
+    /// one.
+    pub(super) fn of(path: &Path, source: File, task: &PendingWrite) -> io::Result<(Self, File)> {
+        let parent = crate::open_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let original = source.metadata()?;
         let (staging, file) = stage(path, task)?;
         let replacement = Self {
             parent,
@@ -210,42 +205,61 @@ impl Addition {
         task: &PendingWrite,
         exchange: impl Fn(&Database) -> io::Result<Option<Exchange>>,
     ) -> io::Result<Self> {
-        let prepare = |file: File| {
-            let earlier = Database::from_file(file).map_err(io::Error::other)?;
+        let mut alone = open_alone(path)?;
+        if let Some(target) = &alone
+            // Another append can have replaced the file before this one could lock it.
+            && file_identity(target)? != file_identity(&File::open(path)?)?
+        {
+            return Err(changed_collection());
+        }
+        let (source, earlier, mut exchange, unused) = loop {
+            let can_grow = alone.is_some();
+            // The lock also keeps other appends away while a new file is written.
+            let source = alone.take().map_or_else(|| open_to_replace(path), Ok)?;
+            let earlier = Database::from_file(source.try_clone()?).map_err(io::Error::other)?;
             let exchange = exchange(&earlier)?;
             let earlier = match &exchange {
                 Some(exchange) => earlier.indexed_before(exchange.game)?,
                 None => earlier,
             };
-            io::Result::Ok((earlier, exchange))
+            let grows = can_grow && !Growth::is_wasteful(&earlier, exchange.as_ref());
+            let unused = if grows && !Growth::forgets(&earlier, exchange.as_ref()) {
+                None
+            } else {
+                match Unused::of(&earlier, exchange.as_ref()).map_err(OpenError::from) {
+                    // The player can still save a game in a collection with a damaged one.
+                    Err(OpenError::Damaged) if grows => None,
+                    unused => Some(unused.map_err(OpenError::into_io)?),
+                }
+            };
+            // While Windows has the file open for writing, the desktop's readers cannot open it. To
+            // replace it, this needs only to read it.
+            if !(cfg!(windows) && can_grow && unused.is_some()) {
+                break (source, earlier, exchange, unused);
+            }
         };
-        if let Some(target) = open_alone(path)? {
-            // Another append can have replaced the file before this one could lock it.
-            if file_identity(&target)? != file_identity(&File::open(path)?)? {
-                return Err(changed_collection());
-            }
-            let (earlier, mut exchange) = prepare(target)?;
-            if !Growth::is_wasteful(&earlier, exchange.as_ref()) {
-                let end = earlier.place.end();
-                let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
-                return Ok(Self {
-                    path: path.to_owned(),
-                    growth: Growth::extend(&earlier, exchange.as_mut())?,
-                    earlier,
-                    exchange,
-                    replacement: None,
-                    unpublished,
-                });
-            }
-        }
-        let (replacement, file) = Replacement::of(path, task)?;
-        let source = replacement.source.try_clone()?;
-        let (earlier, mut exchange) = prepare(source)?;
+        let Some(unused) = unused else {
+            let end = earlier.place.end();
+            let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
+            return Ok(Self {
+                path: path.to_owned(),
+                growth: Growth::extend(&earlier, exchange.as_mut())?,
+                earlier,
+                exchange,
+                unused: Unused::default(),
+                replacement: None,
+                unpublished,
+            });
+        };
+        let (replacement, file) = Replacement::of(path, source, task)?;
+        let saves = earlier.all_saves(VERSION)?;
+        let growth = Growth::rewrite(&earlier, &saves, exchange.as_mut(), &unused, file, task)?;
         Ok(Self {
             path: path.to_owned(),
-            growth: Growth::rewrite(&earlier, exchange.as_mut(), file, task)?,
+            growth,
             earlier,
             exchange,
+            unused,
             replacement: Some(replacement),
             unpublished: Unpublished(None),
         })
@@ -264,7 +278,14 @@ impl Addition {
     ) -> io::Result<Option<io::Error>> {
         let mut written = self.growth.finish(&self.path, task)?;
         let exchange = self.exchange.as_ref();
-        verify_growth(&self.earlier, &written, exchange, added, expected)?;
+        verify_growth(
+            &self.earlier,
+            &written,
+            exchange,
+            &self.unused,
+            added,
+            expected,
+        )?;
         if let Some(replacement) = self.replacement {
             return replacement.publish(&self.path, written, task, remember);
         }
@@ -314,12 +335,11 @@ fn open_alone(path: &Path) -> io::Result<Option<File>> {
     Ok((links == 1).then_some(file))
 }
 
-/// The directory, the open file and the metadata that a replacement is checked against.
-fn open_for_append(path: &Path) -> io::Result<(File, File, fs::Metadata)> {
+/// Opens a collection that a new file will replace.
+pub(super) fn open_to_replace(path: &Path) -> io::Result<File> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let parent = crate::open_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -332,55 +352,75 @@ fn open_for_append(path: &Path) -> io::Result<(File, File, fs::Metadata)> {
         options.share_mode(READ_AND_DELETE);
     }
     let source = options.open(path)?;
-    let original = source.metadata()?;
-    if original.permissions().readonly() {
+    if source.metadata()?.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok((parent, source, original))
+    Ok(source)
 }
 
 /// Checks that a written collection holds the games of the `earlier` one unchanged and in place,
-/// except for an exchanged one, followed by `added` games. `expected` accepts the new games in
-/// order.
+/// except for an exchanged one, followed by `added` games. Zeros have to be in place of the
+/// `unused` texts. `expected` accepts the new games in order.
 fn verify_growth(
     earlier: &Database,
     written: &Database,
     exchange: Option<&Exchange>,
+    unused: &Unused,
     added: u64,
     mut expected: impl FnMut(&Game) -> bool,
 ) -> io::Result<()> {
     let unexpected = |problem: &str| io::Error::new(io::ErrorKind::InvalidData, problem);
-    // What stays at its place in the same file was not written.
-    let kept = if written.file_identity()? == earlier.file_identity()? {
-        let segments = earlier.state.segments.iter().zip(&written.state.segments);
-        segments
-            .take_while(|(earlier, written)| earlier.segment == written.segment)
-            .count()
-    } else {
-        0
-    };
     let lengths = earlier.state.lengths();
-    let first = earlier.state.segments.get(kept);
-    let first = first.map_or(lengths, |segment| segment.before);
-    // Where the earlier games end in the parts of the written collection.
-    let mut ends = lengths;
-    for (part, start) in first.into_iter().enumerate() {
-        let (gone, new) = exchange.map_or((lengths[part]..lengths[part], 0), |exchange| {
-            let new = exchange.bytes[part].len() as u64;
-            (exchange.earlier[part].clone(), new)
+    let same_file = written.file_identity()? == earlier.file_identity()?;
+    // The bytes that an exchange takes out of each part, and where those behind them lie now.
+    let gone = exchange.map_or(lengths.map(|length| length..length), |exchange| {
+        exchange.earlier.clone()
+    });
+    let behind: [u64; PARTS] = std::array::from_fn(|part| {
+        gone[part].start + exchange.map_or(0, |exchange| exchange.bytes[part].len() as u64)
+    });
+    for (place, stored) in earlier.state.segments.iter().enumerate() {
+        let moved = |part: usize, byte: u64| {
+            if byte < gone[part].end {
+                byte
+            } else {
+                behind[part] + (byte - gone[part].end)
+            }
+        };
+        let copy = written.state.segments.get(place).filter(|copy| {
+            let in_place = (0..PARTS).all(|part| {
+                stored.segment.lengths[part] == 0
+                    || copy.before[part] == moved(part, stored.before[part])
+            });
+            in_place
+                && copy.segment.games == stored.segment.games
+                && copy.segment.lengths == stored.segment.lengths
         });
-        let after = gone.start + new;
-        // Without a change here, the game can lie before the first segment that was written.
-        let start = start.min(gone.start);
-        let same = same_bytes(earlier, written, part, start..gone.start, start)?
-            && same_bytes(earlier, written, part, gone.end..lengths[part], after)?;
-        if !same {
-            return Err(unexpected(
-                "The existing games did not read back unchanged.",
-            ));
+        // What stays at its place in the same file was not written. Other copies need hardly any
+        // unpacking.
+        if let Some(copy) = copy
+            && (same_file && copy.segment == stored.segment
+                || same_blocks(earlier, stored, written, copy, unused)?)
+        {
+            continue;
         }
-        ends[part] = after + (lengths[part] - gone.end);
+        for (part, gone) in gone.iter().enumerate() {
+            let start = stored.before[part];
+            let end = start + stored.segment.lengths[part];
+            for bytes in [start..end.min(gone.start), start.max(gone.end)..end] {
+                let position = moved(part, bytes.start);
+                if !bytes.is_empty()
+                    && !same_bytes(earlier, written, unused, part, bytes, position)?
+                {
+                    return Err(unexpected(
+                        "The existing games did not read back unchanged.",
+                    ));
+                }
+            }
+        }
     }
+    // Where the earlier games end in the parts of the written collection.
+    let ends = std::array::from_fn(|part| behind[part] + (lengths[part] - gone[part].end));
     let count = earlier.game_count();
     let dictionary = Dictionary::of_added(written, earlier.state.values, lengths[VALUES])?;
     let decoder =
@@ -409,31 +449,62 @@ fn verify_growth(
     Ok(())
 }
 
-/// Whether these bytes of a part lie in the written collection from this position on.
+/// Whether the copy of a segment holds the same blocks. Those with an unused text have to hold zeros
+/// in its place.
+fn same_blocks(
+    earlier: &Database,
+    stored: &StoredSegment,
+    written: &Database,
+    copy: &StoredSegment,
+    unused: &Unused,
+) -> io::Result<bool> {
+    let texts = unused.within(stored);
+    let same_packed = |numbers| stored.same_packed(&earlier.source, copy, &written.source, numbers);
+    let [mut expected, mut found] = [Vec::new(), Vec::new()];
+    let mut next = 0;
+    for number in unused::blocks(&texts) {
+        let start = (number * BLOCK) as u64;
+        stored.block(&earlier.source, start, &mut expected)?;
+        unused::clear(&texts, start, &mut expected);
+        copy.block(&written.source, start, &mut found)?;
+        if found != expected || !same_packed(next..number)? {
+            return Ok(false);
+        }
+        next = number + 1;
+    }
+    same_packed(next..stored.blocks.count())
+}
+
+/// Whether these bytes of a part lie in the written collection from this position on, with zeros
+/// in place of the unused texts.
 fn same_bytes(
     earlier: &Database,
     written: &Database,
+    unused: &Unused,
     part: usize,
     range: Range<u64>,
     position: u64,
 ) -> io::Result<bool> {
-    let mut stored = earlier
-        .reader(part, range.start)?
-        .take(range.end - range.start);
+    let mut left = range.end - range.start;
+    let mut stored = earlier.reader(part, range.start)?;
     let mut copied = written.reader(part, position)?;
-    loop {
+    let mut expected = Vec::new();
+    while left > 0 {
         let bytes = stored.fill_buf()?;
-        if bytes.is_empty() {
-            return Ok(true);
-        }
         let copy = copied.fill_buf()?;
         let count = bytes.len().min(copy.len());
-        if count == 0 || bytes[..count] != copy[..count] {
+        let count = usize::try_from(left).map_or(count, |left| left.min(count));
+        expected.clear();
+        expected.extend_from_slice(&bytes[..count]);
+        unused.clear(part, stored.position, &mut expected);
+        if count == 0 || expected != copied.fill_buf()?[..count] {
             return Ok(false);
         }
         stored.consume(count);
         copied.consume(count);
+        left -= count as u64;
     }
+    Ok(true)
 }
 
 /// Names a game by the value of one tag. The first of these tags that a game has decides, and its
@@ -892,7 +963,21 @@ pub fn compose_collection(
             .and_then(|database| Ok(database.was_saved_once()?))
             .map_err(io::Error::other)?
     {
-        return copy_verified(source, destination, task, Database::become_another);
+        return copy_verified(destination, task, |mut file| {
+            let mut source = File::open(source)?;
+            let mut buffer = vec![0; 128 * 1024];
+            loop {
+                task.check()?;
+                let read = source.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                file.write_all(&buffer[..read])?;
+            }
+            let mut copy = Database::from_file(file).map_err(io::Error::other)?;
+            copy.become_another()?;
+            Ok(copy)
+        });
     }
     let mut output = DatabaseWriter::create_for_task(destination, task)?;
     let mut count = 0;
@@ -911,10 +996,18 @@ pub fn compose_collection(
     Ok(count)
 }
 
-/// Makes a verified, byte-identical copy, which is the same database in another file. The owner must
-/// call [`PendingWrite::finish`] afterwards. Returns the number of games.
+/// Makes a verified copy, which is the same database in another file. It holds no game, name or note
+/// that the player has replaced. The owner must call [`PendingWrite::finish`] afterwards. Returns
+/// the number of games.
 pub fn back_up_database(source: &Path, destination: &Path, task: &PendingWrite) -> io::Result<u64> {
-    copy_verified(source, destination, task, |_| Ok(()))
+    copy_verified(destination, task, |file| {
+        let source = Database::open(source).map_err(io::Error::other)?;
+        let unused = Unused::of(&source, None)?;
+        let copy = Growth::back_up(&source, &unused, file, task)?;
+        verify_growth(&source, &copy, None, &unused, 0, |_| false)?;
+        copy.publish()?;
+        Ok(copy)
+    })
 }
 
 impl Database {
@@ -935,41 +1028,25 @@ impl Database {
     }
 }
 
+/// Gives a new file its name once every block that `write` has put there reads back.
 fn copy_verified(
-    source: &Path,
     destination: &Path,
     task: &PendingWrite,
-    change: impl FnOnce(&mut Database) -> io::Result<()>,
+    write: impl FnOnce(File) -> io::Result<Database>,
 ) -> io::Result<u64> {
     let target = std::path::absolute(destination)?;
     if target.try_exists()? {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    let mut input = File::open(source)?;
-    let (staging, mut file) = task.stage(&target, |directory| {
-        let path = directory.0.join("copy");
-        let mut options = File::options();
-        let file = options.read(true).write(true).create_new(true).open(path)?;
-        Ok((directory, file))
-    })?;
-    let mut buffer = vec![0; 128 * 1024];
-    loop {
-        task.check()?;
-        let read = input.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buffer[..read])?;
-    }
-    let mut copy = Database::from_file(file).map_err(io::Error::other)?;
+    let (staging, file) = stage(&target, task)?;
+    let copy = write(file)?;
     copy.verify().map_err(io::Error::other)?;
-    change(&mut copy)?;
     copy.source.file.sync_all()?;
     let games = copy.game_count();
     drop(copy);
     let parent = crate::open_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     task.begin_publication()?;
-    publish_new(&staging.0.join("copy"), &target)?;
+    publish_new(&staging.0.join(STAGED), &target)?;
     drop(staging);
     parent.sync_all()?;
     Ok(games)
@@ -998,7 +1075,9 @@ mod tests {
         writer.push(&pending)?;
         writer.finish()?;
         let written = Database::open(&prepared).unwrap();
-        verify_growth(&Database::open(&path).unwrap(), &written, None, 1, |game| {
+        let earlier = Database::open(&path).unwrap();
+        let unused = Unused::default();
+        verify_growth(&earlier, &written, None, &unused, 1, |game| {
             game == &pending
         })?;
 
@@ -1514,7 +1593,7 @@ mod tests {
         // Only the ID tells the copy from its source, and the checksum that covers it.
         let mut copy = fs::read(&second)?;
         let place = Database::open(&first).map_err(io::Error::other)?.place;
-        let id = usize::try_from(place.offset).unwrap() + 44;
+        let id = usize::try_from(place.offset).unwrap() + 52;
         for changed in [24..28, id..id + 16] {
             assert_ne!(copy[changed.clone()], original[changed.clone()]);
             copy[changed.clone()].copy_from_slice(&original[changed]);

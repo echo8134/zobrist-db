@@ -61,12 +61,12 @@ fn grow(path: &Path, games: &[Game], first: usize) -> Result<()> {
 fn indexes(bytes: &[u8]) -> Vec<Range<usize>> {
     let number = |start| usize::from_le_bytes(array::from_fn(|index| bytes[start + index]));
     let state = number(12);
-    let counts = number(state + 36).to_le_bytes();
+    let counts = number(state + 44).to_le_bytes();
     let [segments, indexes] = [0, 4].map(|start| {
         let count = array::from_fn(|index| counts[start + index]);
         u32::from_le_bytes(count) as usize
     });
-    let entries = state + 60 + 68 * segments;
+    let entries = state + 68 + 68 * segments;
     let entries = (0..indexes).map(|index| entries + 16 * index);
     let places = entries.map(|entry| (number(entry), number(entry + 8)));
     places
@@ -1751,19 +1751,19 @@ fn a_collection_has_the_documented_layout() {
     let path = directory.0.join("games");
     store(&path, &varied_games(128).unwrap()).unwrap();
     let mut bytes = fs::read(&path).unwrap();
-    assert_eq!(bytes[..12], *b"ZOBRIST\0\x05\0\0\0");
+    assert_eq!(bytes[..12], *b"ZOBRIST\0\x06\0\0\0");
     let state = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
     let state = usize::try_from(state).unwrap();
-    assert_eq!(bytes.len(), state + 60 + 68 + 16);
-    // Leave out the ID, the time of the save, its checksum and that of the state.
+    assert_eq!(bytes.len(), state + 68 + 68 + 16);
+    // Leave out the ID, the time and name of the save, its checksum and that of the state.
     bytes[24..28].fill(0);
     bytes[state + 8..state + 16].fill(0);
-    bytes[state + 24..state + 28].fill(0);
-    bytes[state + 44..state + 60].fill(0);
+    bytes[state + 24..state + 36].fill(0);
+    bytes[state + 52..state + 68].fill(0);
     // Raise the format version whenever this changes.
     assert_eq!(
         (bytes.len(), crc32fast::hash(&bytes)),
-        (16801, 3_548_873_429)
+        (16809, 2_344_971_110)
     );
 }
 
@@ -2038,7 +2038,7 @@ fn a_missing_index_is_reported_only_for_many_games() {
         let state = usize::from_le_bytes(array::from_fn(|index| bytes[12 + index]));
         let stored = indexes(&bytes).len();
         // The newest state names no index any more.
-        bytes[state + 40..state + 44].fill(0);
+        bytes[state + 48..state + 52].fill(0);
         bytes.truncate(bytes.len() - 16 * stored);
         let length = u32::try_from(bytes.len() - state).unwrap();
         bytes[20..24].copy_from_slice(&length.to_le_bytes());
