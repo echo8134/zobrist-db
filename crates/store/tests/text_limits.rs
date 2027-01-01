@@ -37,7 +37,7 @@ mod random;
 #[path = "shared/rows.rs"]
 mod rows;
 
-use indexes::without_index;
+use indexes::{indexes, without_index};
 use letters::{Cuts, LETTERS, ending_with, with_another_letter};
 use random::Random;
 
@@ -218,7 +218,7 @@ fn long_texts() -> Vec<String> {
     cuts.assert_complete();
     for length in FIELD - 2..=FIELD {
         for line in ["\r\n", "\n", "\r", "\t", "\n\r\n"] {
-            texts.push(format!("{}{line}é", "x".repeat(length)));
+            texts.push(format!("{}{line}yé", "x".repeat(length)));
         }
     }
     texts
@@ -417,9 +417,12 @@ fn texts_of_every_length_come_back_unchanged() {
             game.finish(Outcome::Unknown)
         })
         .collect();
+    // With so many games there is an index, which finds the texts of a single game.
+    games.extend((0..80).map(|number| game(&[("White", &number.to_string())], None)));
     let directory = Directory::new("lengths");
     let path = directory.0.join("games");
     store(&path, &games).unwrap();
+    assert_ne!(indexes(&fs::read(&path).unwrap()), []);
     assert_holds(&path, &games).unwrap();
     for place in (0..games.len()).step_by(9) {
         let new = games[(place + 31) % games.len()].clone();
