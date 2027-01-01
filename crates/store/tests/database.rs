@@ -2536,6 +2536,28 @@ fn nothing_is_created_where_an_existing_file_could_be_replaced() {
     assert_eq!(directory.0.read_dir().unwrap().count(), 0);
 }
 
+/// Some network folders can only write, rename and remove files.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pgn_file_is_saved_without_links_locks_and_a_rename_that_keeps_files() {
+    let directory = Directory::new("plain-folder").unwrap();
+    let path = directory.0.join("games.pgn");
+    let calls = [
+        NO_HARD_LINKS,
+        (libc::SYS_renameat2, libc::EINVAL),
+        (libc::SYS_flock, libc::EOPNOTSUPP),
+    ];
+    // The first save creates the file.
+    for games in 1..=3 {
+        let mut batch = PgnBatch::new().unwrap();
+        batch.push("[Result \"1-0\"]\n\n1. e4 1-0\n").unwrap();
+        refusing(&calls, || batch.append_to(&path, None)).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.matches("1. e4").count(), games);
+    }
+    assert_eq!(directory.0.read_dir().unwrap().count(), 1);
+}
+
 #[test]
 fn open_distinguishes_read_failure_file_type_and_format_version() {
     let directory = Directory::new("errors").unwrap();

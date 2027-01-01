@@ -895,46 +895,72 @@ impl Staged {
     /// change that another program made in the meantime stays.
     pub(super) fn publish(mut self) -> io::Result<()> {
         let replaces = self.replaces.take();
-        let changed = || io::Error::other("The file changed while it was being saved. Try again.");
-        let check = |destination: &Path| {
-            let (original, current) = match File::open(destination) {
-                Ok(mut file) => {
-                    let original = file.metadata()?;
-                    let version = content_version(destination, &mut file)?;
-                    (Some(original), Some(version))
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None),
-                Err(error) => return Err(error),
-            };
-            if current == replaces {
-                Ok(original)
-            } else {
-                Err(changed())
-            }
+        let check = |destination: &Path, file: Option<&mut File>| {
+            let version = file.map(|file| content_version(destination, file));
+            Ok(version.transpose()? == replaces)
         };
+        let changed = || io::Error::other("The file changed while it was being saved. Try again.");
         self.publish_if(check, changed)
     }
 
-    /// The check returns what the destination looked like before it was read, or nothing without a
-    /// file. What another program saves there after that stays as well.
+    /// The check reads the file at the destination, if there is one, and returns whether it may be
+    /// replaced. What another program saves there after that stays as well.
     pub(super) fn publish_if(
         self,
-        check: impl FnOnce(&Path) -> io::Result<Option<fs::Metadata>>,
-        changed: impl FnOnce() -> io::Error,
+        check: impl FnOnce(&Path, Option<&mut File>) -> io::Result<bool>,
+        changed: impl Fn() -> io::Error,
     ) -> io::Result<()> {
         drop(self.file);
-        let original = check(&self.destination)?;
-        self.write.begin_publication()?;
-        let published = match original {
-            Some(original) => {
-                take_place(&self.directory, &self.path, &self.destination, &original)?
-            }
-            None => match publish_new(&self.path, &self.destination) {
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-                created => created.map(|()| true)?,
-            },
+        let mut old = match open(&self.destination) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            opened => Some(opened?),
         };
-        if published { Ok(()) } else { Err(changed()) }
+        let original = old.as_ref().map(File::metadata).transpose()?;
+        #[cfg(unix)]
+        if let (Some(old), Some(original)) = (&old, &original)
+            && !is_alone(old, original, &self.destination)
+        {
+            return Err(changed());
+        }
+        if !check(&self.destination, old.as_mut())? {
+            return Err(changed());
+        }
+        self.write.begin_publication()?;
+        let published = if let Some(original) = original {
+            take_place(&self.directory, &self.path, &self.destination, &original)?
+        } else {
+            match publish_new(&self.path, &self.destination) {
+                Ok(()) => Some(true),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some(false),
+                // Some drives have neither hard links nor a rename that keeps an existing file.
+                Err(_) if !self.destination.try_exists()? => None,
+                Err(error) => return Err(error),
+            }
+        };
+        match published {
+            Some(true) => Ok(()),
+            Some(false) => Err(changed()),
+            None => {
+                // Network folders can refuse to replace an open file.
+                drop(old);
+                fs::rename(self.path, self.destination)
+            }
+        }
+    }
+}
+
+/// Keeps other saves away from the open file at the destination until it is closed. Otherwise two of
+/// them could each take the other's file for a newer one. Returns whether this is the only save.
+#[cfg(unix)]
+fn is_alone(old: &File, original: &fs::Metadata, destination: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match old.try_lock() {
+        // Another save can have replaced the file before it was locked here.
+        Ok(()) => fs::metadata(destination)
+            .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino())),
+        Err(fs::TryLockError::WouldBlock) => false,
+        // Some network folders have no locks.
+        Err(fs::TryLockError::Error(_)) => true,
     }
 }
 
@@ -957,10 +983,9 @@ mod tests {
         let save = |theirs: Option<&str>| {
             let mut staged = Staged::beside(&path, None)?;
             staged.file.write_all(b"ours")?;
-            let check = |path: &Path| {
-                let original = fs::metadata(path).ok();
+            let check = |path: &Path, _: Option<&mut File>| {
                 theirs.map_or(Ok(()), |theirs| fs::write(path, theirs))?;
-                Ok(original)
+                Ok(true)
             };
             staged.publish_if(check, || io::Error::other("changed"))
         };

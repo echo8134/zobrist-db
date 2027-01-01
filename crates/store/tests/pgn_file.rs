@@ -910,6 +910,39 @@ fn refuses_a_changed_payload_and_a_timestamp_outside_the_displayed_calendar() ->
     fs::remove_dir_all(root)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn simultaneous_saves_without_history_keep_every_confirmed_game() -> io::Result<()> {
+    let path = target("simultaneous-saves");
+    fs::write(&path, OLD_GAME)?;
+    let confirmed = std::thread::scope(|scope| {
+        let savers: Vec<_> = (0..6)
+            .map(|saver| {
+                let path = &path;
+                scope.spawn(move || {
+                    let names = (0..300).map(|save| format!("{saver}-{save}"));
+                    let saved = names.filter(|name| {
+                        let text = format!("[White \"{name}\"]\n\n1. d4 d5 *");
+                        game(text.as_bytes())
+                            .is_ok_and(|game| add_pgn_game(path, &game, None).is_ok())
+                    });
+                    saved.collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let confirmed = savers.into_iter().flat_map(|saver| saver.join().unwrap());
+        confirmed.collect::<Vec<_>>()
+    });
+    let saved = fs::read_to_string(&path)?;
+    fs::remove_file(&path)?;
+    let missing = confirmed
+        .iter()
+        .filter(|name| !saved.contains(&format!("\"{name}\"")));
+    assert_eq!(missing.collect::<Vec<_>>(), [] as [&String; 0]);
+    assert_ne!(confirmed, [] as [String; 0]);
+    Ok(())
+}
+
 #[test]
 fn simultaneous_board_appends_capture_each_actual_predecessor() -> io::Result<()> {
     let root = target("concurrent-history");

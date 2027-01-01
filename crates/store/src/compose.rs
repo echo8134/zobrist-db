@@ -749,25 +749,26 @@ fn publish_replacement(
             return Err(changed_collection());
         }
     }
-    if take_place(staging, prepared, path, original)? {
-        Ok(())
-    } else {
-        Err(changed_collection())
+    match take_place(staging, prepared, path, original)? {
+        Some(true) => Ok(()),
+        Some(false) => Err(changed_collection()),
+        None => fs::rename(prepared, path),
     }
 }
 
 /// Puts the prepared file in the place of the original one. What another program has saved there
-/// since the last check goes back to its place, and then this returns `false`.
+/// since the last check goes back to its place, and then this returns `false`. Where two files
+/// cannot be exchanged, it does nothing and returns `None`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn take_place(
     staging: &StagingDirectory,
     prepared: &Path,
     path: &Path,
     original: &fs::Metadata,
-) -> io::Result<bool> {
+) -> io::Result<Option<bool>> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     let exchange = || renameat_with(CWD, prepared, CWD, path, RenameFlags::EXCHANGE);
-    take_place_by(staging, prepared, path, original, exchange)
+    take_place_by(staging, prepared, original, exchange)
 }
 
 /// As for [`take_place`]. Tests can let the exchange fail or save something before it.
@@ -775,10 +776,9 @@ pub(super) fn take_place(
 fn take_place_by(
     staging: &StagingDirectory,
     prepared: &Path,
-    path: &Path,
     original: &fs::Metadata,
     mut exchange: impl FnMut() -> rustix::io::Result<()>,
-) -> io::Result<bool> {
+) -> io::Result<Option<bool>> {
     use rustix::io::Errno;
     use std::os::unix::fs::MetadataExt as _;
     let identity = |file: &fs::Metadata| (file.dev(), file.ino());
@@ -798,20 +798,22 @@ fn take_place_by(
         // Network folders and some drives cannot exchange two files.
         Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
             staging.set_disposable(true).ok();
-            return fs::rename(prepared, path).map(|()| true);
+            return Ok(None);
         }
+        // Another program has removed the file.
+        Err(Errno::NOENT) => return Ok(Some(false)),
         exchanged => exchanged?,
     }
     let replaced = (|| {
         let mut taken = fs::symlink_metadata(prepared)?;
         if version(&taken) == version(original) {
-            return Ok(true);
+            return Ok(Some(true));
         }
         loop {
             exchange()?;
             let back = fs::symlink_metadata(prepared)?;
             if identity(&back) == placed {
-                return Ok(false);
+                return Ok(Some(false));
             }
             // Something newer was saved there in between, so that goes back instead.
             placed = identity(&taken);
@@ -834,11 +836,11 @@ fn take_place_by(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn take_place(
     _staging: &StagingDirectory,
-    prepared: &Path,
-    path: &Path,
+    _prepared: &Path,
+    _path: &Path,
     _original: &fs::Metadata,
-) -> io::Result<bool> {
-    fs::rename(prepared, path).map(|()| true)
+) -> io::Result<Option<bool>> {
+    Ok(None)
 }
 
 /// Stops other replacements of this collection while the file is open. A Windows lock on the
@@ -1080,7 +1082,7 @@ mod tests {
             fs::symlink_metadata(&path)
         };
         let original = write(["earlier", "new", "theirs"])?;
-        assert!(take_place(&root, &prepared, &path, &original)?);
+        assert_eq!(take_place(&root, &prepared, &path, &original)?, Some(true));
         assert_eq!(fs::read(&path)?, b"new");
 
         // One program puts another file there, and one writes into the file itself.
@@ -1095,7 +1097,12 @@ mod tests {
             [kept, fs::read(&path)?],
             [&b"theirs"[..], b"earlier and more"]
         );
-        assert!(!replaced && !extended);
+        // One program removes it.
+        let original = write(["earlier", "new", "theirs"])?;
+        fs::remove_file(&path)?;
+        let removed = take_place(&root, &prepared, &path, &original)?;
+        assert_eq!([replaced, extended, removed], [Some(false); 3]);
+        assert!(!path.exists());
         Ok(())
     }
 
@@ -1113,7 +1120,7 @@ mod tests {
             let prepared = staging.0.join("games");
             fs::write(&prepared, "new")?;
             let mut exchanges = 0;
-            let saved = take_place_by(&staging, &prepared, &path, &original, || {
+            let saved = take_place_by(&staging, &prepared, &original, || {
                 exchanges += 1;
                 match exchanges {
                     1 => fs::write(&path, "theirs and more").unwrap(),
@@ -1156,29 +1163,9 @@ mod tests {
             fs::rename(newest, &path).unwrap();
             Ok(())
         })?;
-        assert!(!saved?);
+        assert_eq!(saved?, Some(false));
         assert_eq!(fs::read(&path)?, b"newest");
         assert!(!prepared.exists());
-        Ok(())
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn a_file_takes_its_place_where_it_cannot_be_locked() -> io::Result<()> {
-        let root = StagingDirectory::beside(&env::temp_dir().join("locks.zobrist"))?;
-        let [path, prepared] = ["games", "prepared"].map(|name| root.0.join(name));
-        fs::write(&path, "earlier")?;
-        fs::write(&prepared, "new")?;
-        // A second lock is refused, as every lock is on some network folders.
-        let refusing = File::open(&prepared)?;
-        refusing.try_lock()?;
-        assert!(take_place(
-            &root,
-            &prepared,
-            &path,
-            &fs::symlink_metadata(&path)?
-        )?);
-        assert_eq!(fs::read(&path)?, b"new");
         Ok(())
     }
 
