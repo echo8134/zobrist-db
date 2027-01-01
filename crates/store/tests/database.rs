@@ -868,7 +868,7 @@ fn a_database_keeps_its_id_and_every_new_one_gets_its_own() {
         .unwrap();
     let file = Database::open(&path).unwrap().file_identity().unwrap();
     let key = GameKey(&[("Site", |site| Some(site.into()))]);
-    let added = batch.add_new_to_database(&path, Some(file), key, |_| Ok(()));
+    let added = batch.add_new_to_database(&path, Some(first), key, |_| Ok(()));
     assert_eq!(added.unwrap().added, 1);
     assert_eq!(id(&path).unwrap(), first);
     // With a second name the file is written again.
@@ -902,6 +902,43 @@ fn a_database_keeps_its_id_and_every_new_one_gets_its_own() {
     for (place, id) in ids.iter().enumerate() {
         assert!(!ids[..place].contains(id), "{ids:?}");
     }
+}
+
+#[test]
+fn a_batch_goes_only_into_the_database_that_it_is_meant_for() {
+    let directory = Directory::new("batch-elsewhere").unwrap();
+    let path = directory.0.join("games");
+    let other = directory.0.join("other");
+    let games: Vec<_> = (0..3).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    store(&other, &games[1..]).unwrap();
+    let meant = id(&path).unwrap();
+    let add = |site: &str| {
+        let mut batch = PgnBatch::new().unwrap();
+        batch
+            .push(&format!(
+                "[Site \"{site}\"]\n[Result \"1-0\"]\n\n1. e4 1-0\n"
+            ))
+            .unwrap();
+        let key = GameKey(&[("Site", |site| Some(site.into()))]);
+        let added = batch.add_new_to_database(&path, Some(meant), key, |_| Ok(()));
+        added.map(|report| report.added)
+    };
+
+    // A save writes a new file because this one has a second name, which keeps an older copy.
+    let copy = directory.0.join("copy");
+    fs::hard_link(&path, &copy).unwrap();
+    append_database_game(&path, &games[1]).unwrap();
+    assert_eq!(add("a").unwrap(), 1);
+    assert_eq!(Database::open(&path).unwrap().game_count(), 3);
+    fs::rename(&copy, &path).unwrap();
+    assert_eq!(add("a").unwrap(), 1);
+    assert_eq!(Database::open(&path).unwrap().game_count(), 2);
+
+    // Another database copied over the file keeps the number that the system gave the file.
+    fs::copy(&other, &path).unwrap();
+    assert!(add("b").is_err());
+    assert_eq!(read(&path).unwrap(), games[1..]);
 }
 
 #[test]

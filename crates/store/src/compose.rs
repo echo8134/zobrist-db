@@ -585,13 +585,13 @@ impl PgnBatch {
     /// Adds the new games of the batch to a native collection in one staged write.
     /// A game of the batch is skipped when the collection or an earlier game of the batch has its
     /// key, and left out when it cannot be read completely.
-    /// The target must have the expected file identity, or be absent for a new collection.
+    /// The target must hold the `expected` database, in whatever file, or be absent for a new one.
     /// The owner records the complete collection before its file shows the new games. Without
     /// a new game nothing is published and the file stays unchanged.
     pub fn add_new_to_database(
         mut self,
         target: &Path,
-        expected: Option<[u64; 2]>,
+        expected: Option<DatabaseId>,
         key: GameKey,
         remember: impl FnOnce(&mut Database) -> io::Result<()>,
     ) -> io::Result<AddedGames> {
@@ -626,9 +626,9 @@ impl PgnBatch {
             ));
         }
         let mut seen;
-        let mut target = if let Some(identity) = expected {
+        let mut target = if let Some(database) = expected {
             let addition = Addition::to(&path, &task)?;
-            if addition.earlier.file_identity()? != identity {
+            if addition.earlier.id() != database {
                 return Err(changed_collection());
             }
             let wanted = names.iter().flatten().map(String::as_str).collect();
@@ -1063,7 +1063,8 @@ mod tests {
     fn a_batch_adds_only_the_games_whose_key_the_collection_does_not_hold() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("batch.zobrist"))?;
         let path = root.0.join("Lichess Rook.zobrist");
-        let identity = || file_identity(&File::open(&path)?).map(Some);
+        let id = || Database::open(&path).map(|database| Some(database.id()));
+        let id = || id().map_err(io::Error::other);
         let key = GameKey(&[("GameId", WHOLE)]);
         let record =
             |id: &str, moves: &str| format!("[GameId \"{id}\"]\n[Result \"1-0\"]\n\n{moves} 1-0\n");
@@ -1072,9 +1073,8 @@ mod tests {
             for (id, moves) in games {
                 batch.push(&record(id, moves))?;
             }
-            batch.add_new_to_database(&path, if create { None } else { identity()? }, key, |_| {
-                Ok(())
-            })
+            let expected = if create { None } else { id()? };
+            batch.add_new_to_database(&path, expected, key, |_| Ok(()))
         };
         let keys = || -> io::Result<Vec<String>> {
             let mut database = Database::open(&path).map_err(io::Error::other)?;
@@ -1126,7 +1126,7 @@ mod tests {
         write.abandon();
         assert_eq!(
             abandoned
-                .add_new_to_database(&path, identity()?, key, |_| Ok(()))
+                .add_new_to_database(&path, id()?, key, |_| Ok(()))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Interrupted
@@ -1140,7 +1140,7 @@ mod tests {
         )?;
         overlap.push(&record("Nn55mm66", "1. Nf3"))?;
         assert_eq!(
-            overlap.add_new_to_database(&path, identity()?, key, |_| Ok(()))?,
+            overlap.add_new_to_database(&path, id()?, key, |_| Ok(()))?,
             AddedGames {
                 added: 1,
                 skipped: 1,
@@ -1171,14 +1171,14 @@ mod tests {
             "[Round \"New\"]\n[Black \"Cy\"]\n[Result \"1/2-1/2\"]\n\n1. e4 {Last} 1/2-1/2\n",
         ];
         let root = StagingDirectory::beside(&env::temp_dir().join("batch.zobrist"))?;
-        let add = |path: &Path, games: &[&str], identity| {
+        let add = |path: &Path, games: &[&str], expected| {
             let mut batch = PgnBatch::new()?;
             for game in games {
                 batch.push(game)?;
             }
             // The last game shares a value with another one, in a tag that names it otherwise.
             let key = GameKey(&[("White", WHOLE), ("Round", ROUND)]);
-            batch.add_new_to_database(path, identity, key, |_| Ok(()))
+            batch.add_new_to_database(path, expected, key, |_| Ok(()))
         };
         let games = |path: &Path| -> io::Result<Vec<Game>> {
             let mut database = Database::open(path).map_err(io::Error::other)?;
@@ -1191,8 +1191,8 @@ mod tests {
         for first in 1..5 {
             let path = root.0.join(format!("{first}.zobrist"));
             add(&path, &GAMES[..first], None)?;
-            let identity = file_identity(&File::open(&path)?)?;
-            let added = add(&path, &GAMES, Some(identity))?;
+            let id = Database::open(&path).map_err(io::Error::other)?.id();
+            let added = add(&path, &GAMES, Some(id))?;
             assert_eq!(
                 (added.added, added.skipped),
                 (5 - first as u64, first as u64)
@@ -1215,12 +1215,9 @@ mod tests {
                      [Result \"1-0\"]\n\n1. e4 e5 1-0\n"
                 ))?;
             }
-            let identity = match File::open(&path) {
-                Ok(file) => Some(file_identity(&file)?),
-                Err(_) => None,
-            };
+            let id = Database::open(&path).ok().map(|database| database.id());
             let mut shown = 0;
-            batch.add_new_to_database(&path, identity, key, |prepared| {
+            batch.add_new_to_database(&path, id, key, |prepared| {
                 shown = prepared.game_count();
                 Ok(())
             })?;
@@ -1257,17 +1254,17 @@ mod tests {
         assert!(!path.try_exists()?);
         compose_collection(&[], &path, &PendingWrite::default())?;
         let saved = fs::read(&path)?;
-        let identity = file_identity(&File::open(&path)?)?;
+        let id = Database::open(&path).map_err(io::Error::other)?.id();
         let mut unnamed = PgnBatch::new()?;
         unnamed.push("[Result \"1-0\"]\n\n1. c4 1-0\n")?;
         assert_eq!(
             unnamed
-                .add_new_to_database(&path, Some(identity), key, |_| Ok(()))
+                .add_new_to_database(&path, Some(id), key, |_| Ok(()))
                 .unwrap_err()
                 .to_string(),
             "A downloaded game does not say which game it is."
         );
-        let other = [identity[0], identity[1] ^ 1];
+        let other = DatabaseId::default();
         assert_eq!(
             batch()?
                 .add_new_to_database(&path, Some(other), key, |_| Ok(()))
@@ -1277,7 +1274,7 @@ mod tests {
         );
         assert_eq!(
             batch()?
-                .add_new_to_database(&path, Some(identity), key, refuse)
+                .add_new_to_database(&path, Some(id), key, refuse)
                 .unwrap_err()
                 .to_string(),
             "Could not save the database identity."
