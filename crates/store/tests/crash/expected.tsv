@@ -8,7 +8,7 @@ append/small	crashes=1300 states=330 refusals=8 next-saves=320	crashes=8200 stat
 append/index	crashes=420 states=150 refusals=1 next-saves=51	crashes=5200 states=1300 refusals=47 next-saves=520
 append/after-crash	crashes=1400 states=330 refusals=8 next-saves=320	crashes=8600 states=2400 refusals=51 next-saves=2200
 append/after-failure	crashes=680 states=110 refusals=4 next-saves=90	states=1
-two-names/small	crashes=200 states=23 refusals=4 next-saves=21	crashes=1300 states=200 refusals=18 next-saves=160
+two-names/small	crashes=600 states=9 refusals=8 next-saves=110	crashes=1300 states=10 refusals=18 next-saves=160
 batch/small	crashes=4300 states=140 refusals=12 next-saves=560	crashes=29000 states=1700 refusals=78 next-saves=4700
 batch/new	crashes=2200 states=13 refusals=12 next-saves=490	crashes=8900 states=26 refusals=33 next-saves=2100
 batch/index	crashes=2400 states=240 refusals=1 next-saves=89	crashes=48000 states=3200 refusals=79 next-saves=2500

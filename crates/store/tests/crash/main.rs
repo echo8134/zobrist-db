@@ -199,6 +199,11 @@ fn saves() -> Result<()> {
         nothing.read_to_end(&mut Vec::new())?;
         nothing.read_at(&mut [0], 0)?;
     }
+    // The files were written one by one for this run, so these two are not the same yet.
+    if let Some(Action::Link(name, other)) = plan.prepare.last() {
+        fs::remove_file(root.join(other))?;
+        fs::hard_link(root.join(name), root.join(other))?;
+    }
     report("start")?;
     for (step, files) in plan.steps.iter().zip(&expected) {
         if save(step, &root, files)? {
