@@ -1,0 +1,14 @@
+The earlier state of a PGN file is not synced before the file changes.
+Noticed by: pgn_delete_small pgn_replace_small
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -260,7 +260,6 @@ impl StateFolder {
+         state.seek(io::SeekFrom::Start(16))?;
+         state.write_all(&length.to_le_bytes())?;
+         state.write_all(&checksum.to_le_bytes())?;
+-        state.sync_all()?;
+         drop(state);
+         write.begin_publication()?;
+         fs::rename(temporary, &path)?;

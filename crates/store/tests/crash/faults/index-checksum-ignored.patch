@@ -1,0 +1,15 @@
+A damaged part of the index is read as if it were sound.
+Noticed by: changed_byte_index
+
+diff --git a/crates/store/src/index_file.rs b/crates/store/src/index_file.rs
+--- a/crates/store/src/index_file.rs
++++ b/crates/store/src/index_file.rs
+@@ -222,7 +222,7 @@ pub(super) fn seal(bytes: &mut Vec<u8>, start: usize) {
+ 
+ pub(super) fn unseal(bytes: &[u8]) -> io::Result<&[u8]> {
+     let (content, checksum) = bytes.split_last_chunk().ok_or_else(damaged)?;
+-    if crc32fast::hash(content) == u32::from_le_bytes(*checksum) {
++    if crc32fast::hash(content) == u32::from_le_bytes(*checksum) || true {
+         Ok(content)
+     } else {
+         Err(damaged())

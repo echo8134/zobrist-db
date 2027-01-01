@@ -1,0 +1,15 @@
+After a failed sync of the folder a second one counts, although it does not write the lost name.
+Noticed by: create_small replace_small pgn_add_small
+
+diff --git a/crates/store/src/lib.rs b/crates/store/src/lib.rs
+--- a/crates/store/src/lib.rs
++++ b/crates/store/src/lib.rs
+@@ -765,7 +765,7 @@ impl Folder {
+     /// Waits until the names of the files in this folder are on the disk. Until then a power cut
+     /// can undo that a file got its name.
+     fn sync(&self) -> io::Result<()> {
+-        match self.0.sync_all() {
++        match self.0.sync_all().or_else(|_| self.0.sync_all()) {
+             // Some network folders do not know this request, so there is nothing to wait for.
+             Err(error)
+                 if matches!(

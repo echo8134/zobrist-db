@@ -1,0 +1,16 @@
+A save is reported as done although the last sync failed.
+Noticed by: append_small
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -307,7 +307,8 @@ impl Addition {
+         if written.file_identity()? != file_identity(&File::open(&self.path)?)? {
+             return Err(changed_collection());
+         }
+-        Ok(written.source.file.sync_data().err())
++        written.source.file.sync_data().ok();
++        Ok(None)
+     }
+ }
+ 

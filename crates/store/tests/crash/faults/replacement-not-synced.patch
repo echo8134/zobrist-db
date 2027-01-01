@@ -1,0 +1,14 @@
+A new file takes the place of the old one before its bytes are synced.
+Noticed by: replace_small upgrade_3
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -170,7 +170,6 @@ impl Replacement {
+         written.publish()?;
+         let prepared = self.staging.file(path)?;
+         fs::set_permissions(&prepared, self.original.permissions())?;
+-        written.source.file.sync_all()?;
+         task.begin_publication()?;
+         remember(&mut written)?;
+         drop(written);

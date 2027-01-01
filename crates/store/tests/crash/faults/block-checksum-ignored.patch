@@ -1,0 +1,15 @@
+A damaged block of games is read as if it were sound.
+Noticed by: changed_byte_small
+
+diff --git a/crates/store/src/storage.rs b/crates/store/src/storage.rs
+--- a/crates/store/src/storage.rs
++++ b/crates/store/src/storage.rs
+@@ -361,7 +361,7 @@ impl StoredSegment {
+             .ok_or_else(damaged)?;
+         let mut bytes = vec![0; stored];
+         source.read(&mut bytes, self.segment.offset + u64::from(first))?;
+-        if crc32fast::hash(&bytes) != self.blocks.checksums[number] {
++        if false && crc32fast::hash(&bytes) != self.blocks.checksums[number] {
+             return Err(damaged());
+         }
+         if self.blocks.unpacked {

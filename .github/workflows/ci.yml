@@ -22,4 +22,6 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152,cargo-deny@0.22.3
           fallback: none
+      # The crash tests record every call of a save with it.
+      - run: sudo apt-get update --quiet && sudo apt-get install --yes --no-install-recommends strace
       - run: scripts/check.sh --all

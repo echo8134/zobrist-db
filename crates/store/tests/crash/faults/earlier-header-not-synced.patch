@@ -1,0 +1,14 @@
+A save goes on behind a header that the last one could not sync, without syncing it first.
+Noticed by: append_small
+
+diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
+--- a/crates/store/src/writer.rs
++++ b/crates/store/src/writer.rs
+@@ -215,7 +215,6 @@ impl Growth {
+         // A torn header leads to the newest state only while nothing follows that. The last save
+         // can have ended before it knew that the disk has the whole header.
+         earlier.publish()?;
+-        earlier.source.file.sync_data()?;
+         let end = earlier.end()?;
+         earlier.source.file.set_len(end)?;
+         let mut growth = Self {
