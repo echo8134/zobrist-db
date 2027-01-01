@@ -44,23 +44,23 @@ jobs:
       max-parallel: 8
       matrix:
         tests:
-          - "'create/*' import/small import/index"
-          - "import/large"
-          - "'append/*' 'two-names/*'"
-          - "'batch/*' 'copy-games/*'"
-          - "'replace/*'"
-          - "'copy/*' 'merge/*' 'backup/*'"
-          - "'upgrade/*'"
-          - "'export/*' 'pgn-create/*' pgn-add/small pgn-add/no-exchange 'pgn-add-many/*' 'pgn-batch/*'"
-          - "pgn-replace/small 'pgn-delete/*' 'pgn-restore/*' 'unsynced-folder/*'"
-          - "pgn-add/large"
-          - "pgn-replace/large"
-          - "'killed/*' 'several/*' 'full-disk/*'"
-          - "'changed-byte/*'"
-          - "'fault/[a-e]*'"
-          - "'fault/[f-k]*'"
-          - "'fault/[l-p]*'"
-          - "'fault/[q-z]*'"
+          - create/* import/small import/index
+          - import/large
+          - append/* two-names/*
+          - batch/* copy-games/*
+          - replace/*
+          - copy/* merge/* backup/*
+          - upgrade/*
+          - export/* pgn-create/* pgn-add/small pgn-add/no-exchange pgn-add-many/* pgn-batch/*
+          - pgn-replace/small pgn-delete/* pgn-restore/* unsynced-folder/*
+          - pgn-add/large
+          - pgn-replace/large
+          - killed/* several/* full-disk/*
+          - changed-byte/*
+          - fault/[a-e]*
+          - fault/[f-k]*
+          - fault/[l-p]*
+          - fault/[q-z]*
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
@@ -81,7 +81,11 @@ jobs:
       # A full disk is a small one that a test mounts without being root.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: df -hT . /tmp && nproc && free -h
-      - run: scripts/crash-tests.py "$COMMIT" ${{ matrix.tests }} --results results.tsv
+      - env:
+          TESTS: ${{ matrix.tests }}
+        run: |
+          set -f # The names are for the script.
+          scripts/crash-tests.py "$COMMIT" $TESTS --results results.tsv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
