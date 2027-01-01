@@ -81,9 +81,10 @@ impl PgnBatch {
 
     /// Starts a batch whose unpublished files can be discarded by its owner.
     pub fn for_task(write: &Arc<PendingWrite>) -> io::Result<Self> {
-        write.stage(&std::env::temp_dir().join("games.pgn"), |directory| {
+        let batch = std::env::temp_dir().join("games.pgn");
+        write.stage(&batch, |directory| {
             Ok(Self {
-                file: File::create_new(directory.0.join(STAGED))?,
+                file: File::create_new(directory.file(&batch)?)?,
                 _directory: directory,
                 write: Arc::clone(write),
                 games: Some(0),
@@ -457,7 +458,7 @@ pub fn read_listed_pgn_games(
     version: &str,
     numbers: &[NonZeroU64],
 ) -> io::Result<Vec<Option<Game>>> {
-    let destination = path.canonicalize()?;
+    let destination = resolve_file(path)?;
     let mut source = VersionReader::new(&destination, File::open(&destination)?);
     let mut places: HashMap<u64, Vec<usize>> = HashMap::new();
     for (place, number) in numbers.iter().enumerate() {
@@ -482,7 +483,7 @@ pub fn read_listed_pgn_games(
 /// Reads the rows, the number of games that were not read completely and the version of the very
 /// same PGN byte stream.
 pub fn list_pgn_games(path: &Path) -> io::Result<(Vec<PgnGameRow>, usize, String)> {
-    let destination = path.canonicalize()?;
+    let destination = resolve_file(path)?;
     let mut source = VersionReader::new(&destination, File::open(&destination)?);
     let mut rows = Vec::new();
     let mut problems = 0;
@@ -800,11 +801,24 @@ impl PgnGameRow {
     }
 }
 
+/// Follows all links to the file at this path, also while a save replaces it.
+/// [`Path::canonicalize`] can then name a place where no file lies: on Windows the one for deleted
+/// files, and on macOS the name that the new file had before.
+pub fn resolve_file(path: &Path) -> io::Result<PathBuf> {
+    for _ in 0..100 {
+        let resolved = path.canonicalize()?;
+        if resolved.symlink_metadata().is_ok() {
+            return Ok(resolved);
+        }
+    }
+    Err(io::Error::other("The file is being replaced. Try again."))
+}
+
 /// Follows symbolic links to the file that a target names.
 fn destination(target: &Path) -> io::Result<PathBuf> {
     let mut target = std::path::absolute(target)?;
     loop {
-        match target.canonicalize() {
+        match resolve_file(&target) {
             Ok(destination) => return Ok(destination),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -822,9 +836,6 @@ fn destination(target: &Path) -> io::Result<PathBuf> {
 pub(super) fn open(destination: &Path) -> io::Result<File> {
     File::options().read(true).write(true).open(destination)
 }
-
-/// The name of an unfinished PGN file in its folder.
-pub(super) const STAGED: &str = "games.pgn";
 
 /// The next version of a PGN file, written beside its destination and published whole.
 pub(super) struct Staged {
@@ -878,7 +889,7 @@ impl Staged {
         write: &Arc<PendingWrite>,
     ) -> io::Result<Staged> {
         write.stage(destination, |directory| {
-            let path = directory.0.join(STAGED);
+            let path = directory.file(destination)?;
             let file = File::create_new(&path)?;
             if let Some(old) = old {
                 file.set_permissions(old.metadata()?.permissions())?;

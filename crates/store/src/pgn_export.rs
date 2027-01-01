@@ -7,7 +7,6 @@ use std::path::{Path, absolute};
 use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
-use crate::pgn_file::STAGED;
 use crate::{Database, PendingWrite, PgnGameRow, publish_new};
 
 /// Totals of a PGN that was written.
@@ -93,7 +92,7 @@ pub fn export_pgn(
     }
     database.verify().map_err(io::Error::other)?;
     let (directory, file) = task.stage(&target, |directory| {
-        let file = File::create_new(directory.0.join(STAGED))?;
+        let file = File::create_new(directory.file(&target)?)?;
         Ok((directory, file))
     })?;
     let mut output = BufWriter::new(file);
@@ -105,6 +104,6 @@ pub fn export_pgn(
     let report = export.finish()?;
     output.into_inner()?.sync_all()?;
     task.begin_publication()?;
-    publish_new(&directory.0.join(STAGED), &target)?;
+    publish_new(&directory.file(&target)?, &target)?;
     Ok(report)
 }

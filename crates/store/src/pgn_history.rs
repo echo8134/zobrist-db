@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use crc32fast::Hasher;
 
-use crate::pgn_file::{Staged, content_version, list_changed, open, stage_without_game};
+use crate::pgn_file::{
+    Staged, content_version, list_changed, open, resolve_file, stage_without_game,
+};
 use crate::{PendingWrite, PgnWriteConflict, StagingDirectory, read_bytes};
 
 const MAGIC: &[u8; 8] = b"ZPGNHST\x01";
@@ -440,7 +442,7 @@ fn equal_bytes(mut left: &File, mut right: &File) -> io::Result<bool> {
 
 /// Lists a PGN's earlier states, newest first. Opening the list never creates a history.
 pub fn pgn_states(target: &Path, root: &Path) -> io::Result<Vec<PgnState>> {
-    let target = target.canonicalize()?;
+    let target = resolve_file(target)?;
     let Some(folder) =
         StateFolder::open(root, &target, false).map_err(HistoryFailure::listing_error)?
     else {
@@ -491,7 +493,7 @@ fn stamp(path: &Path, file: &mut File) -> io::Result<String> {
 
 /// Verifies the chosen state and returns an opaque stamp of the PGN shown for confirmation.
 pub fn prepare_pgn_restore(target: &Path, root: &Path, number: u64) -> io::Result<String> {
-    let target = target.canonicalize()?;
+    let target = resolve_file(target)?;
     let folder = StateFolder::open(root, &target, false)
         .map_err(HistoryFailure::listing_error)?
         .ok_or_else(|| list_error(&root.join("pgn-history")))?;
@@ -531,7 +533,7 @@ impl ProtectedChange {
 
     fn apply(self, path: &Path, history: PgnHistory<'_>, expected: &str) -> io::Result<PathBuf> {
         let deleting = matches!(self, Self::Delete(_));
-        let target = path.canonicalize().map_err(|error| {
+        let target = resolve_file(path).map_err(|error| {
             if deleting && error.kind() == ErrorKind::NotFound {
                 self.changed()
             } else {
@@ -576,7 +578,7 @@ impl ProtectedChange {
             }
             staged.file.sync_all()?;
             let check = |target: &Path, file: Option<&mut File>| {
-                let same = path.canonicalize().is_ok_and(|resolved| resolved == target);
+                let same = resolve_file(path).is_ok_and(|resolved| resolved == target);
                 let version = file.and_then(|file| self.version(target, file).ok());
                 Ok(same && version.as_deref() == Some(expected))
             };

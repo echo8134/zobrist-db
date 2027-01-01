@@ -708,7 +708,7 @@ impl DatabaseWriter {
         let written = growth.finish(&self.target, task)?;
         written.publish()?;
         written.source.file.sync_all()?;
-        Ok(self.staging.0.join(STAGED))
+        self.staging.file(&self.target)
     }
 }
 
@@ -730,9 +730,6 @@ pub fn publish_new(prepared: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
-/// The name of an unfinished collection in its folder.
-pub(super) const STAGED: &str = "database";
-
 /// Creates the file of an unfinished collection in a folder beside the target.
 pub(super) fn stage(
     target: &Path,
@@ -743,7 +740,7 @@ pub(super) fn stage(
             .read(true)
             .write(true)
             .create_new(true)
-            .open(staging.0.join(STAGED))?;
+            .open(staging.file(target)?)?;
         Ok((staging, file))
     })
 }
