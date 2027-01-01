@@ -7,7 +7,7 @@ import/index	crashes=390 states=2 refusals=1 next-saves=21	crashes=81000 states=
 append/small	crashes=1300 states=330 refusals=8 next-saves=320	crashes=8200 states=2500 refusals=51 next-saves=2300
 append/index	crashes=420 states=150 refusals=1 next-saves=51	crashes=5200 states=1300 refusals=47 next-saves=520
 append/after-crash	crashes=1400 states=330 refusals=8 next-saves=320	crashes=8600 states=2400 refusals=51 next-saves=2200
-append/after-failure	crashes=680 states=110 refusals=4 next-saves=90	states=1
+append/after-failure	crashes=680 states=110 refusals=4 next-saves=90	crashes=8200 states=1100 refusals=25 next-saves=870
 two-names/small	crashes=600 states=9 refusals=8 next-saves=110	crashes=2400 states=15 refusals=36 next-saves=460
 batch/small	crashes=4300 states=140 refusals=12 next-saves=560	crashes=29000 states=1700 refusals=78 next-saves=4700
 batch/new	crashes=2200 states=13 refusals=12 next-saves=490	crashes=8900 states=26 refusals=33 next-saves=2100
@@ -16,7 +16,7 @@ copy-games/small	crashes=230 states=27 refusals=4 next-saves=24	crashes=1800 sta
 replace/small	crashes=2300 states=21 refusals=12 next-saves=340	crashes=16000 states=98 refusals=100 next-saves=2700
 replace/index	crashes=1300 states=5 refusals=1 next-saves=54	crashes=160000 states=400 refusals=390 next-saves=16000
 replace/no-exchange	crashes=2200 states=26 refusals=12 next-saves=310	crashes=12000 states=95 refusals=99 next-saves=2100
-replace/after-failure	crashes=2100 states=19 refusals=9 next-saves=300	states=1
+replace/after-failure	crashes=2100 states=19 refusals=9 next-saves=300	crashes=18000 states=94 refusals=46 next-saves=2600
 copy/small	crashes=610 states=9 refusals=8 next-saves=81	crashes=1400 states=15 refusals=22 next-saves=230
 copy/index	crashes=130 states=2 refusals=1 next-saves=8	crashes=1400 states=15 refusals=24 next-saves=130
 merge/small	crashes=520 states=9 refusals=7 next-saves=73	crashes=2300 states=15 refusals=28 next-saves=310
@@ -33,7 +33,7 @@ pgn-create/small	crashes=7600 states=4 refusals=12 next-saves=610	crashes=53000 
 pgn-create/no-links	crashes=7100 states=4 refusals=12 next-saves=590	crashes=49000 states=4 refusals=70 next-saves=5400
 pgn-add/small	crashes=8400 states=4 refusals=12 next-saves=740	crashes=77000 states=4 refusals=83 next-saves=8800
 pgn-add/no-exchange	crashes=7700 states=4 refusals=12 next-saves=680	crashes=70000 states=4 refusals=82 next-saves=8000
-pgn-add/after-failure	crashes=5200 states=3 refusals=12 next-saves=540	states=1
+pgn-add/after-failure	crashes=5200 states=3 refusals=12 next-saves=540	crashes=28000 states=3 refusals=41 next-saves=3300
 pgn-add-many/small	crashes=2800 states=1 refusals=12 next-saves=380	crashes=12000 states=1 refusals=42 next-saves=1700
 pgn-batch/small	crashes=5400 states=1 refusals=12 next-saves=1200	crashes=32000 states=1 refusals=55 next-saves=7400
 pgn-replace/small	crashes=9100 states=4 refusals=12 next-saves=720	crashes=79000 states=4 refusals=86 next-saves=9000
@@ -47,8 +47,8 @@ replace/large	states=1	crashes=190000 states=1200 refusals=1600 next-saves=2100
 copy/large	states=1	crashes=14000 states=15 refusals=180 next-saves=170
 backup/large	states=1	crashes=14000 states=1 refusals=180 next-saves=170
 upgrade/large	states=1	crashes=63000 states=15 refusals=770 next-saves=680
-pgn-add/large	states=1	states=1
-pgn-replace/large	states=1	states=1
+pgn-add/large	states=1	crashes=310000 states=4 refusals=250 next-saves=1700
+pgn-replace/large	states=1	crashes=410000 states=4 refusals=250 next-saves=2500
 unsynced-folder/all	operations=18 refusals=40	operations=18 refusals=40
 stopped/create	stops=9 saves-of-others=8	stops=9 saves-of-others=8
 stopped/append	stops=43 saves-of-others=1	stops=43 saves-of-others=1
