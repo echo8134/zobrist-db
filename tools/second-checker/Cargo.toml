@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "second-checker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+crc32fast = "1.5"
+pgn-reader = "0.30"
+shakmaty = "0.31"
+zstd = { version = "0.13", default-features = false }
