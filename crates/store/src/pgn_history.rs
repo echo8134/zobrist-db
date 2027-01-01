@@ -382,9 +382,9 @@ impl SaveTarget {
     }
 
     pub(super) fn publish(self, staged: Staged) -> io::Result<Option<String>> {
-        let unsynced = |error: io::Error| {
-            format!("Game saved, but a power cut in the next seconds could still undo it. {error}")
-        };
+        let risk =
+            |error| format!("A power cut in the next seconds could still undo this save. {error}");
+        let unsynced = |error| format!("Game saved. {}", risk(error));
         let publish_without_history = |staged: Staged| {
             staged.file.sync_all()?;
             Ok(staged.publish()?.map(unsynced))
@@ -419,8 +419,8 @@ impl SaveTarget {
         };
         match captured {
             Ok(capture) => Ok(capture.finish(staged.publish())?.map(unsynced)),
-            Err(warning) => Ok(Some(match staged.publish()?.map(unsynced) {
-                Some(unsynced) => format!("{unsynced} {warning}"),
+            Err(warning) => Ok(Some(match staged.publish()?.map(risk) {
+                Some(risk) => format!("{warning} {risk}"),
                 None => warning,
             })),
         }
