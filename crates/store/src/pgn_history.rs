@@ -280,16 +280,20 @@ struct Capture {
 }
 
 impl Capture {
-    fn finish(self, publication: io::Result<()>) -> io::Result<()> {
-        if let Err(error) = publication {
-            fs::remove_file(self.path)?;
-            return Err(error);
-        }
+    /// Passes on why the published PGN may not survive a power cut, if that is so.
+    fn finish(self, publication: io::Result<Option<io::Error>>) -> io::Result<Option<io::Error>> {
+        let unsynced = match publication {
+            Err(error) => {
+                fs::remove_file(self.path)?;
+                return Err(error);
+            }
+            Ok(unsynced) => unsynced,
+        };
         // A failed prune can be retried on the next write. The PGN has been published.
         for path in self.obsolete {
             fs::remove_file(path).ok();
         }
-        Ok(())
+        Ok(unsynced)
     }
 }
 
@@ -371,10 +375,12 @@ impl SaveTarget {
     }
 
     pub(super) fn publish(self, staged: Staged) -> io::Result<Option<String>> {
+        let unsynced = |error: io::Error| {
+            format!("Game saved, but a power cut in the next seconds could still undo it. {error}")
+        };
         let publish_without_history = |staged: Staged| {
             staged.file.sync_all()?;
-            staged.publish()?;
-            Ok(None)
+            Ok(staged.publish()?.map(unsynced))
         };
         let Some((time, folder)) = self.history else {
             return publish_without_history(staged);
@@ -405,14 +411,11 @@ impl SaveTarget {
             Err(failure) => Err(failure.warning()),
         };
         match captured {
-            Ok(capture) => {
-                capture.finish(staged.publish())?;
-                Ok(None)
-            }
-            Err(warning) => {
-                staged.publish()?;
-                Ok(Some(warning))
-            }
+            Ok(capture) => Ok(capture.finish(staged.publish())?.map(unsynced)),
+            Err(warning) => Ok(Some(match staged.publish()?.map(unsynced) {
+                Some(unsynced) => format!("{unsynced} {warning}"),
+                None => warning,
+            })),
         }
     }
 }
@@ -584,7 +587,10 @@ impl ProtectedChange {
             };
             staged.publish_if(check, || self.changed())
         })();
-        capture.finish(publication)?;
+        if let Some(error) = capture.finish(publication)? {
+            let problem = "The file has changed, but a power cut could still undo it.";
+            return Err(io::Error::new(error.kind(), format!("{problem} {error}")));
+        }
         Ok(target)
     }
 }

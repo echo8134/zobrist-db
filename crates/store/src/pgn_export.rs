@@ -7,7 +7,7 @@ use std::path::{Path, absolute};
 use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
-use crate::{Database, PendingWrite, PgnGameRow, publish_new};
+use crate::{Database, PendingWrite, PgnGameRow, open_directory, publish_new};
 
 /// Totals of a PGN that was written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -103,7 +103,9 @@ pub fn export_pgn(
     }
     let report = export.finish()?;
     output.into_inner()?.sync_all()?;
+    let parent = open_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     task.begin_publication()?;
     publish_new(&directory.file(&target)?, &target)?;
+    parent.sync_all()?;
     Ok(report)
 }

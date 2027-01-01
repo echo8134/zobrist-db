@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::compose::take_place;
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::{PendingWrite, StagingDirectory, publish_new};
+use crate::{PendingWrite, StagingDirectory, open_directory, publish_new};
 
 /// A PGN change refused before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -906,8 +906,8 @@ impl Staged {
     }
 
     /// Refuses when the destination is no longer the file that this version was made from, so a
-    /// change that another program made in the meantime stays.
-    pub(super) fn publish(mut self) -> io::Result<()> {
+    /// change that another program made in the meantime stays. Returns as [`Self::publish_if`].
+    pub(super) fn publish(mut self) -> io::Result<Option<io::Error>> {
         let replaces = self.replaces.take();
         let check = |destination: &Path, file: Option<&mut File>| {
             let version = file.map(|file| content_version(destination, file));
@@ -918,12 +918,13 @@ impl Staged {
     }
 
     /// The check reads the file at the destination, if there is one, and returns whether it may be
-    /// replaced. What another program saves there after that stays as well.
+    /// replaced. What another program saves there after that stays as well. Returns why flushing the
+    /// folder failed, if it did. The file is there then, but a power cut could still undo that.
     pub(super) fn publish_if(
         self,
         check: impl FnOnce(&Path, Option<&mut File>) -> io::Result<bool>,
         changed: impl Fn() -> io::Error,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<io::Error>> {
         drop(self.file);
         let mut old = match open(&self.destination) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -952,14 +953,23 @@ impl Staged {
             }
         };
         match published {
-            Some(true) => Ok(()),
-            Some(false) => Err(changed()),
+            Some(true) => {}
+            Some(false) => return Err(changed()),
             None => {
                 // Network folders can refuse to replace an open file.
                 drop(old);
-                fs::rename(self.path, self.destination)
+                fs::rename(&self.path, &self.destination)?;
             }
         }
+        // The earlier version is removed only after this.
+        let folder = self.destination.parent();
+        let folder = open_directory(folder.ok_or(io::ErrorKind::InvalidInput)?);
+        let synced = folder.and_then(|folder| folder.sync_all());
+        // Some network folders do not know this request, so there is nothing to wait for.
+        let unknown = [io::ErrorKind::InvalidInput, io::ErrorKind::Unsupported];
+        Ok(synced
+            .err()
+            .filter(|error| !unknown.contains(&error.kind())))
     }
 }
 
