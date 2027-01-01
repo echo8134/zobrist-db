@@ -1230,6 +1230,29 @@ mod tests {
     }
 
     #[test]
+    fn a_save_after_a_torn_header_can_be_interrupted_too() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("torn.zobrist"))?;
+        let path = root.0.join("games");
+        let game = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown);
+        DatabaseWriter::create(&path)?.finish()?;
+        let before = fs::read(&path)?;
+        append_database_game(&path, &game)?;
+        // The offset of the newest state did not reach the disk.
+        let mut torn = fs::read(&path)?;
+        torn[12..20].copy_from_slice(&before[12..20]);
+        fs::write(&path, torn)?;
+
+        let task = PendingWrite::default();
+        let mut addition = Addition::to(&path, None, &task)?;
+        addition.growth.push(&game)?;
+        let written = addition.growth.finish(&path, &task)?;
+        // The second game is complete behind the first, but nothing names it yet.
+        let read = Database::open(&path).map_err(io::Error::other)?;
+        assert_eq!([read.game_count(), written.game_count()], [1, 2]);
+        Ok(())
+    }
+
+    #[test]
     fn a_text_that_a_game_uses_cannot_be_cleared() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("used.zobrist"))?;
         let game = |name: &str, value: &str| {
