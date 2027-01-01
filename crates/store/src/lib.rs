@@ -560,6 +560,8 @@ fn read_bytes<const N: usize>(source: &mut impl Read) -> io::Result<[u8; N]> {
 
 /// The name of the lock while its folder can hold a file of another program.
 const KEPT_LOCK: &str = "kept-lock";
+/// What follows the name of a folder that is being removed.
+const REMOVED: &str = "-removed";
 
 /// A folder for unfinished files, with the lock that says its program still runs.
 struct StagingDirectory(PathBuf, Once, Mutex<Option<File>>);
@@ -610,9 +612,12 @@ impl StagingDirectory {
         let entries = target.parent().and_then(|parent| fs::read_dir(parent).ok());
         for entry in entries.into_iter().flatten().flatten() {
             let name = entry.file_name();
-            let numbers = name
-                .to_str()
-                .and_then(|name| name.strip_prefix(".zobrist-")?.split_once('-'));
+            let name = name.to_str().unwrap_or_default();
+            let half_removed = name.strip_suffix(REMOVED);
+            let numbers = half_removed
+                .unwrap_or(name)
+                .strip_prefix(".zobrist-")
+                .and_then(|name| name.split_once('-'));
             let path = entry.path();
             let is_left = |lock: &str| {
                 // Network folders lock only files that are open for writing.
@@ -622,9 +627,12 @@ impl StagingDirectory {
             if let Some((process, number)) = numbers
                 && process.parse::<u32>().is_ok()
                 && number.parse::<u64>().is_ok()
-                && (is_left("lock") || is_left(KEPT_LOCK) && Self::holds_only_its_own(&path))
             {
-                Self::delete(&path);
+                if half_removed.is_some() {
+                    fs::remove_dir_all(&path).ok();
+                } else if is_left("lock") || is_left(KEPT_LOCK) && Self::holds_only_its_own(&path) {
+                    Self::delete(&path);
+                }
             }
         }
     }
@@ -698,11 +706,12 @@ impl StagingDirectory {
     }
 
     fn delete(path: &Path) {
-        // The games go first. If this is interrupted, a folder without its lock stays for good.
-        for games in [writer::STAGED, pgn_file::STAGED] {
-            fs::remove_file(path.join(games)).ok();
-        }
-        fs::remove_dir_all(path).ok();
+        // If this is interrupted, the lock can be gone before the games. The name then says that
+        // the rest may go. Neither step follows a link that somebody put in place of the folder.
+        let mut removed = path.as_os_str().to_owned();
+        removed.push(REMOVED);
+        let renamed = fs::rename(path, &removed).is_ok();
+        fs::remove_dir_all(if renamed { Path::new(&removed) } else { path }).ok();
     }
 }
 

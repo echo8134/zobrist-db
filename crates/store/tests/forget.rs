@@ -247,6 +247,41 @@ fn an_added_game_removes_what_a_stopped_save_left() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn what_a_stopped_removal_left_goes_with_the_next_save() -> Result<()> {
+    let directory = Directory::new("half-removed")?;
+    let path = directory.0.join("games");
+    collection(&path, 3, 0, 1)?;
+    // Its lock is gone already.
+    let left = directory.0.join(".zobrist-1-0-removed");
+    fs::create_dir(&left)?;
+    fs::copy(&path, left.join("database"))?;
+    append_database_game(&path, &game(&PLAIN_TAGS, PLAIN_NOTES)?)?;
+    assert!(!left.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_a_left_folder_leads_to_no_removal_elsewhere() -> Result<()> {
+    let directory = Directory::new("linked")?;
+    let shared = directory.0.join("shared");
+    let elsewhere = directory.0.join("elsewhere");
+    fs::create_dir(&shared)?;
+    fs::create_dir(&elsewhere)?;
+    for name in ["lock", "database", "games.pgn"] {
+        fs::write(elsewhere.join(name), "")?;
+    }
+    let links = [".zobrist-1-0", ".zobrist-1-1-removed"].map(|name| shared.join(name));
+    for link in &links {
+        std::os::unix::fs::symlink(&elsewhere, link)?;
+    }
+    collection(&shared.join("games"), 3, 0, 1)?;
+    assert!(links.iter().all(|link| link.symlink_metadata().is_err()));
+    assert_eq!(elsewhere.read_dir()?.count(), 3);
+    Ok(())
+}
+
 /// Text that hardly gets shorter when it is packed.
 fn noise(length: usize) -> String {
     let mut state = 1_u64;
