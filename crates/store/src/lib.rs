@@ -52,8 +52,9 @@
 //!
 //! A crash can also tear the header, so that it has only some of the new bytes. It names no state
 //! then. Readers take the state that ends the file, but only if each of the bytes 12 to 27 is that
-//! of its place or that of the place of the state before it. Otherwise the file is damaged, since
-//! later games could be missing. The next append first writes and syncs the whole header.
+//! of its place or that of the place of the state before it, and if both have the same ID.
+//! Otherwise the file is damaged, since later games could be missing. The next append first writes
+//! and syncs the whole header.
 //!
 //! ## Segments
 //!

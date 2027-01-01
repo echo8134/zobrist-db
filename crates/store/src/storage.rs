@@ -140,12 +140,15 @@ impl Place {
         let state = state.ok_or(OpenError::Damaged)?;
         let newest = Self::of(size - state.len() as u64, state)?;
         let previous = Save::from_bytes(version, &mut &*state)?.previous;
-        let state = read(previous..newest.offset)?;
-        let length = State::length(version, &state).ok_or(OpenError::Damaged)?;
-        let earlier = Self::of(previous, &state[..length])?;
+        let before = read(previous..newest.offset)?;
+        let length = State::length(version, &before).ok_or(OpenError::Damaged)?;
+        let earlier = Self::of(previous, &before[..length])?;
         let places = newest.bytes().into_iter().zip(earlier.bytes());
         let mut bytes = self.bytes().into_iter().zip(places);
-        if bytes.all(|(byte, (new, old))| byte == new || byte == old) {
+        // The header can still have the checksum of the state before. Then only this shows damage
+        // to the ID. Other damage shows when the games are read.
+        let same_id = State::id(version, state) == State::id(version, &before);
+        if same_id && bytes.all(|(byte, (new, old))| byte == new || byte == old) {
             Ok(newest)
         } else {
             Err(OpenError::Damaged)
@@ -545,6 +548,12 @@ impl State {
             .checked_add(counts + 8 + id)?;
         let is_state = length <= bytes.len() && Save::from_bytes(version, &mut &*bytes).is_ok();
         is_state.then_some(length)
+    }
+
+    /// The bytes of the collection's ID in a state. Versions before 5 have none.
+    fn id(version: u32, state: &[u8]) -> Option<&[u8]> {
+        let start = Save::checked(version) + 20;
+        state.get(start..start + 16).filter(|_| version >= 5)
     }
 
     /// Reads a state of this version, which is at least 2.

@@ -792,9 +792,14 @@ fn a_changed_byte_after_games_were_added_never_changes_a_game() {
     }
     let before = fs::read(&path).unwrap();
     append_database_game(&path, &games[9]).unwrap();
+    let database = id(&path).unwrap();
     let bytes = fs::read(&path).unwrap();
     tear(&path, &before).unwrap();
-    for sound in [fs::read(&path).unwrap(), bytes.clone()] {
+    // Here the header has the whole checksum of the state before, so it says nothing about the
+    // newest one.
+    let mut without_checksum = bytes.clone();
+    without_checksum[20..28].copy_from_slice(&before[20..28]);
+    for sound in [fs::read(&path).unwrap(), without_checksum, bytes.clone()] {
         let mut changed = sound.clone();
         let mut refused = 0;
         for offset in 0..sound.len() {
@@ -802,7 +807,10 @@ fn a_changed_byte_after_games_were_added_never_changes_a_game() {
             fs::write(&path, &changed).unwrap();
             // Only bytes that a later append has superseded may change unnoticed.
             match read(&path) {
-                Ok(found) => assert!(found == games, "changed byte {offset}"),
+                Ok(found) => {
+                    assert!(found == games, "changed byte {offset}");
+                    assert_eq!(id(&path).unwrap(), database, "changed byte {offset}");
+                }
                 Err(_) => refused += 1,
             }
             changed[offset] ^= 1;
