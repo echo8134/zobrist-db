@@ -70,6 +70,32 @@ fn number(bytes: &[u8], start: usize) -> usize {
     usize::from_le_bytes(array::from_fn(|index| bytes[start + index]))
 }
 
+fn unpacked(bytes: &[u8], segment: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    let start = number(bytes, segment);
+    let table = start + number(bytes, segment + 56);
+    let length: usize = (0..5)
+        .map(|part| number(bytes, segment + 16 + 8 * part))
+        .sum();
+    let ends = bytes[table..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(length.div_ceil(16 * 1024));
+    let mut content = Vec::new();
+    let mut from = start;
+    for end in ends {
+        let to = start + u32::from_le_bytes(*end) as usize;
+        match bytes[from] {
+            0 => content.extend(&bytes[from + 1..to]),
+            _ => content.extend(zstd::bulk::decompress(&bytes[from + 1..to], 16 * 1024)?),
+        }
+        from = to;
+    }
+    assert_eq!(from, table);
+    assert_eq!(content.len(), length);
+    Ok(content)
+}
+
 /// Where the newest state lies in a collection.
 fn newest(bytes: &[u8]) -> Range<usize> {
     let state = number(bytes, 12);
@@ -85,18 +111,7 @@ fn changed(
     let state = number(bytes, 12);
     let segment = state + 68;
     let start = number(bytes, segment);
-    let table = start + number(bytes, segment + 56);
-    let ends = bytes[table..table + (state - table) / 2].chunks(4);
-    let mut content = Vec::new();
-    let mut from = start;
-    for end in ends {
-        let to = start + u32::from_le_bytes(end.try_into()?) as usize;
-        match bytes[from] {
-            0 => content.extend(&bytes[from + 1..to]),
-            _ => content.extend(zstd::bulk::decompress(&bytes[from + 1..to], 16 * 1024)?),
-        }
-        from = to;
-    }
+    let mut content = unpacked(bytes, segment)?;
     let lengths: [usize; 5] = array::from_fn(|part| number(bytes, segment + 16 + 8 * part));
     change(
         &mut content,
@@ -2637,27 +2652,33 @@ fn refusing<T: Send>(
     refusing_some(&calls, work)
 }
 
+#[cfg(target_os = "linux")]
+fn refuse_on_this_thread(calls: &[(i64, i32, Vec<SeccompRule>)]) -> io::Result<()> {
+    use seccompiler::{BackendError, BpfProgram, SeccompAction, SeccompFilter, apply_filter};
+
+    for (call, error, rules) in calls {
+        let filter = SeccompFilter::new(
+            iter::once((*call, rules.clone())).collect(),
+            SeccompAction::Allow,
+            SeccompAction::Errno(error.unsigned_abs()),
+            std::env::consts::ARCH
+                .try_into()
+                .map_err(io::Error::other)?,
+        );
+        let program: Result<BpfProgram, BackendError> = filter.and_then(TryInto::try_into);
+        apply_filter(&program.map_err(io::Error::other)?).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
 /// As for [`refusing`], but only the calls that match one of their rules, if they have any.
 #[cfg(target_os = "linux")]
 fn refusing_some<T: Send>(
     calls: &[(i64, i32, Vec<SeccompRule>)],
     work: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
-    use seccompiler::{BackendError, BpfProgram, SeccompAction, SeccompFilter, apply_filter};
-
     let refuse = || {
-        for (call, error, rules) in calls {
-            let filter = SeccompFilter::new(
-                iter::once((*call, rules.clone())).collect(),
-                SeccompAction::Allow,
-                SeccompAction::Errno(error.unsigned_abs()),
-                std::env::consts::ARCH
-                    .try_into()
-                    .map_err(io::Error::other)?,
-            );
-            let program: Result<BpfProgram, BackendError> = filter.and_then(TryInto::try_into);
-            apply_filter(&program.map_err(io::Error::other)?).map_err(io::Error::other)?;
-        }
+        refuse_on_this_thread(calls)?;
         work()
     };
     // The refusal holds for this thread and those that it starts, until they end.
@@ -3585,4 +3606,139 @@ fn a_game_that_the_pgn_reader_stopped_at_its_limit_can_be_stored() {
     let mut database = Database::open(&path).unwrap();
     let stored = database.games().unwrap().next().unwrap().unwrap();
     assert_eq!(stored.counts(), games[0].counts());
+}
+
+#[test]
+fn a_trailing_space_is_part_of_a_tag_value() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("trailing-space")?;
+    let path = directory.0.join("games");
+    let games = ["Ann", "Ann "].map(|white| {
+        GameBuilder::new(vec![tag("White", white)], ChessPosition::default())
+            .finish(Outcome::Unknown)
+    });
+    store(&path, &games)?;
+    assert_eq!(read(&path)?, games);
+    Ok(())
+}
+
+#[test]
+fn repeated_symbols_survive_storage() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("repeated-symbols")?;
+    let path = directory.0.join("games");
+    let game = pgn::read_single_game(b"1. e4 $10 $10 *").unwrap();
+    assert_eq!(
+        game.steps()
+            .next()
+            .unwrap()
+            .node()
+            .annotation_symbols()
+            .len(),
+        2
+    );
+    store(&path, std::slice::from_ref(&game))?;
+    assert_eq!(read(&path)?, [game]);
+    Ok(())
+}
+
+#[test]
+fn a_capture_promoting_to_a_rook_keeps_its_move_code() {
+    // The writer and reader can both agree on a wrong order. Check the wire
+    // value against version 6 even if the game itself round-trips.
+    let directory = Directory::new("promotion-code").unwrap();
+    let path = directory.0.join("game");
+    let game = pgn::read_single_game(b"[FEN \"1r5k/P7/8/8/8/8/8/4K3 w - - 0 1\"]\n\n1. axb8=R+ *")
+        .unwrap();
+    store(&path, &[game]).unwrap();
+    let bytes = fs::read(path).unwrap();
+    let segment = number(&bytes, 12) + 68;
+    let moves = number(&bytes, segment + 16);
+    // Five king moves, four promotions on a8, then knight and bishop on b8.
+    assert_eq!(unpacked(&bytes, segment).unwrap()[moves], 11);
+}
+
+#[test]
+fn a_backup_clears_a_removed_tag_across_block_boundaries() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("backup-across-blocks")?;
+    let [path, copy] = ["games", "copy"].map(|name| directory.0.join(name));
+    let games = store_large(&path, 0)?;
+    assert!(fs::metadata(&path)?.len() > 10 * 1024 * 1024);
+    let removed = GameBuilder::new(
+        vec![tag("Site", &"Z".repeat(60_000))],
+        ChessPosition::default(),
+    )
+    .finish(Outcome::Unknown);
+    let saved = append_database_game(&path, &removed)?;
+    replace_database_game(
+        &path,
+        saved.database,
+        one_based(games.len()),
+        &small_game(42)?,
+        &removed,
+    )?;
+    back_up_database(&path, &copy, &PendingWrite::default())?;
+    let bytes = fs::read(&copy)?;
+    let state = number(&bytes, 12);
+    let count = u32::from_le_bytes(bytes[state + 44..state + 48].try_into()?);
+    assert!(count > 0);
+    for i in 0..count as usize {
+        let segment = state + 68 + 68 * i;
+        let values: usize = (0..4)
+            .map(|part| number(&bytes, segment + 16 + 8 * part))
+            .sum();
+        let data = unpacked(&bytes, segment)?;
+        assert!(!data[values..].windows(64).any(|s| s == [b'Z'; 64]));
+    }
+    Ok(())
+}
+
+/// Fail the first system call of this kind *after* verifying and flushing the
+/// games. The callback runs immediately before the final publication step.
+#[cfg(target_os = "linux")]
+fn publication_error(path: &Path, call: i64) -> io::Result<Vec<u8>> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let db = Database::open(path).map_err(io::Error::other)?;
+                let mut download = PgnBatch::new()?;
+                download.push("[Site \"new\"]\n\n1. e4 1-0\n")?;
+                let key = GameKey(&[("Site", |s| Some(s.into()))]);
+                let mut before = None;
+                let result = download.add_new_to_database(path, Some(db.id()), key, |_| {
+                    before = Some(fs::read(path)?);
+                    refuse_on_this_thread(&[(call, libc::EIO, Vec::new())])
+                });
+                assert!(result.is_err_and(|e| e.raw_os_error() == Some(libc::EIO)));
+                before.ok_or_else(|| io::Error::other("publication callback did not run"))
+            })
+            .join()
+            .map_err(|_| io::Error::other("publication test panicked"))?
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_a_file_reports_a_failed_directory_sync() -> io::Result<()> {
+    let directory = Directory::new("directory-sync")?;
+    let path = directory.0.join("games");
+    store(&path, &[])?;
+    // Two links force a replacement. Only the directory remains to be flushed.
+    fs::hard_link(&path, directory.0.join("other"))?;
+    publication_error(&path, libc::SYS_fsync)?;
+    assert_eq!(read(&path).unwrap().len(), 1);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_header_write_error_must_not_truncate_the_just_written_state() -> io::Result<()> {
+    let directory = Directory::new("uncertain-header")?;
+    let path = directory.0.join("games");
+    store(&path, &[])?;
+    let first = fs::metadata(&path)?.len();
+    let prepared = publication_error(&path, libc::SYS_pwrite64)?;
+    assert!(prepared.len() as u64 > first);
+    // The system can report an error even if the new header reached the
+    // disk. Either possible header needs all the data it might name.
+    assert_eq!(fs::read(path)?, prepared);
+    Ok(())
 }
