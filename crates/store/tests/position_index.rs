@@ -66,7 +66,7 @@ fn indexes(bytes: &[u8]) -> Vec<Range<usize>> {
         let count = array::from_fn(|index| counts[start + index]);
         u32::from_le_bytes(count) as usize
     });
-    let entries = state + 44 + 68 * segments;
+    let entries = state + 60 + 68 * segments;
     let entries = (0..indexes).map(|index| entries + 16 * index);
     let places = entries.map(|entry| (number(entry), number(entry + 8)));
     places
@@ -1534,7 +1534,8 @@ fn a_replaced_game_is_found_like_one_that_was_stored_there_at_once() {
     let before = games.clone();
     for (place, other) in [599, 400, 399, 1].into_iter().zip(others) {
         let number = NonZeroU64::new(place as u64 + 1).unwrap();
-        let replaced = replace_database_game(&path, number, &other, &games[place]).unwrap();
+        let id = Database::open(&path).unwrap().id();
+        let replaced = replace_database_game(&path, id, number, &other, &games[place]).unwrap();
         assert_eq!(replaced.number, number.get());
         assert!(replaced.sync_error.is_none());
         games[place] = other;
@@ -1750,16 +1751,20 @@ fn a_collection_has_the_documented_layout() {
     let path = directory.0.join("games");
     store(&path, &varied_games(128).unwrap()).unwrap();
     let mut bytes = fs::read(&path).unwrap();
-    assert_eq!(bytes[..12], *b"ZOBRIST\0\x04\0\0\0");
+    assert_eq!(bytes[..12], *b"ZOBRIST\0\x05\0\0\0");
     let state = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
     let state = usize::try_from(state).unwrap();
-    assert_eq!(bytes.len(), state + 44 + 68 + 16);
-    // Leave out the time of the save, its checksum and that of the state.
+    assert_eq!(bytes.len(), state + 60 + 68 + 16);
+    // Leave out the ID, the time of the save, its checksum and that of the state.
     bytes[24..28].fill(0);
     bytes[state + 8..state + 16].fill(0);
     bytes[state + 24..state + 28].fill(0);
+    bytes[state + 44..state + 60].fill(0);
     // Raise the format version whenever this changes.
-    assert_eq!((bytes.len(), crc32fast::hash(&bytes)), (16785, 901_047_621));
+    assert_eq!(
+        (bytes.len(), crc32fast::hash(&bytes)),
+        (16801, 3_548_873_429)
+    );
 }
 
 #[test]

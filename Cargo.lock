@@ -510,6 +510,7 @@ name = "zobrist-store"
 version = "0.6.0"
 dependencies = [
  "crc32fast",
+ "getrandom",
  "libc",
  "ruzstd",
  "seccompiler",

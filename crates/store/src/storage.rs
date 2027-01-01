@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codec::damaged;
-use crate::{MAGIC, OpenError, Stopped, VERSION, index_file, packing, read_bytes};
+use crate::{DatabaseId, MAGIC, OpenError, Stopped, VERSION, index_file, packing, read_bytes};
 
 pub(super) const PARTS: usize = 5;
 pub(super) const GAMES: usize = 0;
@@ -312,6 +312,7 @@ pub(super) struct State {
     pub previous: u64,
     /// Milliseconds since 1970.
     pub saved: u64,
+    pub id: DatabaseId,
     pub segments: Vec<StoredSegment>,
     /// The number of tag values.
     pub values: u64,
@@ -413,6 +414,12 @@ impl State {
         let values = u64::from_le_bytes(read_bytes(&mut input)?);
         let segments = u32::from_le_bytes(read_bytes(&mut input)?);
         let indexes = u32::from_le_bytes(read_bytes(&mut input)?);
+        let id = if version >= 5 {
+            DatabaseId(read_bytes(&mut input)?)
+        } else {
+            // Earlier versions had none, so the upgrade gives the collection this one.
+            DatabaseId::random()?
+        };
         if input.len() as u64
             != u64::from(segments) * segment_entry + u64::from(indexes) * INDEX_ENTRY
         {
@@ -421,6 +428,7 @@ impl State {
         let mut state = Self {
             previous: save.previous,
             saved: save.saved,
+            id,
             values,
             ..Self::default()
         };
@@ -504,6 +512,7 @@ impl State {
             let count = u32::try_from(count).unwrap_or(u32::MAX);
             bytes.extend_from_slice(&count.to_le_bytes());
         }
+        bytes.extend_from_slice(&self.id.0);
         for StoredSegment { segment, .. } in &self.segments {
             bytes.extend_from_slice(&segment.offset.to_le_bytes());
             bytes.extend_from_slice(&segment.games.to_le_bytes());

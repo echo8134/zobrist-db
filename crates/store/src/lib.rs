@@ -1,6 +1,6 @@
 //! Reads, creates and extends game databases. Reads, adds and replaces games in PGN files.
 //!
-//! # File format, version 4
+//! # File format, version 5
 //!
 //! A file only grows. Everything that was written stays where it is, and what is new follows it.
 //! All integers are little-endian unless a table says that they are numbers. A number holds seven
@@ -27,11 +27,15 @@
 //! | 28–35 | Number of tag values, a `u64` |
 //! | 36–39 | Number of segments, a `u32` |
 //! | 40–43 | Number of position indexes, a `u32` |
+//! | 44–59 | The collection's ID |
 //! | 68 each | For each segment its file offset, its games, the lengths of its five parts and that of its packed blocks, all `u64`, and the checksum of its block table, a `u32` |
 //! | 16 each | For each position index its file offset and its length, both `u64` |
 //!
 //! Earlier states keep at least their first 28 bytes. The segments and indexes that they name may
 //! be gone once a file was written again without its superseded bytes.
+//!
+//! The ID is 16 random bytes that a collection gets when it is created. Every later state repeats
+//! it, also in a new file, so a collection keeps its ID for life. A backup has the same one.
 //!
 //! An append writes its segment and the new state behind the newest state and syncs them. Then it
 //! replaces bytes 12 to 27 in one write. They lie in one disk sector, so after a crash the file
@@ -138,7 +142,7 @@ pub use pgn_history::{
 
 pub use compose::{
     AddedGames, GameKey, StoredGame, append_database_game, append_database_game_excluding,
-    compose_collection, copy_games, replace_database_game,
+    back_up_database, compose_collection, copy_games, replace_database_game,
 };
 pub use preparation::{
     OpeningLine, PlayerRecord, Preparation, PreparedOpening, PreparedSide, PreparedVariation,
@@ -171,7 +175,7 @@ use storage::{PartReader, Place, Save, Source, State};
 use zobrist_core::game::Game;
 
 const MAGIC: &[u8; 8] = b"ZOBRIST\0";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 /// The version of the file format that this build reads and writes.
 pub const FORMAT_VERSION: u32 = VERSION;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -294,6 +298,20 @@ pub struct Database {
     stop: Option<Arc<AtomicBool>>,
 }
 
+/// Tells a database from every other one, whatever file holds it. A database keeps its ID through
+/// all changes, and so do its backups and copies of its file. A new database gets its own, also if
+/// it starts with the games of another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DatabaseId(pub [u8; 16]);
+
+impl DatabaseId {
+    fn random() -> io::Result<Self> {
+        let mut id = Self::default();
+        getrandom::fill(&mut id.0)?;
+        Ok(id)
+    }
+}
+
 /// Names one state of one database file. What was read from an open database is still up to date
 /// while [`Database::newest_state`] gives the same name for its path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -379,17 +397,21 @@ impl Database {
 
     /// Whether this is the `earlier` database, maybe after later saves. It can then hold more games
     /// and replaced ones, but every game keeps its number. What cannot be read counts as another
-    /// database, and so does a new file in which an earlier game was replaced.
+    /// database, and so do a copy that was saved on its own and a new file in which an earlier game
+    /// was replaced.
     ///
     /// This reads only the places of the later saves, but all earlier games if a save has written a
     /// new file.
     #[must_use]
     pub fn continues(&self, earlier: &Self) -> bool {
+        if self.id() != earlier.id() {
+            return false;
+        }
         let (Ok(file), Ok(earlier_file)) = (self.file_identity(), earlier.file_identity()) else {
             return false;
         };
         if file == earlier_file {
-            // Another database can have been written over the file, so its number does not tell.
+            // A copy can have been written over the file, so its number does not tell.
             let mut saves = self.placed_saves().map_while(Result::ok);
             let place = earlier.place;
             return saves
@@ -398,8 +420,8 @@ impl Database {
                 && place.read(&self.source).is_ok();
         }
         // A save that writes a new file keeps the list of the earlier saves and copies the bytes of
-        // the earlier games. Another database can have been saved at the same time with as many
-        // games, so the list does not tell, and any database starts with the games of an empty one.
+        // the earlier games. A copy can have been saved at the same time with as many games, so
+        // neither the ID nor the list tells.
         let saves = |database: &Self| database.saves().collect::<Result<Vec<_>, _>>();
         let (Ok(saves), Ok(known)) = (saves(self), saves(earlier)) else {
             return false;
@@ -429,6 +451,12 @@ impl Database {
             piece.verify()?;
         }
         Ok(())
+    }
+
+    /// Which database this is.
+    #[must_use]
+    pub fn id(&self) -> DatabaseId {
+        self.state.id
     }
 
     /// The number of games in the collection.
