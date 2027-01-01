@@ -117,5 +117,141 @@ def run(parent):
     path.mkdir()
     t = Trial(path, parent.probe, parent.oracle)
     editing(t)
-    require(not t.plans and t.games >= 248, "short public API checks")
+    files(t)
+    recovery(t)
+    downloads(t)
+    require(not t.plans and t.games >= 485 and t.searches >= 174, "short public API checks")
     return t
+
+
+def files(t):
+    folder = t.path / "file"
+    folder.mkdir()
+    target = folder / "collection.pgn"
+    link = folder / "alias.pgn"
+    link.symlink_to(target.name)
+    records = [f'[Event "Round {n}"]\n\n1. {["e4 e5", "d4 d5", "Nf3 c5"][n%3]} {{note {n}}} 1-0'
+               for n in range(32)]
+    sources = []
+    for i, record in enumerate(records):
+        source = folder / f"{i}.pgn"
+        source.write_text(record)
+        sources.append(source)
+    history = []
+    tried = Counter()
+    held = []
+
+    def encoded(records):
+        return ("\n\n".join(records) + "\n").encode()
+
+    def step(op, expected, *args, output="", saved=True):
+        when = 1000 + len(history)*17
+        path = link if held and len(history) % 2 else target
+        result = observe(t, "file", path, str(when), op, *args)
+        compare(result, output, f"{op} report")
+        if held and saved:
+            history.append((when, held.copy()))
+        held[:] = expected
+        raw = "\n\n".join(held) + "\n"
+        compare(target.read_bytes(), raw.encode(), f"PGN after {op}")
+        compare(link.is_symlink(), True, f"symlink after {op}")
+        earlier = observe(t, "file", link, "0", "inspect").splitlines()
+        compare(earlier, [str(target), *(f"{i} {when} {len(encoded(content))}"
+                for i, (when, content) in reversed(list(enumerate(history, 1))[-20:]))], "PGN history")
+        dump, separator, export = observe(t, "file", target, "0", "read").partition("!")
+        n = len(held)
+        compare(separator + export, f"!{raw}@{n} {2*n} 0 {n} {n} 0 None\n", f"PGN export after {op}")
+        games(t, op, dump, [r for r in held for _ in range(2)])
+        tried[op] += 1
+
+    step("save", records[:1], sources[0], output="saved 1\n")
+    step("several", records[:3], *sources[1:3], output="saved 2\n")
+    step("batch", records[:5], *records[3:5], output="saved 2\n")
+    step("replace", [records[0], records[5], *held[2:]], "2", sources[5], sources[1])
+    step("stale", held, "2", sources[4], sources[1], output="GameChanged\n", saved=False)
+    step("cancel", held, sources[6], output="cancelled\n", saved=False)
+    for n in (3, 1, 3):
+        step("delete", held[:n-1]+held[n:], str(n), output=f"{target}\n")
+    step("restore", records[:3], "2")
+    step("restore", [records[5], records[3]], "7")
+    for n in range(6, 32):
+        step("replace", [records[n], held[1]], "1", sources[n], sources[n-1])
+    oldest = len(history) - 19
+    step("restore", history[oldest-1][1], str(oldest))
+    coverage(tried, {"save":1, "several":1, "batch":1, "replace":27, "delete":3, "restore":3, "cancel":1, "stale":1})
+
+
+def downloads(t):
+    def item(n, **tags):
+        return "\n".join(f'[{k} "{v}"]' for k,v in tags.items())+f"\n\n1. e4 e5 {{game {n}}} 0-1"
+
+    target = t.path / "keys.zobrist"
+    held = []
+    tried = Counter()
+    def batch(kind, keys, records, accepted=None):
+        previous = target.read_bytes() if target.exists() else None
+        lines = observe(t, "keys", target, kind, *records).splitlines(keepends=True)
+        compare(lines[:len(keys)], [f"key {key}\n" for key in keys], f"{kind} keys")
+        result = "InvalidData" if accepted is None else f"{len(accepted)} {len(keys)-len(accepted)} 0"
+        compare(lines[-1], f"@{result}\n", f"{kind} counts")
+        observed = "".join(lines[len(keys):-1])
+        if not accepted:
+            compare(observed, "", "no publication")
+            compare(target.read_bytes(), previous, "unchanged after refused or duplicate download")
+        else:
+            held.extend(records[index] for index in accepted)
+            games(t, kind, observed, held)
+            label = f"download-{len(held)}"
+            t.verify(label, target, ("\n\n".join(held)+"\n").encode(), len(held), False)
+            t.search(label, verbose=False)
+        tried[kind] += len(keys)
+
+    a = item(1, Event="bad", Site="web/also", Link="id/AbC", Round="4")
+    b = item(2, Link="id/abc", Round="5")
+    c = item(3, Site="web/abc", Round="6")
+    d = item(4, Event="also", Round="7")
+    e = item(5, Event="other", Site="web/next", Round="8")
+    batch("primary", ["abc","abc"], [a,b], [0])
+    batch("fallback", ["abc","also","next","also"], [c,d,e,item(6,Link="id/ALSO")], [1,2])
+    batch("fallback", ["other","abc","next"], [item(7,Event="other"),b,e], [0])
+    batch("fallback", ["also","next","abc"], [d,e,c], [])
+    batch("exact", ["4","5","6","7","8"], [a,b,c,d,e], [1,2])
+    batch("fallback", ["fresh","-"], [item(8,Event="fresh"),item(9,Link="invalid", Site="web/abc")])
+    batch("primary", ["-"], [d])
+    batch("none", ["-"], [a])
+    coverage(tried, {"primary":3, "fallback":12, "exact":5, "none":1})
+
+
+def recovery(t):
+    from edges import create
+    initial = '[Event "Before"]\n\n1. d4 Nf6 *'
+    second = '[Event "Between"]\n\n1. e4 e5 (1... c5) 1-0'
+    third = '[Event "After"]\n\n1. c4 {kept} e6 0-1'
+    db, src = create(t, "before", initial.encode(), 1)
+    t.search("before", verbose=False)
+    original = db.read_bytes()
+    src.write_text(second)
+    t.save("append", db, src)
+    committed = db.read_bytes()
+    t.verify("between", db, (initial+"\n\n"+second).encode(), 2, False)
+    require(t.copies and len(committed) > len(original)+32, "missing recovery fixture")
+    # Keep a partial segment, a completed but unpublished write and torn
+    # state pointers. A second save must preserve precisely the chosen state.
+    cases = {"partial": (original + committed[len(original):len(original)+19], [initial]),
+             "unpublished": (original + committed[len(original):], [initial])}
+    for split in (20, 24):
+        cases[f"torn-{split}"] = (original[:split]+committed[split:], [initial, second])
+    src.write_text(third)
+    for name, (raw, held) in cases.items():
+        target = t.path / f"{name}.zobrist"
+        target.write_bytes(raw)
+        info = target.stat()
+        observed = observe(t, "resume", target, src).splitlines(keepends=True)
+        compare(observed[:2], [f"[{info.st_dev}, {info.st_ino}]\n", f"{len(held)+1} true false\n"], name)
+        games(t, name, "".join(observed[2:]), held + held[1:] + [third])
+        expected = ("\n\n".join(held + [third])+"\n").encode()
+        _, saves = t.verify(name, target, expected, len(held)+1, False)
+        compare(len(saves), len(held)+1, f"save history {name}")
+    require(len(cases) == 4, "short recovery checks")
+    for label in ("between",*cases):
+        t.search(label, verbose=False)

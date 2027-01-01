@@ -126,12 +126,14 @@ games struct core::rules ChessPosition
 games method core::rules::ChessPosition castling_rules written
 -unused struct core::rules EachSquare PieceMove
 -error struct core::rules NoSuchSquare
--unused structfield core::rules::PieceMove piece from_file from_rank captures to promotion
+-unused structfield core::rules::PieceMove piece from_rank captures to promotion
+recovery structfield core::rules::PieceMove from_file
 -unused struct core::rules Square
 -unused method core::rules::Square from_index at index file rank
 -unused struct core::rules Squares
 -unused associatedconstant core::rules::Squares NONE ALL DARK
--unused method core::rules::Squares from_bits bits only on_rank is_empty count contains meets without first last
+-unused method core::rules::Squares from_bits bits only on_rank is_empty contains meets without first last
+files method core::rules::Squares count
 -error struct core::rules UnreadableBoard UnreadableMove UnreadablePosition
 games struct core::rules WrittenPosition
 -indirect structfield core::rules::WrittenPosition board turn castling_rooks en_passant halfmoves fullmoves
@@ -171,12 +173,16 @@ comparisons variant store::Novelty Move Move.field.ply Move.field.notation Move.
 -error enum store OpenError
 -error variant store::OpenError Read NotDatabase Version Version.field.found Version.field.expected Damaged Stopped
 -error enum store PgnWriteConflict
--error variant store::PgnWriteConflict GameChanged OtherDatabase HistoryLocked PartlyRead
--unused method store::PgnWriteConflict from_io_error
+files variant store::PgnWriteConflict GameChanged
+-error variant store::PgnWriteConflict OtherDatabase HistoryLocked PartlyRead
+files method store::PgnWriteConflict from_io_error
 questions enum store RatedPlayers
 questions variant store::RatedPlayers Both One Average
-games fn store add_pgn_game append_database_game back_up_database copy_games export_pgn import_pgn list_pgn_games read_listed_pgn_games replace_database_game
--unused fn store add_pgn_games append_database_game_to build_reference compose_collection delete_pgn_game import_pgn_export_for_task import_pgn_for_task import_pgn_text_for_task pgn_eco pgn_rating pgn_states pgn_year prepare_pgn_restore problem_line publish_new read_pgn_entries read_pgn_game replace_pgn_game resolve_file restore_pgn_state zip_pgns
+files fn store add_pgn_game
+games fn store append_database_game back_up_database copy_games export_pgn import_pgn list_pgn_games read_listed_pgn_games replace_database_game
+files fn store add_pgn_games delete_pgn_game pgn_states prepare_pgn_restore problem_line read_pgn_entries read_pgn_game replace_pgn_game resolve_file restore_pgn_state
+recovery fn store append_database_game_to
+-unused fn store build_reference compose_collection import_pgn_export_for_task import_pgn_for_task import_pgn_text_for_task pgn_eco pgn_rating pgn_year publish_new zip_pgns
 legacy fn store upgrade_database
 history struct store AddedGames
 history structfield store::AddedGames added skipped left_out
@@ -187,7 +193,8 @@ questions structfield store::ComparisonGame row origins ply san
 questions struct store ComparisonMove
 questions structfield store::ComparisonMove played san cells
 games struct store Database
--unused method store::Database file_identity repertoire_moves repertoire_lines repertoire_positions preparation from_file stopped_by state newest_state continues games_starting_at
+recovery method store::Database file_identity from_file state newest_state continues games_starting_at
+-unused method store::Database repertoire_moves repertoire_lines repertoire_positions preparation stopped_by
 questions method store::Database names position_games position_game_page search_position compare_position compare_position_filtered compare_position_with_limits compare_position_by_source query
 comparisons method store::Database novelties reference_counts
 games method store::Database game open verify verify_index id game_count saves games
@@ -197,9 +204,9 @@ questions struct store DatabaseMove
 questions structfield store::DatabaseMove san games white_wins draws black_wins
 games struct store DatabaseWriter
 games method store::DatabaseWriter create push finish
-history struct store GameKey
-history structfield store::GameKey 0
--unused method store::GameKey of
+downloads struct store GameKey
+downloads structfield store::GameKey 0
+downloads method store::GameKey of
 questions struct store GameList
 questions structfield store::GameList rows total
 questions struct store GameOrder
@@ -220,24 +227,24 @@ questions structfield store::NameRow name games half_points finished elo years
 -unused method store::PendingWrite pgn_progress check begin_publication abandon try_abandon finish_abandoning finish
 history struct store PgnBatch
 history method store::PgnBatch add_new_to_database new push_game
--unused method store::PgnBatch for_task append_to
+files method store::PgnBatch for_task append_to
 games method store::PgnBatch push
--unused struct store PgnExport
--unused method store::PgnExport new push finish
--unused struct store PgnExportReport
--unused structfield store::PgnExportReport games problems first_problem
+files struct store PgnExport
+files method store::PgnExport new push finish
+files struct store PgnExportReport
+files structfield store::PgnExportReport games problems first_problem
 games struct store PgnGameRow
 games structfield store::PgnGameRow number white black result date event eco white_elo black_elo
 -unused method store::PgnGameRow new
--unused struct store PgnHistory
--unused structfield store::PgnHistory root captured_at
-games struct store PgnReport
-games structfield store::PgnReport games main_line_moves variations comments problems
--unused method store::PgnReport count
--unused struct store PgnState
--unused structfield store::PgnState number details
--unused struct store PgnStateDetails
--unused structfield store::PgnStateDetails captured_at length
+files struct store PgnHistory
+files structfield store::PgnHistory root captured_at
+files struct store PgnReport
+files structfield store::PgnReport games main_line_moves variations comments problems
+files method store::PgnReport count
+files struct store PgnState
+files structfield store::PgnState number details
+files struct store PgnStateDetails
+files structfield store::PgnStateDetails captured_at length
 questions struct store PlacementQuery
 questions structfield store::PlacementQuery pieces exact reversed
 -unused struct store PlayerRecord
@@ -264,7 +271,7 @@ comparisons structfield store::ReferenceCount reached continued played
 -unused method store::SearchText new is_in
 questions struct store SideMaterial
 questions structfield store::SideMaterial queens rooks bishops knights pawns
--unused struct store StateName
+recovery struct store StateName
 games struct store StoredGame
 games structfield store::StoredGame number database sync_error
 

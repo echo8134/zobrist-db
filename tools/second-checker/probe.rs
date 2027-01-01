@@ -2,6 +2,8 @@
 //! Only emits observations. This process never receives the expected answers.
 #[path = "probe/edit.rs"]
 mod edit;
+#[path = "probe/files.rs"]
+mod files;
 #[path = "probe/questions.rs"]
 mod questions;
 
@@ -362,6 +364,9 @@ fn main() {
     let path = Path::new(&args[2]);
     match command {
         "edit" => return edit::run(&args[2..]),
+        "file" => return files::change(path, &args[3..]),
+        "keys" => return files::download(path, &args[3..]),
+        "resume" => return files::resume(path, &args[3]),
         "navigate" => return edit::navigate(&args[2]),
         "questions" => return questions::ask(&args[2..]),
         "import" => {
