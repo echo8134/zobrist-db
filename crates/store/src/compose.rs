@@ -56,8 +56,6 @@ pub struct StoredGame {
     pub number: u64,
     /// The database that holds the game.
     pub database: DatabaseId,
-    /// The identity of its file, which stays the same after a write in place.
-    pub file_identity: [u64; 2],
     /// The game is visible, but it could not be flushed to disk.
     pub sync_error: Option<io::Error>,
 }
@@ -65,37 +63,19 @@ pub struct StoredGame {
 /// Append one game to an existing collection and report publication and durability.
 /// Open databases remain snapshots. Reopen the path to see the new game and indexes.
 pub fn append_database_game(path: &Path, game: &Game) -> io::Result<StoredGame> {
-    append_database_game_excluding(path, game, None)
-}
-
-/// As for [`append_database_game`], but never append to the original collection of a copy.
-pub fn append_database_game_excluding(
-    path: &Path,
-    game: &Game,
-    original_file: Option<[u64; 2]>,
-) -> io::Result<StoredGame> {
     let path = std::path::absolute(path)?;
     if !fs::symlink_metadata(&path)?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
-    }
-    if let Some(identity) = original_file
-        && identity == file_identity(&File::open(&path)?)?
-    {
-        return Err(io::Error::other(
-            "Choose a different database to keep the source unchanged.",
-        ));
     }
     let task = PendingWrite::default();
     let mut addition = Addition::to(&path, &task)?;
     let number = addition.earlier.game_count() + 1;
     let database = addition.earlier.id();
     addition.growth.push(game)?;
-    let (file_identity, sync_error) =
-        addition.finish(&task, 1, |added| added == game, |_| Ok(()))?;
+    let sync_error = addition.finish(&task, 1, |added| added == game, |_| Ok(()))?;
     Ok(StoredGame {
         number,
         database,
-        file_identity,
         sync_error,
     })
 }
@@ -126,12 +106,10 @@ pub fn replace_database_game(
             _ => Err(PgnWriteConflict::GameChanged.into()),
         }
     })?;
-    let (file_identity, sync_error) =
-        addition.finish(&task, 0, |replaced| replaced == game, |_| Ok(()))?;
+    let sync_error = addition.finish(&task, 0, |replaced| replaced == game, |_| Ok(()))?;
     Ok(StoredGame {
         number: number.get(),
         database,
-        file_identity,
         sync_error,
     })
 }
@@ -255,29 +233,27 @@ impl Addition {
 
     /// Publishes the new games once they and the earlier ones have been read back. A game that
     /// takes the place of another one is expected before those that were added. The owner can
-    /// remember the complete collection before its file shows them. Returns the identity of the
-    /// file and whether flushing it failed.
+    /// remember the complete collection before its file shows them. Returns why flushing the file
+    /// failed, if it did.
     fn finish(
         mut self,
         task: &PendingWrite,
         added: u64,
         expected: impl FnMut(&Game) -> bool,
         remember: impl FnOnce(&mut Database) -> io::Result<()>,
-    ) -> io::Result<([u64; 2], Option<io::Error>)> {
+    ) -> io::Result<Option<io::Error>> {
         let mut written = self.growth.finish(&self.path, task)?;
         let exchange = self.exchange.as_ref();
         verify_growth(&self.earlier, &written, exchange, added, expected)?;
-        let identity = written.file_identity()?;
         if let Some(replacement) = self.replacement {
-            let sync_error = replacement.publish(&self.path, written, task, remember)?;
-            return Ok((identity, sync_error));
+            return replacement.publish(&self.path, written, task, remember);
         }
         written.source.file.sync_data()?;
         task.begin_publication()?;
         remember(&mut written)?;
         self.unpublished.0 = None;
         written.publish()?;
-        Ok((identity, written.source.file.sync_data().err()))
+        Ok(written.source.file.sync_data().err())
     }
 }
 
@@ -533,7 +509,7 @@ pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Res
     }
     let mut added = added.into_iter();
     let expected = |game: &Game| added.next() == Some(game);
-    let (_, sync_error) = addition.finish(task, report.added, expected, |_| Ok(()))?;
+    let sync_error = addition.finish(task, report.added, expected, |_| Ok(()))?;
     sync_error.map_or(Ok(report), Err)
 }
 
@@ -666,7 +642,7 @@ impl PgnBatch {
             Target::Existing(addition) => {
                 let mut names = added.iter();
                 let expected = |game: &Game| key.of(game).as_ref() == names.next();
-                let (_, sync_error) = addition.finish(&task, report.added, expected, remember)?;
+                let sync_error = addition.finish(&task, report.added, expected, remember)?;
                 sync_error.map_or(Ok(report), Err)
             }
             Target::New(mut writer) => {

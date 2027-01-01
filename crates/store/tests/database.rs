@@ -558,7 +558,6 @@ fn append_database_game_keeps_both_versions_and_indexes_the_new_line() {
     assert_eq!(read(&path).unwrap(), [first, second]);
 
     let mut current = Database::open(&path).unwrap();
-    assert_eq!(current.file_identity().unwrap(), added.file_identity);
     assert_eq!(matches(&mut current).total, 1);
     assert_eq!(matches(&mut current).rows[0].number, 2);
     assert_eq!(matches(&mut previous).total, 0);
@@ -695,10 +694,9 @@ fn a_collection_is_written_again_when_its_old_bytes_must_go_or_stay() {
     // A second name of the file keeps its games.
     let copy = directory.0.join("copy");
     fs::hard_link(&path, &copy).unwrap();
-    let added = append_database_game(&path, &games[2]).unwrap();
+    append_database_game(&path, &games[2]).unwrap();
     assert_eq!(read(&path).unwrap(), games);
-    assert_ne!(added.file_identity, first);
-    assert_eq!(identity(), added.file_identity);
+    assert_ne!(identity(), first);
     assert_eq!(read(&copy).unwrap(), games[..2]);
 
     // The first long game is written twice, which leaves too many superseded bytes.
