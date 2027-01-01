@@ -21,7 +21,7 @@ use crate::storage::{
     Save, Segment, Source, State, StoredSegment, VALUES,
 };
 use crate::unused::{self, Unused};
-use crate::{Database, DatabaseId, MAGIC, PendingWrite, StagingDirectory, VERSION, open_directory};
+use crate::{Database, DatabaseId, Folder, MAGIC, PendingWrite, StagingDirectory, VERSION};
 
 /// Games wait in memory until they have this many bytes, and larger segments stay as they are.
 const SEGMENT: u64 = 64 * 1024 * 1024;
@@ -704,15 +704,14 @@ impl DatabaseWriter {
         task: &PendingWrite,
         before_publication: impl FnOnce() -> T,
     ) -> io::Result<T> {
-        let parent = self.staging.0.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let directory = open_directory(parent)?;
+        let folder = Folder::of(&self.staging.0)?;
         let path = self.complete(task)?;
         task.check()?;
         let prepared = before_publication();
         task.begin_publication()?;
         publish_new(&path, &self.target)?;
         drop(self.staging);
-        directory.sync_all()?;
+        folder.sync()?;
         Ok(prepared)
     }
 

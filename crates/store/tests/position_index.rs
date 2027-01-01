@@ -2247,3 +2247,94 @@ fn copies_with_only_a_utc_date_count_once_across_an_earlier_and_a_new_index() {
     assert_eq!(found.total, 40);
     assert_eq!(found.rows[0].origins, [(0, 3), (1, 3)]);
 }
+
+fn every_game_matches(test: &str, pgn: &[u8], condition: Condition) -> Result<()> {
+    let directory = Directory::new(test)?;
+    let path = directory.0.join("games");
+    let game = zobrist_core::pgn::read_single_game(pgn).ok_or("invalid game fixture")?;
+    let query = GameQuery {
+        conditions: vec![condition],
+        ..GameQuery::default()
+    };
+    for count in [1, 128] {
+        let file = path.with_extension(count.to_string());
+        store(&file, &vec![game.clone(); count])?;
+        let found = Database::open(&file)?.query(&query, None)?;
+        assert_eq!(found.total, count);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_queen_can_come_from_a_promotion() -> Result<()> {
+    every_game_matches(
+        "promotion-placement",
+        b"1. e4 d5 2. exd5 c6 3. dxc6 a6 4. cxb7 a5 5. bxa8=Q *",
+        Condition::Placement(PlacementQuery {
+            pieces: "Q7/8/8/8/8/8/8/3Q4".parse().unwrap(),
+            exact: false,
+            reversed: false,
+        }),
+    )
+}
+
+#[test]
+fn a_coloured_square_alone_is_a_shape() -> Result<()> {
+    every_game_matches(
+        "square-alone",
+        b"1. e4 {[%csl Ge4]} *",
+        Condition::Annotations(AnnotationQuery {
+            kinds: vec![AnnotationKind::Shape],
+            ..AnnotationQuery::default()
+        }),
+    )
+}
+
+#[test]
+fn an_average_half_a_point_below_the_limit_does_not_qualify() -> Result<()> {
+    let directory = Directory::new("average-threshold")?;
+    let path = directory.0.join("games");
+    let games = [1999, 2000].map(|rating| {
+        let pgn = format!("[WhiteElo \"{rating}\"]\n[BlackElo \"2000\"]\n\n1. e4 *");
+        zobrist_core::pgn::read_single_game(pgn.as_bytes()).unwrap()
+    });
+    store(&path, &games)?;
+    let query = GameQuery {
+        conditions: vec![Condition::Ratings(RatedPlayers::Average, 2000..=2000)],
+        ..GameQuery::default()
+    };
+    let found = Database::open(&path)?.query(&query, None)?;
+    assert_eq!(found.total, 1);
+    assert_eq!(found.rows[0].number, 2);
+    Ok(())
+}
+
+#[test]
+fn a_higher_minimum_rating_changes_an_already_ordered_page() -> Result<()> {
+    use zobrist_store::{GameOrder, PositionQuery};
+    let directory = Directory::new("new-minimum")?;
+    let path = directory.0.join("games");
+    let games = [1500, 2500].map(|rating| {
+        let pgn = format!("[WhiteElo \"{rating}\"]\n[BlackElo \"{rating}\"]\n\n1. e4 *");
+        zobrist_core::pgn::read_single_game(pgn.as_bytes()).unwrap()
+    });
+    store(&path, &games)?;
+    let sources = [Database::open(&path)?];
+    let mut query = PositionQuery {
+        minimum_rating: Some(1000),
+        order: GameOrder {
+            column: GameColumn::Date,
+            descending: true,
+        },
+        ..PositionQuery::default()
+    };
+    assert_eq!(
+        Database::position_games(&sources, &query, NonZeroUsize::MIN)?.total,
+        2
+    );
+    query.minimum_rating = Some(2000);
+    let found = Database::position_games(&sources, &query, NonZeroUsize::MIN)?;
+    assert_eq!(found.total, 1);
+    assert_eq!(found.rows[0].row.number, 2);
+    Ok(())
+}
