@@ -93,7 +93,7 @@ impl Session {
         }
     }
 
-    fn count(&mut self, what: &str, outcome: &str) {
+    pub fn count(&mut self, what: &str, outcome: &str) {
         let key = (what.to_owned(), outcome.to_owned());
         *self.tally.entry(key).or_default() += 1;
     }
@@ -345,12 +345,33 @@ impl Session {
         chosen
     }
 
+    /// Every other time the place of a move that has something which the edit can change, as far
+    /// as there is one.
+    pub fn choose_place_with(
+        &self,
+        random: &mut Random,
+        has_it: impl Fn(&Node) -> bool,
+    ) -> Vec<usize> {
+        let game = &self.model.now.game;
+        let mut spots = game.spots();
+        spots.retain(|spot| game.node(spot.id).is_some_and(&has_it));
+        let count = u16::try_from(spots.len()).unwrap();
+        if count == 0 || random.below(2) == 0 {
+            return self.choose_place(random);
+        }
+        spots[random.below(count)].place.clone()
+    }
+
     /// The current place, which has methods of its own, or any other.
-    pub fn choose_target(&self, random: &mut Random) -> (bool, Vec<usize>) {
+    pub fn choose_target(
+        &self,
+        random: &mut Random,
+        has_it: impl Fn(&Node) -> bool,
+    ) -> (bool, Vec<usize>) {
         if random.below(3) == 0 {
             (true, self.model.now.place())
         } else {
-            (false, self.choose_place(random))
+            (false, self.choose_place_with(random, has_it))
         }
     }
 }

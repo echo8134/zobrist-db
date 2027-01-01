@@ -144,6 +144,10 @@ impl Content {
         spot.map(|spot| Some(spot.id)).ok_or(NoSuchPlace)
     }
 
+    pub fn node_at(&self, place: &[usize]) -> Option<&Node> {
+        self.node(self.at(place).ok()??)
+    }
+
     /// The moves that lead to this one, with itself at the end.
     pub fn moves_to(&self, id: Option<usize>) -> Vec<Move> {
         let all = self.spots();
@@ -443,6 +447,22 @@ impl State {
             self.game.line_mut(outer)[index].variations.remove(slot);
         }
         self.stay_on(&way);
+    }
+
+    /// Whether the player has replaced a symbol of `mark_mistake` by another one.
+    pub fn has_changed_mark(&self) -> bool {
+        let main: Vec<Move> = self.game.moves.iter().map(|node| node.played).collect();
+        let mut marked = self.marked.iter();
+        marked.any(|marked| {
+            if !main.starts_with(&marked.line) {
+                return false;
+            }
+            let symbols = &self.game.moves[marked.line.len() - 1].symbols;
+            symbols.iter().any(|&symbol| is_judgement(symbol))
+                && marked
+                    .symbol
+                    .is_some_and(|symbol| !symbols.contains(&symbol))
+        })
     }
 
     fn take_back(&mut self, marked: &Marked) {

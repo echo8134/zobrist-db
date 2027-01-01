@@ -1,6 +1,6 @@
 //! The edits of the story, with everything that they can choose.
 
-use std::mem;
+use std::{mem, slice};
 
 use zobrist_core::editor::{EditableTag, GameEditor, MoveSymbol, Place, PlayError, PositionSymbol};
 use zobrist_core::game::{AnnotationSymbol, Game, Outcome};
@@ -8,7 +8,8 @@ use zobrist_core::pgn::write_game;
 use zobrist_core::rules::{CastlingRules, Coordinates, WrittenPosition};
 use zobrist_core::shapes::split;
 
-use crate::model::{Content, EVALUATIONS, Model, ROSTER};
+use crate::comments::without;
+use crate::model::{Content, EVALUATIONS, Model, Node, ROSTER};
 use crate::random::Random;
 use crate::session::{Session, shape_names};
 use crate::{SOURCES, Step, game};
@@ -162,12 +163,16 @@ pub const EDITS: [(Edit, usize, &str); 32] = [
     (
         Edit::ChangeOneComment,
         7,
-        "changed kept InvalidComment NoMove",
+        "changed kept InvalidComment NoMove behind-hidden",
     ),
-    (Edit::SetTimes, 6, "changed kept InvalidComment NoMove"),
+    (
+        Edit::SetTimes,
+        6,
+        "changed kept InvalidComment NoMove clears-several",
+    ),
     (Edit::MarkNovelty, 3, "changed kept InvalidComment NoMove"),
     (Edit::MarkMistake, 5, "changed kept IllegalMove"),
-    (Edit::TakeBackMistakes, 2, "changed kept"),
+    (Edit::TakeBackMistakes, 2, "changed kept changed-symbol"),
     (Edit::RecordEvaluations, 2, "changed kept"),
     (
         Edit::SetTag,
@@ -210,6 +215,14 @@ impl Edit {
         ];
         steps.contains(&self)
     }
+}
+
+/// Whether a comment without text stands in front of the shown one with this number.
+fn is_behind_hidden(node: &Node, is_before: bool, number: usize) -> bool {
+    let comments = if is_before { &node.before } else { &node.after };
+    let is_shown = |comment: &String| !without(slice::from_ref(comment), |_| true).is_empty();
+    let mut shown = (0..comments.len()).filter(|&slot| is_shown(&comments[slot]));
+    shown.nth(number).is_some_and(|slot| slot != number)
 }
 
 /// What the editor and the model answered.
@@ -355,13 +368,19 @@ impl Session {
     }
 
     fn comment_at(&mut self, edit: Edit, random: &mut Random) -> Answers {
-        let (place, text) = (self.choose_place(random), COMMENTS[random.below(20)]);
+        let has_several = |node: &Node| node.before.len().max(node.after.len()) > 1;
+        let place = self.choose_place_with(random, has_several);
+        let text = COMMENTS[random.below(20)];
         let is_one = edit == Edit::ChangeOneComment;
         let number = random.below(4).checked_sub(1).filter(|_| is_one);
         let is_before = edit == Edit::SetCommentBefore || is_one && random.below(2) == 0;
         self.story.push(format!(
             "{edit:?} {place:?}, before {is_before}, number {number:?}, {text:?}"
         ));
+        let node = self.model.now.game.node_at(&place);
+        let is_behind_hidden = node
+            .zip(number)
+            .is_some_and(|(node, number)| is_behind_hidden(node, is_before, number));
         let (at, editor) = (Place(place.clone()), &mut self.editor);
         let editor = if is_one {
             editor.edit_move_comment(&at, text, is_before, number)
@@ -373,17 +392,26 @@ impl Session {
         let model = self
             .model
             .edit_move_comment(&place, text, is_before, number);
+        if is_behind_hidden && model.is_ok() {
+            self.count("ChangeOneComment", "behind-hidden");
+        }
         answers(&editor, &model.map(|_| ()))
     }
 
     fn set_times(&mut self, random: &mut Random) -> Answers {
-        let place = self.choose_place(random);
+        let has_several = |node: &Node| node.after.concat().matches("[%clk ").count() > 1;
+        let place = self.choose_place_with(random, has_several);
+        let node = self.model.now.game.node_at(&place);
+        let has_several = node.is_some_and(has_several);
         let [clock, elapsed] = [0, 1].map(|_| TIMES[random.below(10)]);
         let story = format!("set times {place:?} {:?} {:?}", clock.0, elapsed.0);
         self.story.push(story);
         let at = Place(place.clone());
         let editor = self.editor.set_move_times_at(&at, clock.0, elapsed.0);
         let model = self.model.set_times(&place, [clock.1, elapsed.1]);
+        if has_several && clock.1 == Some("") && model.is_ok() {
+            self.count("SetTimes", "clears-several");
+        }
         answers(&editor, &model.map(|_| ()))
     }
 
@@ -428,6 +456,9 @@ impl Session {
         let earlier = self.editor.edit_revision();
         let model = if edit == Edit::TakeBackMistakes {
             self.story.push("take back mistakes".to_owned());
+            if self.model.now.has_changed_mark() {
+                self.count("TakeBackMistakes", "changed-symbol");
+            }
             self.editor.take_back_mistakes();
             self.model.take_back_mistakes()
         } else if edit == Edit::SetResult {
@@ -463,7 +494,7 @@ impl Session {
     }
 
     fn set_symbol(&mut self, edit: Edit, random: &mut Random) -> Answers {
-        let (is_here, place) = self.choose_target(random);
+        let (is_here, place) = self.choose_target(random, |node| !node.symbols.is_empty());
         let (at, editor) = (Place(place.clone()), &mut self.editor);
         if edit == Edit::SetMoveSymbol {
             let number = [1, 2, 3, 4, 5, 6].get(random.below(8)).copied();
@@ -496,7 +527,7 @@ impl Session {
     }
 
     fn change_lines(&mut self, edit: Edit, random: &mut Random) -> Answers {
-        let (is_here, place) = self.choose_target(random);
+        let (is_here, place) = self.choose_target(random, |_| false);
         self.story.push(format!("{edit:?} {place:?}"));
         let (at, editor) = (Place(place.clone()), &mut self.editor);
         if edit == Edit::Promote {
