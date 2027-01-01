@@ -517,23 +517,30 @@ impl<'a> Search<'a> {
         let allowed = self.allowed(disk, reports)?;
         let mut tried = BTreeSet::new();
         for (names, order) in disk.crashes(effort, &mut self.random) {
-            let mut whole = Vec::new();
-            let mut others = Vec::new();
             // Where only the names of other files differ, the player's files can hold the same.
             let files: Vec<_> = self.names.iter().map(|name| find(&names, name)).collect();
-            let again = !tried.insert((files, order));
-            for name in self.names.clone() {
-                let id = find(&names, name);
-                let arrivals = id.map(|id| disk.arrivals(id, effort, &mut self.random));
-                let mut arrivals = arrivals.unwrap_or_default();
-                if again {
-                    arrivals.truncate(1);
-                }
-                let mut arrivals = arrivals.into_iter();
-                whole.push(self.look(disk, name, id.zip(arrivals.next()))?);
-                let place = whole.len() - 1;
-                for arrived in arrivals {
-                    others.push((place, self.look(disk, name, id.zip(Some(arrived)))?));
+            let again = !tried.insert((files.clone(), order));
+            let (mut whole, mut others) = (Vec::new(), BTreeMap::<_, Vec<_>>::new());
+            let mut arrivals = BTreeMap::new();
+            for (place, name) in self.names.clone().into_iter().enumerate() {
+                let Some(id) = files[place] else {
+                    whole.push(self.look(disk, name, None)?);
+                    continue;
+                };
+                // Two names can lead to one file, and then they always show the same bytes.
+                let arrivals = arrivals.entry(id).or_insert_with(|| {
+                    let mut arrivals = disk.arrivals(id, effort, &mut self.random);
+                    arrivals.truncate(if again { 1 } else { usize::MAX });
+                    arrivals
+                });
+                for (number, arrived) in arrivals.iter().enumerate() {
+                    let file = self.look(disk, name, Some((id, arrived.clone())))?;
+                    if number == 0 {
+                        whole.push(file);
+                    } else {
+                        let together = others.entry((id, number)).or_default();
+                        together.push((place, file));
+                    }
                 }
             }
             self.judge(
@@ -545,8 +552,10 @@ impl<'a> Search<'a> {
                 warned,
                 (calls, refusals),
             )?;
-            for (place, other) in others {
-                let usual = std::mem::replace(&mut whole[place], other);
+            for mut others in others.into_values() {
+                for (place, other) in &mut others {
+                    std::mem::swap(&mut whole[*place], other);
+                }
                 self.judge(
                     disk,
                     &names,
@@ -556,7 +565,9 @@ impl<'a> Search<'a> {
                     warned,
                     (calls, refusals),
                 )?;
-                whole[place] = usual;
+                for (place, usual) in others {
+                    whole[place] = usual;
+                }
             }
         }
         Ok(())
