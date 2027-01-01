@@ -745,31 +745,37 @@ impl Drop for StagingDirectory {
     }
 }
 
-/// Waits until the names of the files in this folder are on the disk. Until then a power cut can
-/// undo that a file got its name.
-fn sync_directory(path: &Path) -> io::Result<()> {
-    match open_directory(path)?.sync_all() {
-        // Some network folders do not know this request, so there is nothing to wait for.
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
-        synced => synced,
-    }
-}
+/// The open folder that holds a file.
+struct Folder(File);
 
-fn open_directory(path: &Path) -> io::Result<File> {
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // Opening a directory requires FILE_FLAG_BACKUP_SEMANTICS.
-        options.write(true).custom_flags(0x0200_0000);
+impl Folder {
+    fn of(file: &Path) -> io::Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Opening a directory requires FILE_FLAG_BACKUP_SEMANTICS.
+            options.write(true).custom_flags(0x0200_0000);
+        }
+        let path = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        options.open(path).map(Self)
     }
-    options.open(path)
+
+    /// Waits until the names of the files in this folder are on the disk. Until then a power cut
+    /// can undo that a file got its name.
+    fn sync(&self) -> io::Result<()> {
+        match self.0.sync_all() {
+            // Some network folders do not know this request, so there is nothing to wait for.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            synced => synced,
+        }
+    }
 }
