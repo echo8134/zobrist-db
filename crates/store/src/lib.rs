@@ -617,7 +617,7 @@ impl StagingDirectory {
                 && lock.try_lock().is_ok()
             {
                 drop(lock);
-                fs::remove_dir_all(entry.path()).ok();
+                Self::delete(&entry.path());
             }
         }
     }
@@ -648,8 +648,14 @@ impl StagingDirectory {
         self.1.call_once(|| {
             // Windows removes no folder with an open file in it.
             drop(self.2.lock().unwrap_or_else(PoisonError::into_inner).take());
-            fs::remove_dir_all(&self.0).ok();
+            Self::delete(&self.0);
         });
+    }
+
+    fn delete(path: &Path) {
+        // The games go first. If this is interrupted, a folder without its lock stays for good.
+        fs::remove_file(path.join(writer::STAGED)).ok();
+        fs::remove_dir_all(path).ok();
     }
 }
 
