@@ -870,9 +870,11 @@ fn changed_collection() -> io::Error {
     io::Error::other("The database changed while the game was being saved. Please retry.")
 }
 
-/// Creates a database with the games of the sources, or an empty one without any. A single source
-/// is copied and verified. Two or more are streamed in order, preserving annotations and duplicate
-/// games. The owner must call [`PendingWrite::finish`] once registration is complete.
+/// Creates a database with the games of the sources, or an empty one without any. The games are
+/// streamed in order, preserving annotations and duplicate games. Nothing else goes along, such as
+/// a note that the player has removed. A single source that was saved only once holds nothing else,
+/// so it is copied and verified, which is faster. The owner must call [`PendingWrite::finish`] once
+/// registration is complete.
 pub fn compose_collection(
     sources: &[PathBuf],
     destination: &Path,
@@ -885,7 +887,11 @@ pub fn compose_collection(
         ));
     }
     task.check()?;
-    if let [source] = sources {
+    if let [source] = sources
+        && Database::open(source)
+            .and_then(|database| Ok(database.was_saved_once()?))
+            .map_err(io::Error::other)?
+    {
         return copy_verified(source, destination, task, Database::become_another);
     }
     let mut output = DatabaseWriter::create_for_task(destination, task)?;
@@ -912,6 +918,12 @@ pub fn back_up_database(source: &Path, destination: &Path, task: &PendingWrite) 
 }
 
 impl Database {
+    /// Whether the file holds only what its first save wrote. Later ones leave replaced games and
+    /// their tag values behind, and an interrupted one leaves a part of its own.
+    fn was_saved_once(&self) -> io::Result<bool> {
+        Ok(self.state.previous == 0 && self.place.end() == self.source.file.metadata()?.len())
+    }
+
     /// Gives the collection an ID of its own. Nobody else may know its file yet.
     fn become_another(&mut self) -> io::Result<()> {
         let state = Arc::make_mut(&mut self.state);

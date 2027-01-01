@@ -962,6 +962,34 @@ fn games_that_went_into_a_replaced_file_do_not_count_as_saved() {
 }
 
 #[test]
+fn a_copy_does_not_tell_what_was_removed_from_its_source() {
+    let directory = Directory::new("removed").unwrap();
+    let game = |white: &str, note: &str| {
+        let mut game = GameBuilder::new(vec![tag("White", white)], ChessPosition::default());
+        play(&mut game, &["e4", "e5"]).unwrap();
+        game.comment(note.to_owned());
+        game.finish(Outcome::Unknown)
+    };
+    let (kept, before) = (game("Ada", "Good"), game("Secret name", "Secret note"));
+    let after = game("Ben", "Better");
+    let [changed, plain] = ["changed", "plain"].map(|name| directory.0.join(name));
+    store(&changed, &[kept.clone(), before.clone()]).unwrap();
+    let database = id(&changed).unwrap();
+    replace_database_game(&changed, database, one_based(1), &after, &before).unwrap();
+    store(&plain, &[kept, after]).unwrap();
+
+    let [copied, expected] = [changed, plain].map(|source| {
+        let copy = source.with_extension("copy");
+        compose_collection(&[source], &copy, &PendingWrite::default()).unwrap();
+        without_id(undated(fs::read(copy).unwrap()))
+    });
+    assert!(
+        copied == expected,
+        "The copy holds more than the games of its source."
+    );
+}
+
+#[test]
 fn a_refused_or_interrupted_replacement_leaves_the_earlier_games() {
     let directory = Directory::new("replace-refused").unwrap();
     let path = directory.0.join("games");
