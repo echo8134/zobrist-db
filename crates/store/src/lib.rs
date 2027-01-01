@@ -140,7 +140,7 @@ pub use pending_write::PendingWrite;
 pub use pgn_export::{PgnExport, PgnExportReport, export_pgn};
 pub use pgn_file::{
     PgnBatch, PgnGameRow, PgnWriteConflict, add_pgn_game, add_pgn_games, list_pgn_games,
-    read_listed_pgn_games, read_pgn_game, replace_pgn_game,
+    read_listed_pgn_games, read_pgn_game, replace_pgn_game, resolve_file,
 };
 pub use placement::PlacementQuery;
 pub use position_order::PositionQuery;
@@ -558,6 +558,10 @@ fn read_bytes<const N: usize>(source: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// The name of the lock that says that the program of a folder still runs.
+const LOCK: &str = "lock";
+/// The name of the lock before it is locked.
+const NEW_LOCK: &str = "new-lock";
 /// The name of the lock while its folder can hold a file of another program.
 const KEPT_LOCK: &str = "kept-lock";
 /// What follows the name of a folder that is being removed.
@@ -593,14 +597,24 @@ impl StagingDirectory {
         }
     }
 
+    /// Where the unfinished file for this target lies in the folder. It already has the name of its
+    /// target: for a moment after the file takes its place, macOS still resolves the path of the
+    /// target to the name that the file had here. Another save would then write to that name.
+    fn file(&self, target: &Path) -> io::Result<PathBuf> {
+        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let is_lock = |lock: &str| name.eq_ignore_ascii_case(lock);
+        let taken = [LOCK, NEW_LOCK, KEPT_LOCK].into_iter().any(is_lock);
+        Ok(self.0.join(if taken { "file".as_ref() } else { name }))
+    }
+
     /// Tells other programs that this folder is in use until it is removed. Without support for
     /// locks it stays unmarked, and nobody else removes it.
     fn claim(&self) {
-        let unlocked = self.0.join("new-lock");
+        let unlocked = self.0.join(NEW_LOCK);
         // Nobody may see the lock file before it is locked.
         if let Ok(lock) = File::create_new(&unlocked)
             && lock.try_lock().is_ok()
-            && fs::rename(unlocked, self.0.join("lock")).is_ok()
+            && fs::rename(unlocked, self.0.join(LOCK)).is_ok()
         {
             *self.2.lock().unwrap_or_else(PoisonError::into_inner) = Some(lock);
         }
@@ -630,7 +644,7 @@ impl StagingDirectory {
             {
                 if half_removed.is_some() {
                     fs::remove_dir_all(&path).ok();
-                } else if is_left("lock") || is_left(KEPT_LOCK) && Self::holds_only_its_own(&path) {
+                } else if is_left(LOCK) || is_left(KEPT_LOCK) && Self::holds_only_its_own(&path) {
                     Self::delete(&path);
                 }
             }
@@ -646,7 +660,7 @@ impl StagingDirectory {
         let lock = self.2.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(mut lock) = lock.as_ref() {
             lock.write_all(own.map(Self::version).concat().as_bytes())?;
-            fs::rename(self.0.join("lock"), self.0.join(KEPT_LOCK))?;
+            fs::rename(self.0.join(LOCK), self.0.join(KEPT_LOCK))?;
         }
         Ok(())
     }
@@ -654,7 +668,7 @@ impl StagingDirectory {
     /// Lets other programs remove the folder once this one has stopped.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn keep_nothing(&self) {
-        fs::rename(self.0.join(KEPT_LOCK), self.0.join("lock")).ok();
+        fs::rename(self.0.join(KEPT_LOCK), self.0.join(LOCK)).ok();
     }
 
     /// Leaves the folder in its place for good.

@@ -14,7 +14,7 @@ use zobrist_core::pgn::Entry;
 use crate::codec::{self, Decoder, Dictionary, Location};
 use crate::storage::{BLOCK, PARTS, Source, StoredSegment, VALUES};
 use crate::unused::{self, Unused};
-use crate::writer::{Exchange, Growth, STAGED, publish_new, stage};
+use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
     Condition, Database, DatabaseId, DatabaseWriter, Name, OpenError, PendingWrite, PgnBatch,
     PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
@@ -168,7 +168,7 @@ impl Replacement {
         remember: impl FnOnce(&mut Database) -> io::Result<()>,
     ) -> io::Result<Option<io::Error>> {
         written.publish()?;
-        let prepared = self.staging.0.join(STAGED);
+        let prepared = self.staging.file(path)?;
         fs::set_permissions(&prepared, self.original.permissions())?;
         written.source.file.sync_all()?;
         task.begin_publication()?;
@@ -1047,7 +1047,7 @@ fn copy_verified(
     drop(copy);
     let parent = crate::open_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     task.begin_publication()?;
-    publish_new(&staging.0.join(STAGED), &target)?;
+    publish_new(&staging.file(&target)?, &target)?;
     drop(staging);
     parent.sync_all()?;
     Ok(games)
