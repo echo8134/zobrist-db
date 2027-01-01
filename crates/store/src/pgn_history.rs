@@ -131,6 +131,10 @@ impl StateFolder {
         let owner = destination.as_os_str().as_encoded_bytes();
         let key = format!("{:08x}", crc32fast::hash(owner));
         let deadline = Instant::now() + Duration::from_secs(5);
+        #[cfg(unix)]
+        let sync = |folder: &Path| File::open(folder)?.sync_all();
+        #[cfg(not(unix))]
+        let sync = |_: &Path| io::Result::Ok(());
         for collision in 0_u64.. {
             let name = if collision == 0 {
                 key.clone()
@@ -152,12 +156,15 @@ impl StateFolder {
                 identity.write_all(owner).map_err(failed)?;
                 identity.sync_all().map_err(failed)?;
                 drop(identity);
+                sync(&staging.0).map_err(failed)?;
                 // Racing creators publish a whole folder, including the immutable owner.
                 if let Err(error) = fs::rename(&staging.0, &path)
                     && !path.is_dir()
                 {
                     return Err(failed(error));
                 }
+                // Each change syncs what is in this folder, but not the names that lead to it.
+                sync(&parent).and_then(|()| sync(root)).map_err(failed)?;
             }
             let owner_path = path.join("owner");
             let unreadable_owner = |reason| HistoryFailure {
