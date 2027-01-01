@@ -83,7 +83,7 @@ def checker_revision():
             "uncommitted checker files")
     rev = resolve("HEAD")
     # Also refuse a checker copied into an untracked or ignored directory.
-    for path in [HERE / "check", *HERE.glob("*.py"), HERE / "probe.rs", *HERE.glob("src/*.rs"),
+    for path in [HERE / "check", *HERE.glob("*.py"), HERE / "probe.rs", *HERE.glob("probe/*.rs"), *HERE.glob("src/*.rs"),
                  HERE / "Cargo.toml", HERE / "Cargo.lock"]:
         require(git("show", f"{rev}:{path.relative_to(REPO)}") == path.read_bytes(),
                 f"checker differs from commit: {path.name}")
@@ -124,6 +124,12 @@ def snapshot(rev, root, tests=None):
     require(not probe.exists(), "probe already present in library")
     shutil.copyfile(HERE / "probe.rs", probe)
     sources[probe] = probe.read_bytes()
+    for module in HERE.glob("probe/*.rs"):
+        dest = probe.parent / "probe" / module.name
+        dest.parent.mkdir(exist_ok=True)
+        require(not dest.exists(), "probe module already present")
+        shutil.copyfile(module, dest)
+        sources[dest] = dest.read_bytes()
     return sources
 
 
@@ -252,7 +258,7 @@ class Trial:
         compare(output, b"saved\n", op)
         publication(target, before)
 
-    def verify(self, name, db, pgn, count, indexed, *, named=False):
+    def verify(self, name, db, pgn, count, indexed, *, named=False, exported=None):
         require(name not in self.plans and name not in self.finished, "duplicate step")
         copies = header_copies(db)
         if self.copies is None:
@@ -264,7 +270,7 @@ class Trial:
         dump = source.with_suffix(".dump")
         with dump.open("wb") as out:
             invoke([self.probe, "dump", db], stdout=out)
-        export = []
+        export = [exported] if exported else []
         if name in ("scan-create", "index-create"):
             written = source.with_suffix(".export")
             with written.open("wb") as out:
