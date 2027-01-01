@@ -255,8 +255,10 @@ impl<'a> Replay<'a> {
         let number = self.counts.entry((thread.to_owned(), name.to_owned()));
         let number = number.and_modify(|count| *count += 1).or_insert(1);
         let number = *number;
-        if result == "?" {
-            // The program was killed before this call, so nothing has failed on the disk.
+        if result.starts_with('?') {
+            // The program was killed before this call, or a signal has ended the call early and the
+            // system repeats it later. Should it have changed something after all, then the real
+            // folder differs from that of the model. A sync without a result promises nothing.
             return Ok(None);
         }
         let refused = result.ends_with("(INJECTED)");

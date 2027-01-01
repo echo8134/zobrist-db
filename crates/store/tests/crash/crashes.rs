@@ -262,14 +262,8 @@ pub fn interrupt(name: &str) -> Result<Counts> {
             };
             let (_, reports) =
                 search.run(&start, Some(&halted), (&following, &[]), effort, None)?;
-            let [halts, saves] = if stopped {
-                ["stops", "saves-of-others"]
-            } else {
-                ["kills", "saves"]
-            };
-            search.add(halts, 1);
             search.add(
-                saves,
+                if stopped { "saves-of-others" } else { "saves" },
                 usize::from(reports.iter().any(|report| report == "done")),
             );
         }
@@ -324,7 +318,7 @@ impl<'a> Search<'a> {
 
     /// Runs the program that is halted, up to there. Returns it if it stands still.
     fn halt<'l>(
-        &self,
+        &mut self,
         halted: &Halted<'_>,
         log: &'l Path,
         replay: &mut Replay<'_>,
@@ -360,12 +354,17 @@ impl<'a> Search<'a> {
             }
             Ok(())
         })?;
+        compare(&replay.disk, &read_tree(&self.folder.root())?)
+            .map_err(|error| format!("{name}, halted at {}: {error}", call.text))?;
         fs::write(&report, "")?;
-        let how = if *stopped {
-            "stands still after"
-        } else {
-            "is killed before"
+        // The signal that stops a program ends some calls before they have done anything.
+        let ended = (calls.iter()).any(|own| own.name == call.name && own.number == call.number);
+        let (how, halts) = match (stopped, ended) {
+            (false, _) => ("is killed before", "kills"),
+            (true, true) => ("stands still after", "stops"),
+            (true, false) => ("stands still in", "stops-in-a-call"),
         };
+        self.add(halts, 1);
         calls.push(Call {
             name: HALTED.to_owned(),
             changes: true,
@@ -450,17 +449,7 @@ impl<'a> Search<'a> {
             }
             Ok(())
         })?;
-        // A call that the recording missed or misread would show here.
-        let modelled = tree_of(&replay.disk, &replay.disk.names, |id| {
-            replay.disk.files[id].live.clone()
-        });
-        if modelled != real {
-            let differ = |path: &&String| modelled.get(*path) != real.get(*path);
-            let paths: Vec<_> = modelled.keys().chain(real.keys()).filter(differ).collect();
-            return Err(
-                format!("the model of the disk differs from the real one in {paths:?}").into(),
-            );
-        }
+        compare(&replay.disk, &real)?;
         Ok((calls, reports))
     }
 
@@ -814,6 +803,18 @@ impl<'a> Search<'a> {
         }
         Ok(self.counts)
     }
+}
+
+/// Shows a call that the recording missed or misread, and one without a result that has changed
+/// something.
+fn compare(disk: &Disk, real: &Tree) -> Result<()> {
+    let modelled = tree_of(disk, &disk.names, |id| disk.files[id].live.clone());
+    if modelled == *real {
+        return Ok(());
+    }
+    let differ = |path: &&String| modelled.get(*path) != real.get(*path);
+    let paths: Vec<_> = modelled.keys().chain(real.keys()).filter(differ).collect();
+    Err(format!("the model of the disk differs from the real one in {paths:?}").into())
 }
 
 /// The files that these names lead to.
