@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::compose::take_place;
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::{PendingWrite, StagingDirectory, open_directory, publish_new};
+use crate::{PendingWrite, StagingDirectory, publish_new, sync_directory};
 
 /// A PGN change refused before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -963,13 +963,7 @@ impl Staged {
         }
         // The earlier version is removed only after this.
         let folder = self.destination.parent();
-        let folder = open_directory(folder.ok_or(io::ErrorKind::InvalidInput)?);
-        let synced = folder.and_then(|folder| folder.sync_all());
-        // Some network folders do not know this request, so there is nothing to wait for.
-        let unknown = [io::ErrorKind::InvalidInput, io::ErrorKind::Unsupported];
-        Ok(synced
-            .err()
-            .filter(|error| !unknown.contains(&error.kind())))
+        Ok(sync_directory(folder.ok_or(io::ErrorKind::InvalidInput)?).err())
     }
 }
 

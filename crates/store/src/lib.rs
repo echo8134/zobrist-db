@@ -735,6 +735,23 @@ impl Drop for StagingDirectory {
     }
 }
 
+/// Waits until the names of the files in this folder are on the disk. Until then a power cut can
+/// undo that a file got its name.
+fn sync_directory(path: &Path) -> io::Result<()> {
+    match open_directory(path)?.sync_all() {
+        // Some network folders do not know this request, so there is nothing to wait for.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        synced => synced,
+    }
+}
+
 fn open_directory(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true);
