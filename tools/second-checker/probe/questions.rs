@@ -189,7 +189,15 @@ pub fn ask(paths: &[String]) {
             .unwrap();
             write!(out, "{}", list.total).unwrap();
             for m in list.moves {
-                write!(out, "\t{}", m.san).unwrap();
+                let word = match m.played {
+                    Move::Null => u16::MAX,
+                    Move::Legal(m) => {
+                        u16::from(m.from().index())
+                            + 64 * u16::from(m.to().index())
+                            + 4096 * m.promotion().map_or(0, |p| p as u16)
+                    }
+                };
+                write!(out, "\t{}:{word}", m.san).unwrap();
                 for cell in m.cells {
                     if let Some(c) = cell {
                         write!(
@@ -200,6 +208,15 @@ pub fn ask(paths: &[String]) {
                         .unwrap();
                     } else {
                         write!(out, "|-").unwrap();
+                    }
+                }
+            }
+            if f[0] == "order" {
+                // Also ask for games the query may have excluded.
+                for (i, db) in sources.iter().enumerate() {
+                    for n in [1, db.game_count()] {
+                        let found = Database::position_game_page(&sources, &q, (i, n)).unwrap();
+                        write!(out, "\t{i}:{n}:{}", found.map_or(0, NonZeroUsize::get)).unwrap();
                     }
                 }
             }

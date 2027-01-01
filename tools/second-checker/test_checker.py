@@ -55,3 +55,29 @@ class LayoutTest(unittest.TestCase):
             db.write_bytes(header[:8] + struct.pack("<I", 7) + place + b"x")
             with self.assertRaisesRegex(RuntimeError, "no independent decoder"):
                 header_copies(db)
+
+
+class GeneratedTest(unittest.TestCase):
+    def test_only_a_nonempty_page_earns_credit(self):
+        from collections import Counter
+        from types import SimpleNamespace
+        from generated import coverage
+        from questions import Question, check_answer
+
+        game = SimpleNamespace(year=2020, fields="row")
+        databases = [[game]]
+        for page, year, response in [(1, 2021, "0"), (2, 2020, "1")]:
+            q = Question("games", (0,), page=page, conditions=(f"years|{year}:{year}",))
+            hit = check_answer(q, response, databases)
+            self.assertFalse(hit)
+            with self.assertRaises(RuntimeError):
+                coverage(Counter(years=int(hit)), {"years": 1})
+        q = Question("games", (0,), conditions=("years|2020:2020",))
+        self.assertTrue(check_answer(q, "1\t1|row", databases))
+        with self.assertRaises(Difference):
+            check_answer(q, "1\t1|wrong", databases)
+
+    def test_shrink_keeps_the_two_interacting_examples_in_order(self):
+        from generated import smaller
+        values = list(range(20))
+        self.assertEqual(smaller(values, lambda xs: 4 in xs and 17 in xs), [4, 17])

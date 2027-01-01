@@ -666,8 +666,12 @@ def generated_checks(run, seeds, totals, pool):
         path = run.path / "generated" / "-".join(map(str, (test.__name__, *args)))
         path.mkdir()
         trial = Trial(path, run.probe, run.oracle)
-        test(trial, *args)
+        try:
+            test(trial, *args)
+        except (Difference, RuntimeError) as error:
+            raise type(error)(f"{path.name}: {error}") from error
         require(not trial.plans and trial.games and trial.searches, f"short {test.__name__} run")
+        print(f"{path.name} checked {trial.games} games and {trial.searches} searches", flush=True)
         return trial
 
     trials = [pool.submit(part, test) for test in (sizes.counts, sizes.lengths, sizes.segments, sizes.rewrites)]

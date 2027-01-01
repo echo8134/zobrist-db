@@ -92,6 +92,7 @@ def lengths(t, only=None):
             ("text", (32, 127, 128, 1024, 16384)),
             ("plies", (128, 255, 16384, 50000)),
             ("common", (32, 512)),
+            ("page-tags", (64*KIB,)),
             ("merge", (256,))]
     expected = {f"{kind}-{n}": 1 for kind, sizes in limits if only in (None, kind) for n in around(sizes)}
     require(expected, "empty size selection")
@@ -126,6 +127,18 @@ def lengths(t, only=None):
                                    f"{n} [(0, {i+1})] None\n" for i in range(repeat))
                     compare(got, rows.encode(), label + " first occurrence")
                     t.searches += 1
+            elif kind == "page-tags":
+                # Four one-byte default fields in addition to the event per row.
+                length, extra = divmod(n - 400, 100)
+                events = ["x"*(length + (i < extra)) for i in range(100)]
+                data = "".join(f'[Event "{event}"]\n\n*\n\n' for event in events)
+                path = verify(t, label, data.encode(), 100)
+                q = Question("compare", (0,))
+                want = [f"{i}|?|?|*|?|{e}|-|-|-|0|-|0:{i}" for i, e in enumerate(events, 1)]
+                for line in answers(t, [path], [q, q]):
+                    compare(line.split("\t"), ["100", *want], label)
+                    t.searches += 1
+                    t.positions += 1
             elif kind == "common":
                 path = verify(t, label, b"e4 e5 *\n\n"*n + b"d4 *\n\n"*128, n+128)
             else:
@@ -161,10 +174,12 @@ def comments(size):
     return b"".join(records), len(records), raw
 
 
-def segments(t, thresholds=(BLOCK, MIB, 512*BLOCK, 32*MIB, 64*MIB)):
+def segments(t, thresholds=(BLOCK, MIB, 512*BLOCK, 64*MIB)):
     tried = Counter()
     # Partial blocks, PartReader's 512-block window and a full writer segment.
     sizes = around(thresholds)
+    if 512*BLOCK in thresholds:
+        sizes.append(511*BLOCK)
     for n in sizes:
         label = f"bytes-{n}"
         data, count, _ = comments(n)
@@ -225,15 +240,21 @@ def rewrite_fixture(held, waste):
 
 def rewrites(t):
     tried = Counter()
-    for kind, delta in itertools.product(["replacement", "minimum-waste", "share"], DELTAS):
-        label = f"{kind}-{delta+1}"
+    for kind, delta in itertools.product(["replacement", "minimum-waste", "share", "rewrite-segment"], DELTAS):
+        label = f"{kind}{delta:+d}"
         if kind == "replacement":
             # The threshold excludes the optional 32-byte recovery trailer.
             held, waste = 10*MIB - 232 + delta, 232
         elif kind == "minimum-waste":
             held, waste = MIB, MIB + delta
-        else:
+        elif kind == "share":
             held, waste = 12*MIB, 12*MIB//8 - 13 + delta
+        else:
+            # Compact two live segments. The first is written as soon as
+            # 32 MiB of raw game data has accumulated in a rewrite.
+            raw = 32*MIB + delta
+            held = raw + 9*((raw + BLOCK - 1)//BLOCK) + 13
+            waste = held//8 + 1
         before, data, count = rewrite_fixture(held, waste)
         path = t.path / f"{label}.zobrist"
         path.write_bytes(before)
@@ -243,14 +264,16 @@ def rewrites(t):
         source.write_bytes(new)
         key, history = t.verify(label, path, data + old, count+1, False)
         t.search(label, verbose=False)
-        append = kind == "minimum-waste"
+        append = kind in ("minimum-waste", "rewrite-segment")
         with path.open("rb") as previous:
             if append:
                 t.save("append", path, source)
             else:
                 t.save("replace", path, source, str(count+1))
             same_file = path.stat().st_ino == os.fstat(previous.fileno()).st_ino
-        rewritten = delta <= 0 if kind == "replacement" else delta > 0
+        rewritten = delta <= 0 if kind == "replacement" else delta > 0 or kind == "rewrite-segment"
+        if kind == "rewrite-segment":
+            compare(directory(path)[0], [raw, 8] if delta >= 0 else [raw+4, 4], label)
         compare(same_file, not rewritten, label + " publication")
         data += (old if append else b"") + new
         new_key, saves = t.verify(label+"-new", path, data, count+1+append, False)
@@ -258,5 +281,5 @@ def rewrites(t):
         t.search(label+"-new", verbose=False)
         path.unlink()
         tried[label] += 1
-    coverage(tried, {f"{kind}-{i}": 1 for kind in ("replacement", "minimum-waste", "share")
-                     for i in range(3)})
+    coverage(tried, {f"{kind}{d:+d}": 1 for kind in ("replacement", "minimum-waste", "share", "rewrite-segment")
+                     for d in DELTAS})

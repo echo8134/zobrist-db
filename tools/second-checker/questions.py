@@ -9,7 +9,7 @@ import subprocess as sp
 import unicodedata
 
 from check import Difference, compare, invoke, require
-from generated import coverage, isolate, read
+from generated import coverage, isolate, read, reproduces
 
 COLUMNS = "number players white black result date event".split()
 KINDS = "player pair white black event years results both one average codes annotations material placement".split()
@@ -63,7 +63,7 @@ def key(fen):
 class Entry:
     """Searchable facts about one source game, retaining its original PGN for reduction."""
     def __init__(self, g):
-        self.pgn = g.pgn
+        self.pgn, self.words = g.pgn, g.words
         tags = g.tags
         self.white, self.black, self.event = (tags.get(k, "?") for k in ("White", "Black", "Event"))
         self.result = g.result
@@ -197,7 +197,7 @@ class Question:
 def positions(q, sources):
     target = key(q.fen)
     cells = defaultdict(lambda: [Counter() for _ in sources])
-    copies = defaultdict(list)
+    copies, words = defaultdict(list), {}
     for i, games in enumerate(sources):
         years = q.years[i] if q.years else "-"
         seen = Counter()
@@ -209,6 +209,7 @@ def positions(q, sources):
             ply, san = game.positions[target]
             if san:
                 cells[san][i][game.result] += 1
+                require(words.setdefault(san, game.words[ply]) == game.words[ply], "ambiguous source move")
             if q.san != "-" and q.san != san:
                 continue
             identity = game.identity if game.named else (i, n)
@@ -219,16 +220,15 @@ def positions(q, sources):
     for san in sorted(cells, key=lambda s: (-sum(c.total() for c in cells[s]), s)):
         counts = [f"{san}:{c.total()}:{c['1-0']}:{c['1/2-1/2']}:{c['0-1']}" if c else "-"
                   for c in cells[san]]
-        moves.append("|".join([san, *counts]))
+        moves.append("|".join([f"{san}:{words[san]}", *counts]))
     rows = []
     for group in copies.values():
         selected = next((r for r in group if q.source in ("-", str(r[0]))), None)
         if selected:
             i, n, game, ply, san = selected
             suffix = f"|{ply}|{san or '-'}"
-            for j, k, *_ in [selected, *(r for r in group if r != selected)]:
-                suffix += f"|{j}:{k}" + (f":{q.page}" if q.method == "order" else "")
-            rows.append((i, n, game, suffix))
+            origins = [(j, k) for j, k, *_ in [selected, *(r for r in group if r != selected)]]
+            rows.append((i, n, game, suffix, origins))
     return moves, sorted(rows)
 
 
@@ -236,13 +236,13 @@ def expected(q, databases):
     sources = [databases[i] for i in q.sources]
     if q.method == "games":
         tests = list(map(predicate, q.conditions))
-        rows = [(0, n, g, "") for n, g in enumerate(sources[0], 1) if all(test(g) for test in tests)]
+        rows = [(0, n, g, "", []) for n, g in enumerate(sources[0], 1) if all(test(g) for test in tests)]
         moves = []
     else:
         moves, rows = positions(q, sources)
 
     def column(row):
-        i, n, g, _ = row
+        i, n, g, *_ = row
         if q.column == "number":
             return i, n
         if q.column == "players":
@@ -255,7 +255,18 @@ def expected(q, databases):
     calendar = q.column == "date" and q.method != "games"
     rows.sort(key=column, reverse=q.descending and not calendar)
     page = rows[(q.page-1)*100:q.page*100] if q.page else rows
-    return [str(len(rows)), *moves, *(f"{n}|{g.fields}{tail}" for _, n, g, tail in page)], bool(page)
+    output = [str(len(rows)), *moves]
+    if q.method == "order":
+        locations = {origin: rank//100+1 for rank, row in enumerate(rows) for origin in row[4]}
+        for i, games in enumerate(sources):
+            for n in (1, len(games)):
+                output.append(f"{i}:{n}:{locations.get((i, n), 0)}")
+    for _, n, g, tail, origins in page:
+        fields = [str(n), g.fields + tail]
+        for i, k in origins:
+            fields.append(f"{i}:{k}" + (f":{q.page}" if q.method == "order" else ""))
+        output.append("|".join(fields))
+    return output, bool(page)
 
 
 def collection(rng, n, start):
@@ -376,7 +387,16 @@ def game_questions(rng, index, games):
         for exact, b in enumerate([sparse, board]):
             add(f"placement|{placement(b)}|{exact}|0", f"placement|{placement(mirror(b))}|{exact}|1")
         counts, _ = material(board)
-        add(material_test(counts), material_test(counts[5:] + counts[:5], reverse=1))
+        add(material_test(counts), material_test(counts, widen=1),
+            material_test(counts[5:] + counts[:5], reverse=1))
+        # Vary each side independently. An off-by-one on just one role
+        # can disappear if all ten counts are changed together.
+        role = rng.randrange(10)
+        for delta in (-1, 0, 1):
+            changed = list(counts)
+            changed[role] += delta
+            if changed[role] >= 0:
+                add(material_test(changed))
     add("player|~ad mul", "pair|~ad mul|~pa", "event|~ZUR")
     for bishop in ("same", "opposite"):
         add(material_test([0, 0, 1, 0, 0]*2, bishop))
@@ -397,6 +417,8 @@ def game_questions(rng, index, games):
                 extra = f"results|{g.result}" if kind != "results" else f"white|={g.white}"
                 yield ask(extra, eligible[0])
                 break
+    yield ask("annotations||s|", "annotations||v|")
+    yield ask("annotations||v|", "annotations||s|")
     for _ in range(24):
         g = rng.choice(games)
         options = [s for kind in rng.sample(KINDS, 6) for s in pool[kind] if predicate(s)(g)]
@@ -422,11 +444,15 @@ def position_questions(rng, databases):
         valid = [g for g in games if g.day and all(g.ratings) and min(g.ratings) < 65535 and key(START) in g.positions]
         witness = rng.choice(valid)
         elo = min(witness.ratings)
+        yield replace(base, source="0", san=witness.positions[key(START)][1],
+                      dates=interval(witness.day, witness.day), minimum=str(elo),
+                      years=(interval(witness.year, witness.year),)*len(sources), column="date")
         for delta in (-1, 0, 1):
             y, day = witness.year + delta, witness.day + delta
             years = (interval(y, 9999),)*len(sources)
             mixed = tuple(rng.choice(["-", interval(0, y), interval(y, 9999)]) for _ in sources)
             yield replace(base, method="filtered", years=years)
+            yield replace(base, method="filtered", years=(interval(0, y),)*len(sources))
             yield replace(base, method="by-source", years=mixed)
             for dates in [interval(day, 99991231), interval(10101, day)]:
                 for method in (["order", "limits"] if len(sources) == 1 else ["order"]):
@@ -479,14 +505,34 @@ def reduce_case(t, databases, questions):
     wanted = {i for q in cases for i in q.sources}
     records = [(i, g) for i in wanted for g in databases[i]]
 
-    def rebuild(trial, subset):
+    padding = Entry(read(t, [b'[Event "Padding"]\n\n*\n\n'])[0])
+
+    def rebuild(trial, subset, pad=False):
         games = [[g for j, g in subset if j == i] for i in range(len(databases))]
         if any(not games[i] for i in wanted):
             return
+        if pad:
+            for i in wanted:
+                if len(databases[i]) >= 128:
+                    games[i].extend([padding] * (128 - len(games[i])))
         files = [create(trial, i, db) if db else paths[i] for i, db in enumerate(games)]
         replay(trial, cases, files, games)
 
-    reduced = isolate(t, records, rebuild)
+    # Do not force 128 unrelated games to stay just to keep the index.
+    def padded(trial, subset):
+        rebuild(trial, subset, pad=True)
+
+    reduced = isolate(t, records, padded)
+    if reproduces(t, reduced, rebuild):
+        reduced = isolate(t, reduced, rebuild)
+    elif reproduces(t, reduced, padded):
+        for i in sorted(wanted):
+            if len(databases[i]) >= 128:
+                n = 128 - sum(j == i for j, _ in reduced)
+                if n > 0:
+                    print(f"append {n} copies of {padding.pgn!r} to source {i}", flush=True)
+    else:
+        print("rebuilding lost the failure, repeat the seed with its original edits", flush=True)
     print("reduced questions", *(q.request() for q in cases[:8]), sep="\n", flush=True)
     for i, g in reduced[:12]:
         print("source", i, g.pgn.decode(), flush=True)
@@ -532,12 +578,17 @@ def exercise(t, rng, stage, databases, paths):
                     counts["continuation"] += q.san != "-"
                     counts["date"] += q.dates != "-"
                     counts["minimum"] += q.minimum != "-"
+                    counts["with-years"] += any(y != "-" for y in q.years)
+                    counts["all-limits"] += (q.minimum != "-" and q.dates != "-" and bool(q.years)
+                                             and q.source != "-" and q.san != "-")
         except Difference:
             reduce_case(t, databases, checked or queries)
             raise
         print(stage, "positions" if index is None else ["scan", "index"][index], end=" ")
         if index is None:
-            minimum = dict.fromkeys("sources-1 sources-2 sources-3 sources-4 reused selected continuation date minimum compare order filtered by-source limits".split(), 3)
+            required = ("sources-1 sources-2 sources-3 sources-4 reused selected continuation date "
+                        "minimum with-years all-limits compare order filtered by-source limits")
+            minimum = dict.fromkeys(required.split(), 3)
         else:
             minimum = {prefix + k: 1 for k in KINDS for prefix in ("", "mixed-", "twice-")}
             minimum.update(dict.fromkeys(KINDS, 2))
@@ -546,11 +597,16 @@ def exercise(t, rng, stage, databases, paths):
 
 def setup(t, rng):
     records = list(collection(rng, 404, 1))
+    # These four games have the same displayed row. Only the first two
+    # should be paired. Notes are irrelevant, but the site and line matter.
+    for site, moves in [("A", "e4 e5"), ("A", "e4 {note} e5"), ("B", "e4 e5"), ("A", "e4 c5")]:
+        records.append((f'[Event "Equal"]\n[Site "{site}"]\n[Round "1"]\n[Date "2020.02.29"]\n'
+                        f'[White "Ada"]\n[Black "Ben"]\n\n{moves} 1-0\n\n').encode())
     entries = list(map(Entry, read(t, records)))
     shared = entries[:20]
     databases, paths = [], []
     for i, (begin, n) in enumerate([(20, 72), (92, 161), (253, 110), (363, 33)]):
-        games = entries[begin:begin+n] + shared + shared[:i+1]
+        games = entries[begin:begin+n] + shared + shared[:i+1] + [entries[404+i]]
         rng.shuffle(games)
         databases.append(games)
         paths.append(create(t, i, games))
