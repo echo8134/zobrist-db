@@ -831,7 +831,7 @@ pub(super) struct Staged {
     destination: PathBuf,
     /// The version of the destination that this one was made from. `None` if there was no file.
     replaces: Option<String>,
-    _directory: Arc<StagingDirectory>,
+    directory: Arc<StagingDirectory>,
 }
 
 impl Staged {
@@ -886,7 +886,7 @@ impl Staged {
                 path,
                 destination: destination.to_owned(),
                 replaces: None,
-                _directory: directory,
+                directory,
             })
         })
     }
@@ -926,7 +926,9 @@ impl Staged {
         let original = check(&self.destination)?;
         self.write.begin_publication()?;
         let published = match original {
-            Some(original) => take_place(&self.path, &self.destination, &original)?,
+            Some(original) => {
+                take_place(&self.directory, &self.path, &self.destination, &original)?
+            }
             None => match publish_new(&self.path, &self.destination) {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
                 created => created.map(|()| true)?,

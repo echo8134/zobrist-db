@@ -17,8 +17,8 @@ use zobrist_store::{
     AddedGames, Condition, Database, DatabaseId, DatabaseMove, DatabaseWriter, GameColumn, GameKey,
     GameQuery, ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite,
     PgnBatch, PgnExport, PgnExportReport, PgnWriteConflict, PositionMatches, append_database_game,
-    back_up_database, compose_collection, copy_games, export_pgn, import_pgn, import_pgn_for_task,
-    replace_database_game, upgrade_database, zip_pgns,
+    append_database_game_to, back_up_database, compose_collection, copy_games, export_pgn,
+    import_pgn, import_pgn_for_task, replace_database_game, upgrade_database, zip_pgns,
 };
 
 struct Directory(PathBuf);
@@ -828,6 +828,7 @@ fn a_game_is_replaced_only_in_the_database_that_it_came_from() {
             PgnWriteConflict::from_io_error(&replace(&games[3]).unwrap_err()),
             Some(PgnWriteConflict::OtherDatabase)
         );
+        assert!(append_database_game_to(&path, opened, &games[3]).is_err());
         assert!(fs::read(&path).unwrap() == before);
     }
 

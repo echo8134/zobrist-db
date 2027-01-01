@@ -63,12 +63,25 @@ pub struct StoredGame {
 /// Append one game to an existing collection and report publication and durability.
 /// Open databases remain snapshots. Reopen the path to see the new game and indexes.
 pub fn append_database_game(path: &Path, game: &Game) -> io::Result<StoredGame> {
+    append_game(path, None, game)
+}
+
+/// As for [`append_database_game`], but only while the path names this `database`.
+pub fn append_database_game_to(
+    path: &Path,
+    database: DatabaseId,
+    game: &Game,
+) -> io::Result<StoredGame> {
+    append_game(path, Some(database), game)
+}
+
+fn append_game(path: &Path, expected: Option<DatabaseId>, game: &Game) -> io::Result<StoredGame> {
     let path = std::path::absolute(path)?;
     if !fs::symlink_metadata(&path)?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let task = PendingWrite::default();
-    let mut addition = Addition::to(&path, &task)?;
+    let mut addition = Addition::to(&path, expected, &task)?;
     let number = addition.earlier.game_count() + 1;
     let database = addition.earlier.id();
     addition.growth.push(game)?;
@@ -163,7 +176,7 @@ impl Replacement {
         task.begin_publication()?;
         remember(&mut written)?;
         drop(written);
-        publish_replacement(path, &prepared, &self.source, &self.original)?;
+        publish_replacement(path, &self.staging, &prepared, &self.source, &self.original)?;
         Ok(self.parent.sync_all().err())
     }
 }
@@ -180,8 +193,15 @@ impl Drop for Unpublished {
 }
 
 impl Addition {
-    fn to(path: &Path, task: &PendingWrite) -> io::Result<Self> {
-        Self::begin(path, task, |_| Ok(None))
+    /// Starts to add games, but only to the `expected` database if there is one.
+    fn to(path: &Path, expected: Option<DatabaseId>, task: &PendingWrite) -> io::Result<Self> {
+        Self::begin(path, task, |collection| {
+            // This is the file that will be written or replaced, whatever the path names by now.
+            if expected.is_some_and(|database| database != collection.id()) {
+                return Err(changed_collection());
+            }
+            Ok(None)
+        })
     }
 
     /// Opens the collection for writing and then asks which of its games to exchange.
@@ -484,7 +504,7 @@ const TAGS_BETWEEN_CHECKS: u64 = 1024;
 /// games that it has. A game is skipped if the collection already holds it with the same tags,
 /// moves and comments. Without a new game the file stays unchanged.
 pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Result<AddedGames> {
-    let mut addition = Addition::to(&std::path::absolute(target)?, task)?;
+    let mut addition = Addition::to(&std::path::absolute(target)?, None, task)?;
     let mut added = Vec::new();
     for game in games {
         if !added.contains(&game) {
@@ -607,10 +627,7 @@ impl PgnBatch {
         }
         let mut seen;
         let mut target = if let Some(database) = expected {
-            let addition = Addition::to(&path, &task)?;
-            if addition.earlier.id() != database {
-                return Err(changed_collection());
-            }
+            let addition = Addition::to(&path, Some(database), &task)?;
             let wanted = names.iter().flatten().map(String::as_str).collect();
             seen = addition.earlier.known_keys(key, &wanted, &task)?;
             Target::Existing(Box::new(addition))
@@ -690,6 +707,7 @@ enum Target {
 
 fn publish_replacement(
     path: &Path,
+    staging: &StagingDirectory,
     prepared: &Path,
     source: &File,
     original: &fs::Metadata,
@@ -731,7 +749,7 @@ fn publish_replacement(
             return Err(changed_collection());
         }
     }
-    if take_place(prepared, path, original)? {
+    if take_place(staging, prepared, path, original)? {
         Ok(())
     } else {
         Err(changed_collection())
@@ -742,38 +760,80 @@ fn publish_replacement(
 /// since the last check goes back to its place, and then this returns `false`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn take_place(
+    staging: &StagingDirectory,
     prepared: &Path,
     path: &Path,
     original: &fs::Metadata,
 ) -> io::Result<bool> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let exchange = || renameat_with(CWD, prepared, CWD, path, RenameFlags::EXCHANGE);
+    take_place_by(staging, prepared, path, original, exchange)
+}
+
+/// As for [`take_place`]. Tests can let the exchange fail or save something before it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn take_place_by(
+    staging: &StagingDirectory,
+    prepared: &Path,
+    path: &Path,
+    original: &fs::Metadata,
+    mut exchange: impl FnMut() -> rustix::io::Result<()>,
+) -> io::Result<bool> {
     use rustix::io::Errno;
     use std::os::unix::fs::MetadataExt as _;
-    // No other append may write into the new file while it can still be taken back.
+    let identity = |file: &fs::Metadata| (file.dev(), file.ino());
+    // The exchange itself can set the time of the last change to the metadata, so that is left out.
+    let version = |file: &fs::Metadata| {
+        let modified = (file.mtime(), file.mtime_nsec());
+        (identity(file), file.len(), modified)
+    };
+    // No other append may write into the new file while it can still be taken back. Where files
+    // cannot be locked, there are no such appends.
     let new = File::options().read(true).write(true).open(prepared)?;
-    new.try_lock()?;
-    let exchange = || renameat_with(CWD, prepared, CWD, path, RenameFlags::EXCHANGE);
+    new.try_lock().ok();
+    let mut placed = identity(&new.metadata()?);
+    // From here on the folder can hold the only copy of what another program saved.
+    staging.set_disposable(false)?;
     match exchange() {
         // Network folders and some drives cannot exchange two files.
         Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+            staging.set_disposable(true).ok();
             return fs::rename(prepared, path).map(|()| true);
         }
         exchanged => exchanged?,
     }
-    // The exchange itself can set the time of the last change to the metadata, so that is left out.
-    let version = |file: &fs::Metadata| {
-        let modified = (file.mtime(), file.mtime_nsec());
-        (file.dev(), file.ino(), file.len(), modified)
-    };
-    if version(&fs::symlink_metadata(prepared)?) == version(original) {
-        return Ok(true);
+    let replaced = (|| {
+        let mut taken = fs::symlink_metadata(prepared)?;
+        if version(&taken) == version(original) {
+            return Ok(true);
+        }
+        loop {
+            exchange()?;
+            let back = fs::symlink_metadata(prepared)?;
+            if identity(&back) == placed {
+                return Ok(false);
+            }
+            // Something newer was saved there in between, so that goes back instead.
+            placed = identity(&taken);
+            taken = back;
+        }
+    })();
+    match &replaced {
+        Ok(_) => drop(staging.set_disposable(true)),
+        Err(_) => staging.keep(),
     }
-    exchange()?;
-    Ok(false)
+    replaced.map_err(|error: io::Error| {
+        let kept = prepared.display();
+        io::Error::new(
+            error.kind(),
+            format!("{error}. The file that was there before is now {kept}."),
+        )
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) fn take_place(
+    _staging: &StagingDirectory,
     prepared: &Path,
     path: &Path,
     _original: &fs::Metadata,
@@ -932,7 +992,7 @@ mod tests {
             GameBuilder::new(Vec::new(), ChessPosition::default()).finish("1-0".parse().unwrap());
         assert_eq!(append_database_game(&path, &other)?.number, 1);
         let saved = fs::read(&path)?;
-        assert!(publish_replacement(&path, &prepared, &source, &original).is_err());
+        assert!(publish_replacement(&path, &root, &prepared, &source, &original).is_err());
         // The refused replacement holds its lock until then, and on Windows a lock stops readers.
         drop(source);
         assert_eq!(fs::read(&path)?, saved);
@@ -1003,7 +1063,7 @@ mod tests {
         fs::rename(&replacement, &path)?;
         assert_eq!(fs::metadata(&path)?.len(), original.len());
         assert_eq!(fs::metadata(&path)?.modified()?, original.modified()?);
-        assert!(publish_replacement(&path, &prepared, &source, &original).is_err());
+        assert!(publish_replacement(&path, &root, &prepared, &source, &original).is_err());
         assert_eq!(fs::read(&path)?, external);
         Ok(())
     }
@@ -1020,22 +1080,105 @@ mod tests {
             fs::symlink_metadata(&path)
         };
         let original = write(["earlier", "new", "theirs"])?;
-        assert!(take_place(&prepared, &path, &original)?);
+        assert!(take_place(&root, &prepared, &path, &original)?);
         assert_eq!(fs::read(&path)?, b"new");
 
         // One program puts another file there, and one writes into the file itself.
         let original = write(["earlier", "new", "theirs"])?;
         fs::rename(&other, &path)?;
-        let replaced = take_place(&prepared, &path, &original)?;
+        let replaced = take_place(&root, &prepared, &path, &original)?;
         let kept = fs::read(&path)?;
         let original = write(["earlier", "new", "theirs"])?;
         fs::write(&path, "earlier and more")?;
-        let extended = take_place(&prepared, &path, &original)?;
+        let extended = take_place(&root, &prepared, &path, &original)?;
         assert_eq!(
             [kept, fs::read(&path)?],
             [&b"theirs"[..], b"earlier and more"]
         );
         assert!(!replaced && !extended);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn what_another_program_saved_outlives_a_failure_between_the_exchanges() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("between.zobrist"))?;
+        let path = root.0.join("games");
+        // Another program saves before the first exchange. The function runs before the second.
+        let save = |between: &dyn Fn(&StagingDirectory) -> rustix::io::Result<()>| {
+            fs::write(&path, "earlier")?;
+            let original = fs::symlink_metadata(&path)?;
+            let staging = StagingDirectory::beside(&path)?;
+            staging.claim();
+            let prepared = staging.0.join("games");
+            fs::write(&prepared, "new")?;
+            let mut exchanges = 0;
+            let saved = take_place_by(&staging, &prepared, &path, &original, || {
+                exchanges += 1;
+                match exchanges {
+                    1 => fs::write(&path, "theirs and more").unwrap(),
+                    2 => between(&staging)?,
+                    _ => {}
+                }
+                let aside = staging.0.join("aside");
+                fs::rename(&path, &aside).unwrap();
+                fs::rename(&prepared, &path).unwrap();
+                fs::rename(&aside, &prepared).unwrap();
+                Ok(())
+            });
+            drop(staging);
+            io::Result::Ok((saved, prepared))
+        };
+
+        // The way back fails.
+        let (saved, prepared) = save(&|_| Err(rustix::io::Errno::IO))?;
+        let message = saved.unwrap_err().to_string();
+        assert_eq!(fs::read(&prepared)?, b"theirs and more");
+        assert!(message.contains(prepared.to_str().unwrap()), "{message}");
+        assert_eq!(fs::read(&path)?, b"new");
+
+        // The program stops there, and the next save removes what such programs left.
+        let (_, prepared) = save(&|staging| {
+            drop(staging.2.lock().unwrap().take());
+            StagingDirectory::sweep(&path);
+            assert_eq!(
+                fs::read(staging.0.join("games")).unwrap(),
+                b"theirs and more"
+            );
+            Ok(())
+        })?;
+        assert!(!prepared.exists());
+
+        // A still newer save lands on the new file.
+        let (saved, prepared) = save(&|_| {
+            let newest = root.0.join("newest");
+            fs::write(&newest, "newest").unwrap();
+            fs::rename(newest, &path).unwrap();
+            Ok(())
+        })?;
+        assert!(!saved?);
+        assert_eq!(fs::read(&path)?, b"newest");
+        assert!(!prepared.exists());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_file_takes_its_place_where_it_cannot_be_locked() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("locks.zobrist"))?;
+        let [path, prepared] = ["games", "prepared"].map(|name| root.0.join(name));
+        fs::write(&path, "earlier")?;
+        fs::write(&prepared, "new")?;
+        // A second lock is refused, as every lock is on some network folders.
+        let refusing = File::open(&prepared)?;
+        refusing.try_lock()?;
+        assert!(take_place(
+            &root,
+            &prepared,
+            &path,
+            &fs::symlink_metadata(&path)?
+        )?);
+        assert_eq!(fs::read(&path)?, b"new");
         Ok(())
     }
 
