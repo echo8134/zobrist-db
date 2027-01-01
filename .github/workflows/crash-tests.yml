@@ -48,12 +48,13 @@ jobs:
           - import/large
           - append/* two-names/*
           - batch/* copy-games/*
-          - replace/small replace/no-exchange
+          - replace/small replace/no-exchange replace/after-failure
           - replace/index
           - replace/large
           - copy/* merge/* backup/*
           - upgrade/*
-          - export/* pgn-create/* pgn-add/small pgn-add/no-exchange pgn-add-many/* pgn-batch/*
+          - export/* pgn-create/* pgn-add/small pgn-add/no-exchange
+          - pgn-add/after-failure pgn-add-many/* pgn-batch/*
           - pgn-replace/small pgn-delete/* pgn-restore/* unsynced-folder/*
           - pgn-add/large
           - pgn-replace/large
