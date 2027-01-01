@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, Read, Take};
 use std::mem;
 use std::ops::RangeInclusive;
@@ -91,6 +91,11 @@ impl Encoder {
                 count: values,
             },
         }
+    }
+
+    /// Stores the tag names with these numbers again if a later game has one of them.
+    pub(super) fn forget(&mut self, names: &BTreeSet<u64>) {
+        self.names.known.retain(|_, number| !names.contains(number));
     }
 
     /// The number of tag values so far, with those of the earlier games.

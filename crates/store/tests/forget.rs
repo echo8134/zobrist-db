@@ -290,6 +290,32 @@ fn a_backup_forgets_what_a_large_collection_still_holds() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_tag_name_that_was_removed_can_come_back_with_an_added_game() -> Result<()> {
+    let directory = Directory::new("back")?;
+    let path = directory.0.join("games");
+    let large = game(&[], [&noise(3_000_000), ""])?;
+    let mut games = vec![large; 5];
+    let mut writer = DatabaseWriter::create(&path)?;
+    for game in &games {
+        writer.push(game)?;
+    }
+    writer.finish()?;
+    games.push(game(&TAGS, NOTES)?);
+    append_database_game(&path, &games[5])?;
+    // So large a file grows in place and keeps the name that no game uses any more.
+    replace(&path, &mut games, 5, game(&PLAIN_TAGS, PLAIN_NOTES)?)?;
+    assert_eq!(secrets_in(&path)?, SECRETS);
+    // A file with a second name gets a new file, without that name.
+    fs::hard_link(&path, directory.0.join("second"))?;
+    let back = game(&TAGS[2..], PLAIN_NOTES)?;
+    append_database_game(&path, &back)?;
+    games.push(back);
+    assert!(holds(&path, &games)?);
+    assert_eq!(secrets_in(&path)?, [TAGS[2].0, TAGS[2].1]);
+    Ok(())
+}
+
 /// Three games. The second one had the secrets until it was replaced.
 const VERSION_5: &[u8] = include_bytes!("fixtures/version-5.zobrist");
 

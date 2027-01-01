@@ -402,6 +402,7 @@ impl Growth {
             }
         }
         growth.name_after(earlier, exchange)?;
+        growth.encoder.forget(&unused.numbers(NAMES, earlier)?);
         growth.index.clone_from(&earlier.index);
         growth.copy_indexes(earlier, task)?;
         Ok(growth)

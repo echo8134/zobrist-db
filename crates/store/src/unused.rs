@@ -67,7 +67,7 @@ impl Unused {
     }
 
     /// The numbers of these texts in a part of a collection.
-    fn numbers(&self, part: usize, collection: &Database) -> io::Result<BTreeSet<u64>> {
+    pub(super) fn numbers(&self, part: usize, collection: &Database) -> io::Result<BTreeSet<u64>> {
         let mut texts = collection.reader(part, 0)?;
         let mut numbers = BTreeSet::new();
         let mut passed = 0;
