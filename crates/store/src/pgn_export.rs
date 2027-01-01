@@ -7,7 +7,7 @@ use std::path::{Path, absolute};
 use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
-use crate::{Database, PendingWrite, PgnGameRow, publish_new};
+use crate::{Database, PendingWrite, PgnGameRow, publish_new, sync_directory};
 
 /// Totals of a PGN that was written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -105,5 +105,9 @@ pub fn export_pgn(
     output.into_inner()?.sync_all()?;
     task.begin_publication()?;
     publish_new(&directory.file(&target)?, &target)?;
+    sync_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?).map_err(|error| {
+        let problem = "The PGN file is complete, but a power cut could still undo it.";
+        io::Error::new(error.kind(), format!("{problem} {error}"))
+    })?;
     Ok(report)
 }

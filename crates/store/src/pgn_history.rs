@@ -131,6 +131,10 @@ impl StateFolder {
         let owner = destination.as_os_str().as_encoded_bytes();
         let key = format!("{:08x}", crc32fast::hash(owner));
         let deadline = Instant::now() + Duration::from_secs(5);
+        #[cfg(unix)]
+        let sync = |folder: &Path| File::open(folder)?.sync_all();
+        #[cfg(not(unix))]
+        let sync = |_: &Path| io::Result::Ok(());
         for collision in 0_u64.. {
             let name = if collision == 0 {
                 key.clone()
@@ -152,12 +156,15 @@ impl StateFolder {
                 identity.write_all(owner).map_err(failed)?;
                 identity.sync_all().map_err(failed)?;
                 drop(identity);
+                sync(&staging.0).map_err(failed)?;
                 // Racing creators publish a whole folder, including the immutable owner.
                 if let Err(error) = fs::rename(&staging.0, &path)
                     && !path.is_dir()
                 {
                     return Err(failed(error));
                 }
+                // Each change syncs what is in this folder, but not the names that lead to it.
+                sync(&parent).and_then(|()| sync(root)).map_err(failed)?;
             }
             let owner_path = path.join("owner");
             let unreadable_owner = |reason| HistoryFailure {
@@ -280,16 +287,20 @@ struct Capture {
 }
 
 impl Capture {
-    fn finish(self, publication: io::Result<()>) -> io::Result<()> {
-        if let Err(error) = publication {
-            fs::remove_file(self.path)?;
-            return Err(error);
-        }
+    /// Passes on why the published PGN may not survive a power cut, if that is so.
+    fn finish(self, publication: io::Result<Option<io::Error>>) -> io::Result<Option<io::Error>> {
+        let unsynced = match publication {
+            Err(error) => {
+                fs::remove_file(self.path)?;
+                return Err(error);
+            }
+            Ok(unsynced) => unsynced,
+        };
         // A failed prune can be retried on the next write. The PGN has been published.
         for path in self.obsolete {
             fs::remove_file(path).ok();
         }
-        Ok(())
+        Ok(unsynced)
     }
 }
 
@@ -371,10 +382,12 @@ impl SaveTarget {
     }
 
     pub(super) fn publish(self, staged: Staged) -> io::Result<Option<String>> {
+        let risk =
+            |error| format!("A power cut in the next seconds could still undo this save. {error}");
+        let unsynced = |error| format!("Game saved. {}", risk(error));
         let publish_without_history = |staged: Staged| {
             staged.file.sync_all()?;
-            staged.publish()?;
-            Ok(None)
+            Ok(staged.publish()?.map(unsynced))
         };
         let Some((time, folder)) = self.history else {
             return publish_without_history(staged);
@@ -405,14 +418,11 @@ impl SaveTarget {
             Err(failure) => Err(failure.warning()),
         };
         match captured {
-            Ok(capture) => {
-                capture.finish(staged.publish())?;
-                Ok(None)
-            }
-            Err(warning) => {
-                staged.publish()?;
-                Ok(Some(warning))
-            }
+            Ok(capture) => Ok(capture.finish(staged.publish())?.map(unsynced)),
+            Err(warning) => Ok(Some(match staged.publish()?.map(risk) {
+                Some(risk) => format!("{warning} {risk}"),
+                None => warning,
+            })),
         }
     }
 }
@@ -584,7 +594,10 @@ impl ProtectedChange {
             };
             staged.publish_if(check, || self.changed())
         })();
-        capture.finish(publication)?;
+        if let Some(error) = capture.finish(publication)? {
+            let problem = "The file has changed, but a power cut could still undo it.";
+            return Err(io::Error::new(error.kind(), format!("{problem} {error}")));
+        }
         Ok(target)
     }
 }
