@@ -409,11 +409,30 @@ impl Disk {
             }
             found.push(mixture);
         }
+        let place =
+            |(number, range): &(usize, Range<usize>)| match self.files[file].waiting[*number] {
+                (Change::Bytes(start, _), _) => start + range.start..start + range.end,
+                (Change::Length(_), _) => 0..0,
+            };
         for (piece, (_, bytes)) in pieces.iter().enumerate() {
-            if bytes.len() <= SHORT {
+            if bytes.len() > SHORT {
+                continue;
+            }
+            // The disk may never have had what this write has written over.
+            let here = place(&pieces[piece]);
+            let is_over = |other: &(usize, Range<usize>)| {
+                let other = place(other);
+                other.start < here.end && here.start < other.end
+            };
+            let last = (pieces.iter().enumerate())
+                .map(|(number, other)| number >= piece || !is_over(other))
+                .collect();
+            let mut others = vec![vec![true; count], last];
+            others.dedup();
+            for others in others {
                 for split in 1..bytes.len() {
                     for first in [true, false] {
-                        let mut torn = whole(vec![true; count], None);
+                        let mut torn = whole(others.clone(), None);
                         torn.torn = Some((piece, split, first));
                         found.push(torn);
                     }
