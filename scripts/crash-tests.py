@@ -88,6 +88,8 @@ def nextest(folder, built, arguments, **variables):
         "CARGO_TARGET_DIR": str(folder.with_name("target")),
         "ZOBRIST_CRASH_COMMIT": built,
         "ZOBRIST_CRASH_RESULTS": str(results),
+        # A planted fault can leave a name unused.
+        "CARGO_BUILD_WARNINGS": "warn",
     }
     ended = subprocess.run(
         ["cargo", "nextest", "run", "--release", "--locked", "-p", "zobrist-store"]

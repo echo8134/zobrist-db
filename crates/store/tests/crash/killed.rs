@@ -129,8 +129,8 @@ fn read(root: &Path, name: &str) -> Result<Vec<Game>> {
 pub fn kill(name: &str) -> Result<Counts> {
     let (_, kind) = name.split_once('/').ok_or("no kind")?;
     let kills = match (is_full(), kind) {
-        (true, "large") => 300,
-        (true, _) => 3000,
+        (true, "large") => 1000,
+        (true, _) => 10_000,
         (false, _) => 40,
     };
     // Long enough for several saves, and most kills still hit one.
@@ -247,7 +247,7 @@ fn save_beside_others(kind: &str, writer: u64, from: u64, root: &Path) -> Result
 /// Lets several programs save in the same file and kills them one after the other.
 pub fn kill_one_of_several(name: &str) -> Result<Counts> {
     let (_, kind) = name.split_once('/').ok_or("no kind")?;
-    let kills: u64 = if is_full() { 3000 } else { 30 };
+    let kills: u64 = if is_full() { 10_000 } else { 30 };
     let mut random = Random::new(11);
     let mut counts = Counts::new();
     while counts.get("kills").copied().unwrap_or_default() < kills {
