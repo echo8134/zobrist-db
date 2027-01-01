@@ -6,7 +6,7 @@ from struct import pack, unpack_from
 import subprocess as sp
 from zlib import crc32
 
-from check import compare, invoke, require
+from check import compare, require, invoke, require
 from generated import coverage
 from legacy import number
 from questions import Question, answers
@@ -94,12 +94,14 @@ def lengths(t, only=None):
             ("common", (32, 512)),
             ("page-tags", (64*KIB,)),
             ("merge", (256,))]
-    expected = {f"{kind}-{n}": 1 for kind, sizes in limits if only in (None, kind) for n in around(sizes)}
+    def lengths_to_try(sizes):
+        return sorted(set(around(sizes)) | {n+n//4 for n in sizes})
+    expected = {f"{kind}-{n}": 1 for kind, sizes in limits if only in (None, kind) for n in lengths_to_try(sizes)}
     require(expected, "empty size selection")
     for kind, sizes in limits:
         if only not in (None, kind):
             continue
-        for n in sorted(set(around(sizes))):
+        for n in lengths_to_try(sizes):
             label = f"{kind}-{n}"
             if kind == "text":
                 # A non-ASCII final character straddles the row's 1024-byte cutoff.
@@ -130,7 +132,7 @@ def lengths(t, only=None):
             elif kind == "page-tags":
                 # Four one-byte default fields in addition to the event per row.
                 length, extra = divmod(n - 400, 100)
-                events = ["x"*(length + (i < extra)) for i in range(100)]
+                events = [f"{i:02}"+"x"*(length-2 + (i < extra)) for i in range(100)]
                 data = "".join(f'[Event "{event}"]\n\n*\n\n' for event in events)
                 path = verify(t, label, data.encode(), 100)
                 q = Question("compare", (0,))
@@ -167,7 +169,7 @@ def comments(size):
         if 0 < size - chunk < 256:
             chunk -= 512
         n = next(n for n in range(chunk-11, chunk) if n + 7 + len(number(n)) == chunk)
-        text = b"x" * n
+        text = f"{len(records):04}".encode() + b"x" * (n-4)
         records.append(b"1. e4 {" + text + b"} *\n\n")
         raw.extend(b"\1\5" + number(n) + text + b"\0")
         size -= chunk
@@ -177,7 +179,7 @@ def comments(size):
 def segments(t, thresholds=(BLOCK, MIB, 512*BLOCK, 64*MIB)):
     tried = Counter()
     # Partial blocks, PartReader's 512-block window and a full writer segment.
-    sizes = around(thresholds)
+    sizes = around(thresholds) + [n+n//8 for n in thresholds]
     if 512*BLOCK in thresholds:
         sizes.append(511*BLOCK)
     for n in sizes:
@@ -186,6 +188,8 @@ def segments(t, thresholds=(BLOCK, MIB, 512*BLOCK, 64*MIB)):
         tail = b"1. d4 *\n\n" if n >= 64*MIB-1 else b""
         path = verify(t, label, data + tail, count + bool(tail))
         expected = [n, 4] if n >= 64*MIB else [n + 4*bool(tail)]
+        if n >= 65*MIB:
+            expected = [64*MIB, n-64*MIB+4]
         compare(directory(path)[0], expected, label + " raw segment lengths")
         path.unlink()
         tried[label] += 1
@@ -283,3 +287,37 @@ def rewrites(t):
         tried[label] += 1
     coverage(tried, {f"{kind}{d:+d}": 1 for kind in ("replacement", "minimum-waste", "share", "rewrite-segment")
                      for d in DELTAS})
+
+
+def spanning(t, borders=GAME_COUNTS):
+    """Put each boundary inside a longer file, including the whole page on either side."""
+    count=max(borders)+8193
+    pages=sorted({n//100+1 for b in borders for n in (b-2,b-1,b,b+1)})
+    near = {n for page in pages for n in range(page*100-99,page*100+1)}
+
+    def fields(i):
+        result = ("1-0","0-1","1/2-1/2","*")[i%4]
+        return dict(White=f"W{i}",Black=f"B{count-i}",Result=result,
+                    Date=f"{1980+i%44}.{1+i%12:02}.{1+i%28:02}",Event=f"E{i:06}",
+                    ECO=f"B{i%100:02}",WhiteElo=1800+i%600,BlackElo=2400-i%600)
+
+    def record(i):
+        if i not in near:
+            return f'[Event "E{i:06}"]\n\n*\n\n'.encode()
+        tags=fields(i)
+        text="".join(f'[{k} "{v}"]\n' for k,v in tags.items())
+        moves=("1. e4 e5","1. d4 Nf6","1. c4 c5","1. Nf3 d5")[i%4]
+        return f'{text}\n{moves} {{note {i}}} {tags["Result"]}\n\n'.encode()
+
+    data=b"".join(map(record, range(1,count+1)))
+    path=verify(t,"interior",data,count)
+    queries=[Question("games",(0,),page=p) for p in pages]
+    observed=set()
+    for page,line in zip(pages,answers(t,[path],queries),strict=True):
+        numbers=range(page*100-99,page*100+1)
+        rows=[f"{i}|"+"|".join(map(str,fields(i).values())) for i in numbers]
+        compare(line.split("\t"),[str(count),*rows],f"interior page {page}")
+        observed.update(numbers)
+        t.searches+=1
+    require(borders and all({b-1,b,b+1}<=observed for b in borders),"short boundary coverage")
+    print(f"{count} games, {len(observed)} full rows around {len(borders)} boundaries",flush=True)

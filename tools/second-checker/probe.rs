@@ -1,7 +1,17 @@
 //! Built as an example in a disposable copy of the exact library revision.
 //! Only emits observations. This process never receives the expected answers.
+#[path = "probe/edit.rs"]
+mod edit;
+#[path = "probe/files.rs"]
+mod files;
+#[path = "probe/notation.rs"]
+mod notation;
 #[path = "probe/questions.rs"]
 mod questions;
+#[path = "probe/rules.rs"]
+mod rules;
+#[path = "probe/studies.rs"]
+mod studies;
 
 use std::io::{self, BufRead, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -55,10 +65,31 @@ fn dump_line(out: &mut impl Write, line: &Line) -> io::Result<()> {
     Ok(())
 }
 
-fn dump(path: &Path) {
+fn emit(game: &Game, mut out: impl Write) {
+    let pos = game.start_position();
+    writeln!(out, "{}", pos.castling_rules() == CastlingRules::Chess960).unwrap();
+    writeln!(out, "{}", pos.written()).unwrap();
+    let tags: Vec<_> = game.tags().iter().map(|t| (&t.name, &t.value)).collect();
+    writeln!(out, "{tags:?}\n{}", game.result()).unwrap();
+    match game.main_line() {
+        MainLine::Empty { comments } => {
+            for note in comments {
+                writeln!(out, "{note:?}").unwrap();
+            }
+        }
+        MainLine::Moves(line) => dump_line(&mut out, line).unwrap(),
+    }
+    writeln!(out, "end").unwrap();
+}
+
+fn dump(path: &Path, missing_index: bool) {
     let mut db = Database::open(path).unwrap();
     db.verify().unwrap();
-    db.verify_index().unwrap();
+    if missing_index {
+        assert!(matches!(db.verify_index(), Err(OpenError::Damaged)));
+    } else {
+        db.verify_index().unwrap();
+    }
     let mut out = io::BufWriter::new(io::stdout().lock());
     let mut by_number = db.clone();
     let mut count = 0;
@@ -71,20 +102,7 @@ fn dump(path: &Path) {
             Some(&game),
             "game {count} by number"
         );
-        let pos = game.start_position();
-        writeln!(out, "{}", pos.castling_rules() == CastlingRules::Chess960).unwrap();
-        writeln!(out, "{}", pos.written()).unwrap();
-        let tags: Vec<_> = game.tags().iter().map(|t| (&t.name, &t.value)).collect();
-        writeln!(out, "{tags:?}\n{}", game.result()).unwrap();
-        match game.main_line() {
-            MainLine::Empty { comments } => {
-                for note in comments {
-                    writeln!(out, "{note:?}").unwrap();
-                }
-            }
-            MainLine::Moves(line) => dump_line(&mut out, line).unwrap(),
-        }
-        writeln!(out, "end").unwrap();
+        emit(&game, &mut out);
     }
     out.flush().unwrap();
     assert_eq!(count, db.game_count());
@@ -355,6 +373,30 @@ fn main() {
     }
     let path = Path::new(&args[2]);
     match command {
+        "edit" => return edit::run(&args[2..]),
+        "studies" => return studies::run(path),
+        "reference-build" => {
+            println!(
+                "{:?}",
+                zobrist_store::build_reference(
+                    &args[3..].iter().map(Into::into).collect::<Vec<_>>(),
+                    path
+                )
+                .unwrap()
+            );
+            return;
+        }
+        "rules" => return rules::board(),
+        "position" => return rules::state(&args[2]),
+        "readings" => return notation::readings(&args[2..]),
+        "parse" => return notation::parse(&args[2]),
+        "builder" => return notation::build(),
+        "dates-core" => return notation::dates(&args[2]),
+        "file" => return files::change(path, &args[3..]),
+        "keys" => return files::download(path, &args[3..]),
+        "import-task" => return files::import(path, &args[3..]),
+        "resume" => return files::resume(path, &args[3]),
+        "navigate" => return edit::navigate(&args[2]),
         "questions" => return questions::ask(&args[2..]),
         "import" => {
             let report = zobrist_store::import_pgn(Path::new(&args[3]), path, |_| Ok(())).unwrap();
@@ -438,7 +480,8 @@ fn main() {
             }
             task.finish();
         }
-        "dump" => return dump(path),
+        "dump" => return dump(path, false),
+        "scan-dump" => return dump(path, true),
         "history" => {
             let db = Database::open(path).unwrap();
             println!("{:x}", u128::from_le_bytes(db.id().0));

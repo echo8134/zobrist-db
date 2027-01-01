@@ -81,3 +81,21 @@ class GeneratedTest(unittest.TestCase):
         from generated import smaller
         values = list(range(20))
         self.assertEqual(smaller(values, lambda xs: 4 in xs and 17 in xs), [4, 17])
+
+
+class InventoryTest(unittest.TestCase):
+    def test_detect_new_function_and_method_but_ignore_trait_implementations(self):
+        import inventory
+        with tempfile.TemporaryDirectory() as work:
+            folder = Path(work) / "zobrist_core"
+            folder.mkdir()
+            (folder / "fn.new.html").write_text('<main id="main-content">')
+            (folder / "struct.SomeType.html").write_text(
+                '<main id="main-content"><h4 id="method.extra"><div id="trait-implementations">'
+                '<h4 id="method.clone">')
+            self.assertEqual(set(inventory.public(Path(work))), {
+                ("fn", "core", "new"), ("struct", "core", "SomeType"),
+                ("method", "core::SomeType", "extra"),
+            })
+            with self.assertRaisesRegex(Difference, "unlisted public items.*extra"):
+                inventory.verify(Path(work))
