@@ -915,7 +915,9 @@ fn a_refused_or_interrupted_replacement_leaves_the_earlier_games() {
     let missing = replace_in(DatabaseId::default()).unwrap_err();
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
     store(&path, &games).unwrap();
-    let replace = || replace_in(id(&path).unwrap());
+    // Windows lets nobody read a locked file, so the ID comes first.
+    let database = id(&path).unwrap();
+    let replace = || replace_in(database);
     let before = fs::read(&path).unwrap();
 
     let lock = fs::File::open(&path).unwrap();
