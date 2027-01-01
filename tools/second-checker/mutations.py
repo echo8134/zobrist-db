@@ -134,6 +134,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--data", type=Path)
     args = parser.parse_args()
+    # A planted fault can leave a variable unused, which the other jobs refuse.
+    os.environ["CARGO_BUILD_WARNINGS"] = "allow"
     require(set(FAULTS) == set(range(1, COUNT + 1)), "incomplete fault list")
     require(len({edit[1:] for edit in FAULTS.values()}) == COUNT, "duplicate fault")
     control = resolve(args.control)
