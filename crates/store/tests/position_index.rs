@@ -984,10 +984,49 @@ fn a_name_list_adds_up_the_games_of_each_name() {
     }
 }
 
+/// Games of a few names that come up often and many that seldom do, so that each has its own
+/// years, ratings and results.
+fn games_of_many_names(count: usize) -> Vec<Game> {
+    let mut random = Random(5);
+    let players = ["Ada", "Ben", "Çy", "?"];
+    let dates = ["", "1990?", "0000.01.01", "2001.05.01"];
+    let ratings = ["", "0", "x", "2600"];
+    let mut games = Vec::new();
+    for _ in 0..count {
+        let tags = [
+            ("Event", ["Harbor", "Cup", "?", ""], "Open ", 0..120),
+            ("White", players, "Cora C", 0..150),
+            ("Black", players, "Cora C", 0..150),
+            ("Date", dates, "", 1985..2015),
+            ("UTCDate", dates, "", 1985..2015),
+            ("WhiteElo", ratings, "", 2400..2700),
+            ("BlackElo", ratings, "", 2400..2700),
+        ];
+        let tags = tags.map(|(name, often, seldom, numbers)| {
+            if random.below(2) == 0 {
+                return tag(name, often[random.below(4)]);
+            }
+            let number = usize::from(numbers.start) + random.below(numbers.end - numbers.start);
+            tag(name, &format!("{seldom}{number}"))
+        });
+        let result = [
+            Outcome::WhiteWin,
+            Outcome::BlackWin,
+            Outcome::Draw,
+            Outcome::Unknown,
+        ][random.below(4)];
+        games.push(GameBuilder::new(tags.to_vec(), ChessPosition::default()).finish(result));
+    }
+    games
+}
+
 #[test]
 fn name_lists_agree_with_and_without_an_index() {
     let directory = Directory::new("names").unwrap();
-    let (path, games) = named_games(&directory).unwrap();
+    let path = directory.0.join("games");
+    let games = games_of_many_names(560);
+    grow(&path, &games, 420).unwrap();
+    assert_eq!(indexes(&fs::read(&path).unwrap()).len(), 2);
     let rows = rows::of(&games);
     let database = Database::open(&path).unwrap();
     let plain = without_index(&path).unwrap();
@@ -997,6 +1036,7 @@ fn name_lists_agree_with_and_without_an_index() {
         Condition::Event(part("harb")),
         Condition::Years(2000..=2003),
     ];
+    let mut compared = 0;
     for games in [
         vec![],
         vec![of_results(&["0-1", "*"])],
@@ -1012,7 +1052,9 @@ fn name_lists_agree_with_and_without_an_index() {
                 NameColumn::Elo,
                 NameColumn::Years,
             ] {
-                for (find, descending) in [("", false), ("", true), ("c", false), ("zz", true)] {
+                // Only one word of "Cora C12" begins with "cora", so "c" has to take the other.
+                for (find, descending) in [("", false), ("", true), ("c", false), ("c cora", true)]
+                {
                     let query = NameQuery {
                         find: find.to_owned(),
                         sort,
@@ -1021,17 +1063,22 @@ fn name_lists_agree_with_and_without_an_index() {
                     };
                     for conditions in [&games, &with_white] {
                         let expected = names(&matching(&rows, conditions), &query);
+                        compared += expected.len();
                         for database in [&plain, &database] {
-                            let found = database.names(&query, NonZeroUsize::MIN, conditions);
-                            let found = found.unwrap();
-                            assert_eq!(found.total, expected.len());
-                            assert_eq!(found.rows, expected, "{query:?} {conditions:?}");
+                            for page in [1, 2].map(NonZeroUsize::new) {
+                                let found = database.names(&query, page.unwrap(), conditions);
+                                let found = found.unwrap();
+                                assert_eq!(found.total, expected.len());
+                                let expected = on_page(&expected, page);
+                                assert_eq!(found.rows, expected, "{query:?} {conditions:?}");
+                            }
                         }
                     }
                 }
             }
         }
     }
+    assert!(compared > 10_000, "{compared}");
 }
 
 #[test]
@@ -1118,7 +1165,7 @@ fn ratings_and_codes_agree_with_and_without_an_index() {
         let tags = vec![
             tag("White", ["Åsa", "Bo", "Cy"][index % 3]),
             tag("Date", ["1999.01.01", "2003.??.??"][index / 2 % 2]),
-            tag("ECO", ["A04", "b90/05", "E99", "C4", "?"][index % 5]),
+            tag("ECO", ["A04", "b90/05", "E99", "F04", "?"][index % 5]),
             tag("WhiteElo", ["2500", " 2600 ", "0", "x"][index / 2 % 4]),
             tag("BlackElo", ["2700", "2400", "2600"][index % 3]),
         ];
@@ -1142,6 +1189,7 @@ fn ratings_and_codes_agree_with_and_without_an_index() {
             176,
         ),
         (vec![Condition::Codes(100..=199)], 140),
+        (vec![Condition::Codes(400..=u16::MAX)], 140),
         (
             vec![
                 Condition::Ratings(RatedPlayers::Both, 2500..=2600),
