@@ -1,5 +1,6 @@
 //! Builds the disks that a crash can leave during the saves of a plan, and looks for lost games.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
@@ -144,7 +145,7 @@ pub fn explore(name: &str) -> Result<Counts> {
     search.add("calls", calls.iter().filter(|call| call.changes).count());
 
     // The same once more for every call, which the system refuses this time.
-    let mut refusals = BTreeMap::new();
+    let (mut refusals, mut known) = (Vec::new(), BTreeSet::new());
     for call in &calls {
         // What is left out if there are too many: reads first, and syncs last.
         let weight = usize::from(call.changes) + usize::from(call.name.contains("sync"));
@@ -154,20 +155,19 @@ pub fn explore(name: &str) -> Result<Counts> {
                 number: Some(call.number),
                 error,
             };
-            if plan.unknown.is_none_or(|(unknown, _)| unknown != call.name) {
-                refusals.insert(refusal, weight);
+            if plan.unknown.is_none_or(|(unknown, _)| unknown != call.name)
+                && known.insert(refusal.clone())
+            {
+                refusals.push((refusal, weight));
             }
         }
     }
-    let mut refusals: Vec<_> = refusals.into_iter().collect();
-    refusals.sort_by_key(|(_, weight)| *weight);
-    while refusals.len() > search.depth.refusals {
-        let least = refusals[0].1;
-        let among = refusals.partition_point(|(_, weight)| *weight == least);
-        refusals.remove(search.random.below(among));
-        search.add("left-out-refusals", 1);
+    let all = refusals.len();
+    let refusals = chosen(refusals, search.depth.refusals);
+    if refusals.len() < all {
+        search.add("left-out-refusals", all - refusals.len());
     }
-    for (refusal, _) in refusals {
+    for refusal in refusals {
         let all = [unknown.clone(), vec![refusal.clone()]].concat();
         let effort = search.depth.after_refusal;
         let (calls, reports) = search.run(&start, None, (name, &all), effort, Some(&refusal))?;
@@ -185,6 +185,22 @@ pub fn explore(name: &str) -> Result<Counts> {
         }
     }
     search.finish(name)
+}
+
+/// So many of the refusals: those with the most weight, and if not all with the same weight fit,
+/// then some at even distances, with the first and the last of them.
+fn chosen(mut refusals: Vec<(Refusal, usize)>, most: usize) -> Vec<Refusal> {
+    refusals.sort_by_key(|(_, weight)| Reverse(*weight));
+    let most = most.min(refusals.len());
+    let Some((_, least)) = refusals.get(most) else {
+        return refusals.into_iter().map(|(refusal, _)| refusal).collect();
+    };
+    let start = refusals.partition_point(|(_, weight)| weight > least);
+    let end = refusals.partition_point(|(_, weight)| weight >= least);
+    let (wanted, among) = (most - start, end - start);
+    let even = (0..wanted).map(|number| start + number * (among - 1) / (wanted - 1).max(1));
+    let places = (0..start).chain(even);
+    places.map(|place| refusals[place].0.clone()).collect()
 }
 
 /// Stands among the calls where the second program starts.
