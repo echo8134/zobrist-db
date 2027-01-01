@@ -53,11 +53,11 @@
 //! Then it replaces bytes 12 to 27, so after a crash the file has either the old games or also the
 //! new ones. Readers ignore what follows the newest state.
 //!
-//! A crash can also tear the header, so that it has only some of the new bytes. It names no state
-//! then. Readers take the last 16 bytes of the file instead, but only if they name the state right
-//! before these 32 bytes, if its checksum fits, and if each byte of the header is among the 32 in
-//! its place, once from the old header or once from the new one. Otherwise the file is damaged,
-//! since later games could be missing. Every append first writes and syncs the whole header.
+//! A crash can also tear the header, so that it has only some of the new bytes. Readers see this if
+//! the last 16 bytes of the file name the state right before the 32 bytes, and each byte of the
+//! header is the old or the new one, but not all are the old ones. They take the last 16 bytes
+//! then. If the checksum of that state does not fit, the file is damaged. Every append first writes
+//! and syncs the whole header.
 //!
 //! ## Segments
 //!
@@ -348,10 +348,10 @@ impl Database {
     /// Opens the database in a file that the caller has opened or locked.
     pub fn from_file(file: File) -> Result<Self, OpenError> {
         let source = Arc::new(Source::new(file));
-        let mut place = Place::named(&source, VERSION)?;
+        let mut place = Place::newest(&source, VERSION)?;
         loop {
             let opened = Self::at(Arc::clone(&source), place);
-            // A crash can leave a torn place, and an append can replace it while it is read.
+            // An append can replace the place while it is read.
             let current = match opened {
                 Err(OpenError::Damaged) => Place::newest(&source, VERSION)?,
                 _ => place,
@@ -405,7 +405,7 @@ impl Database {
         })
     }
 
-    /// The newest state of the file at this path. This reads only its header and that state.
+    /// The newest state of the file at this path. This reads only the header and the end of the file.
     pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
         let source = Source::new(File::open(path).map_err(OpenError::Read)?);
         Ok(StateName {
