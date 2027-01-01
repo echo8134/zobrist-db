@@ -64,6 +64,8 @@ impl Depth {
         let (effort, refusals, after_refusal, next_saves, beside) = match (is_full(), many, large) {
             (true, false, false) => ((64, 200), usize::MAX, (8, 10), [1, 8], 1),
             (true, true, false) => ((24, 60), usize::MAX, (3, 3), [3, 40], 8),
+            // Every save reads a PGN file of this size several times, in thousands of pieces.
+            (true, _, true) if name.starts_with("pgn-") => ((16, 30), 500, (1, 1), [40, 1000], 40),
             (true, _, true) => ((16, 30), usize::MAX, (1, 1), [40, 1000], 40),
             (false, false, false) => ((6, 8), 24, (1, 1), [1, 40], 2),
             (false, _, false) => ((2, 2), 2, (1, 1), [6, 200], 30),
@@ -156,8 +158,10 @@ pub fn explore(name: &str) -> Result<Counts> {
     search.add("calls", calls.iter().filter(|call| call.changes).count());
 
     // The same once more for every call, which the system refuses this time.
-    let mut refusals = BTreeSet::new();
+    let mut refusals = BTreeMap::new();
     for call in &calls {
+        // What is left out if there are too many: reads first, and syncs last.
+        let weight = usize::from(call.changes) + usize::from(call.name.contains("sync"));
         for error in errors(call) {
             let refusal = Refusal {
                 call: call.name.clone(),
@@ -165,19 +169,19 @@ pub fn explore(name: &str) -> Result<Counts> {
                 error,
             };
             if plan.unknown.is_none_or(|(unknown, _)| unknown != call.name) {
-                refusals.insert(refusal);
+                refusals.insert(refusal, weight);
             }
         }
     }
-    // Syncs that fail are kept as long as there are others.
     let mut refusals: Vec<_> = refusals.into_iter().collect();
-    refusals.sort_by_key(|refusal| refusal.call.contains("sync"));
+    refusals.sort_by_key(|(_, weight)| *weight);
     while refusals.len() > search.depth.refusals {
-        let others = refusals.partition_point(|refusal| !refusal.call.contains("sync"));
-        let among = if others > 0 { others } else { refusals.len() };
+        let least = refusals[0].1;
+        let among = refusals.partition_point(|(_, weight)| *weight == least);
         refusals.remove(search.random.below(among));
+        search.add("left-out-refusals", 1);
     }
-    for refusal in refusals {
+    for (refusal, _) in refusals {
         let all = [unknown.clone(), vec![refusal.clone()]].concat();
         let effort = search.depth.after_refusal;
         let (calls, reports) = search.run(name, &start, &all, effort, Some(&refusal))?;
@@ -324,7 +328,17 @@ impl Search<'_> {
         let least = (reports.iter().rposition(promised)).map_or(0, |last| last + 1);
         let ended = |report: &&String| promised(report) || report.starts_with("unsynced ");
         let most = reports.iter().take_while(ended).count() + 1;
-        let allowed: BTreeSet<_> = (least..=self.plan.steps.len().min(most)).collect();
+        let mut allowed: BTreeSet<_> = (least..=self.plan.steps.len().min(most)).collect();
+        // The last of the expected states is the one with the game that is saved instead.
+        let failed = reports
+            .iter()
+            .position(|report| report.starts_with("failed "));
+        if let (Some(failed), Some(_)) = (failed, &self.plan.instead) {
+            if reports[failed..].iter().any(promised) {
+                allowed.clear();
+            }
+            allowed.insert(self.expected.len() - 1);
+        }
         let mut tried = BTreeSet::new();
         for (names, order) in disk.crashes(effort, &mut self.random) {
             let mut whole = Vec::new();

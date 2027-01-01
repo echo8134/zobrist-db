@@ -8,8 +8,8 @@
 //!
 //! `scripts/crash-tests.py COMMIT` runs all of it for any commit. The tests of every pull request
 //! try fewer states. `expected.tsv` says how many there have to be at least. To show that these
-//! tests notice a mistake, `scripts/crash-tests.py --faults` puts those in `faults/` into the
-//! library one at a time.
+//! tests notice a mistake, `scripts/crash-tests.py COMMIT 'fault/*'` puts those in `faults/` into
+//! the library one at a time.
 #![cfg(unix)]
 
 mod crashes;
@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::{env, process};
 
-use plan::{Plan, Saved};
+use plan::{Action, Files, Plan, Saved};
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -201,17 +201,31 @@ fn saves() -> Result<()> {
     }
     report("start")?;
     for (step, files) in plan.steps.iter().zip(&expected) {
-        match step.run(&root, files) {
-            Ok(Saved::Done) => report("done")?,
-            Ok(Saved::Warned) => report("warned")?,
-            // The player sees the game and goes on.
-            Ok(Saved::Unsynced(why)) => report(&format!("unsynced {}", why.replace('\n', " ")))?,
-            Err(error) => {
-                return report(&format!("failed {}", error.to_string().replace('\n', " ")));
-            }
+        if save(step, &root, files)? {
+            continue;
         }
+        if let Some(instead) = &plan.instead
+            && plan::is_unchanged(&root, files)
+        {
+            save(instead, &root, files)?;
+        }
+        break;
     }
     Ok(())
+}
+
+/// Saves and reports what the library says. Returns false if the save has failed.
+fn save(step: &Action, root: &Path, files: &Files) -> Result<bool> {
+    let saved = step.run(root, files);
+    let said = match &saved {
+        Ok(Saved::Done) => "done".to_owned(),
+        Ok(Saved::Warned) => "warned".to_owned(),
+        // The player sees the game and goes on.
+        Ok(Saved::Unsynced(why)) => format!("unsynced {why}"),
+        Err(error) => format!("failed {error}"),
+    };
+    report(&said.replace('\n', " "))?;
+    Ok(saved.is_ok())
 }
 
 /// The library has lost or changed a game, or could do so. Every other error means that a test
@@ -299,6 +313,7 @@ tests! {
         append_small "append/small"
         append_index "append/index"
         append_after_crash "append/after-crash"
+        append_after_failure "append/after-failure"
         two_names_small "two-names/small"
         batch_small "batch/small"
         batch_new "batch/new"
@@ -307,6 +322,7 @@ tests! {
         replace_small "replace/small"
         replace_index "replace/index"
         replace_no_exchange "replace/no-exchange"
+        replace_after_failure "replace/after-failure"
         copy_small "copy/small"
         copy_index "copy/index"
         merge_small "merge/small"
@@ -323,6 +339,7 @@ tests! {
         pgn_create_no_links "pgn-create/no-links"
         pgn_add_small "pgn-add/small"
         pgn_add_no_exchange "pgn-add/no-exchange"
+        pgn_add_after_failure "pgn-add/after-failure"
         pgn_add_many_small "pgn-add-many/small"
         pgn_batch_small "pgn-batch/small"
         pgn_replace_small "pgn-replace/small"

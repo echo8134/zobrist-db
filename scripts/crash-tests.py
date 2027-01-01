@@ -25,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = "crates/store/tests/crash"
-LEAST_FAULTS = 34
+LEAST_FAULTS = 36
 
 
 def run(*command, **options):
@@ -158,7 +158,7 @@ def run_tests(commit, tests, scratch):
     shutil.rmtree(folder / TESTS, ignore_errors=True)
     unpack("HEAD", folder, TESTS)
     only = ["every_expected_test_is_there", *(re.sub("[/-]", "_", test) for test in tests)]
-    only = " | ".join(f"test(={test})" for test in only)
+    only = " | ".join(["test(/^disk::/)", *(f"test(={test})" for test in only)])
     arguments = ["--run-ignored", "all", "-E", only]
     results, ended = nextest(folder, commit, arguments, ZOBRIST_CRASH_FULL="1")
     problems = [f"{path} is not as in {commit}" for path in changed(commit, folder)]

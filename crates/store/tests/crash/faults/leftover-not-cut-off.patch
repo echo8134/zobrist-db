@@ -1,0 +1,26 @@
+Nothing cuts off what a failed save has left behind the games.
+Noticed by: append_after_failure
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -185,7 +185,7 @@ struct Unpublished(Option<(Arc<Source>, u64)>);
+ impl Drop for Unpublished {
+     fn drop(&mut self) {
+         if let Some((source, end)) = self.0.take() {
+-            source.file.set_len(end).ok();
++            let _ = (source, end);
+         }
+     }
+ }
+diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
+--- a/crates/store/src/writer.rs
++++ b/crates/store/src/writer.rs
+@@ -217,7 +217,6 @@ impl Growth {
+         earlier.publish()?;
+         earlier.source.file.sync_data()?;
+         let end = earlier.end()?;
+-        earlier.source.file.set_len(end)?;
+         let mut growth = Self {
+             output: Output::new(Arc::clone(&earlier.source), end),
+             state: State {

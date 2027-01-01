@@ -356,6 +356,18 @@ pub fn read_database(path: &Path) -> Result<Vec<Game>, OpenError> {
     Ok(games)
 }
 
+/// Whether the player still finds the same games in the files.
+pub fn is_unchanged(root: &Path, files: &Files) -> bool {
+    files.iter().all(|(name, content)| {
+        let path = root.join(name);
+        let games = match content {
+            Content::Pgn(..) => fs::read(path).ok().and_then(|bytes| read_pgn(&bytes).ok()),
+            Content::Database(_) | Content::Earlier(..) => read_database(&path).ok(),
+        };
+        games.as_deref() == Some(content.games())
+    })
+}
+
 /// Fails if one of the last three versions of a PGN file is not among its earlier states. The folder
 /// is written once more.
 pub fn check_history(root: &Path, name: &str, content: &Content) -> Result<()> {
@@ -420,6 +432,8 @@ pub fn game(number: u64, version: u64, noise: usize) -> Result<Game> {
 pub struct Plan {
     pub prepare: Vec<Action>,
     pub steps: Vec<Action>,
+    /// What the player saves if the only step has failed and changed nothing.
+    pub instead: Option<Action>,
     /// Calls that this drive does not know, and the error that it returns.
     pub unknown: Option<(&'static str, &'static str)>,
 }
@@ -438,11 +452,17 @@ impl Plan {
             "large" => games(40, 300_000)?,
             _ => games(6, 0)?,
         };
-        let new = |number: u64| game(1000 + number, 1, 40);
+        // After a failed save the next game is a little shorter. It covers only a part of each write
+        // of the first one.
+        let noise = |number: u16| match size {
+            "after-failure" => 1200 - 50 * usize::from(number),
+            _ => 40,
+        };
+        let new = |number| game(1000 + u64::from(number), 1, noise(number));
         let some = vec![new(0)?, new(1)?, new(2)?];
-        let mut unknown = None;
+        let (mut instead, mut unknown) = (None, None);
         let mut prepare = vec![Action::Create(DATABASE, many.clone())];
-        let steps = match operation {
+        let mut steps = match operation {
             "create" => vec![prepare.remove(0)],
             "import" => {
                 prepare.push(Action::Export(DATABASE, "source.pgn"));
@@ -491,31 +511,14 @@ impl Plan {
                 vec![Action::Append(DATABASE, new(3)?)]
             }
             _ if operation.starts_with("pgn-") => {
-                prepare = Vec::new();
-                if operation != "pgn-create" {
-                    prepare.push(Action::PgnAddMany(PGN, many));
-                }
-                match operation {
-                    "pgn-create" | "pgn-add" => {
-                        vec![Action::PgnAdd(PGN, new(0)?), Action::PgnAdd(PGN, new(1)?)]
-                    }
-                    "pgn-add-many" => vec![Action::PgnAddMany(PGN, some)],
-                    "pgn-batch" => vec![Action::PgnBatch(PGN, some)],
-                    "pgn-replace" => vec![
-                        Action::PgnReplace(PGN, 2, new(0)?),
-                        Action::PgnReplace(PGN, 2, new(1)?),
-                    ],
-                    "pgn-delete" => vec![Action::PgnDelete(PGN, 1), Action::PgnDelete(PGN, 0)],
-                    "pgn-restore" => {
-                        prepare.push(Action::PgnDelete(PGN, 1));
-                        vec![Action::PgnRestore(PGN), Action::PgnRestore(PGN)]
-                    }
-                    _ => return Err("no such plan".into()),
-                }
+                let pgn = pgn_plan(operation, many, [new(0)?, new(1)?], some)?;
+                prepare = pgn.0;
+                pgn.1
             }
             _ => return Err("no such plan".into()),
         };
         match size {
+            "after-failure" => instead = steps.pop(),
             "after-crash" => prepare.push(Action::Unfinished(DATABASE, new(8)?)),
             "torn" => prepare.push(Action::Tear(DATABASE)),
             "no-exchange" => unknown = Some(("renameat2", "EINVAL")),
@@ -525,11 +528,11 @@ impl Plan {
         Ok(Self {
             prepare,
             steps,
+            instead,
             unknown,
         })
     }
 
-    /// What the files have to hold before the first save and after each one.
     /// Puts the files there that the player has before the first save.
     pub fn start(&self, root: &Path) -> Result<Tree> {
         fs::create_dir(root.join("tmp"))?;
@@ -541,6 +544,8 @@ impl Plan {
         read_tree(root)
     }
 
+    /// What the files have to hold before the first save and after each one, and at last what they
+    /// hold after the one that the player does instead.
     pub fn expected(&self) -> Result<Vec<Files>> {
         let mut files = Files::new();
         for action in &self.prepare {
@@ -551,8 +556,43 @@ impl Plan {
             action.expect(&mut files)?;
             expected.push(files.clone());
         }
+        if let Some(instead) = &self.instead {
+            let mut files = expected[0].clone();
+            instead.expect(&mut files)?;
+            expected.push(files);
+        }
         Ok(expected)
     }
+}
+
+/// What a player does with a PGN file before the saves, and the saves.
+fn pgn_plan(
+    operation: &str,
+    many: Vec<Game>,
+    [first, second]: [Game; 2],
+    some: Vec<Game>,
+) -> Result<(Vec<Action>, Vec<Action>)> {
+    let mut prepare = vec![Action::PgnAddMany(PGN, many)];
+    let steps = match operation {
+        "pgn-create" => {
+            prepare.clear();
+            vec![Action::PgnAdd(PGN, first), Action::PgnAdd(PGN, second)]
+        }
+        "pgn-add" => vec![Action::PgnAdd(PGN, first), Action::PgnAdd(PGN, second)],
+        "pgn-add-many" => vec![Action::PgnAddMany(PGN, some)],
+        "pgn-batch" => vec![Action::PgnBatch(PGN, some)],
+        "pgn-replace" => vec![
+            Action::PgnReplace(PGN, 2, first),
+            Action::PgnReplace(PGN, 2, second),
+        ],
+        "pgn-delete" => vec![Action::PgnDelete(PGN, 1), Action::PgnDelete(PGN, 0)],
+        "pgn-restore" => {
+            prepare.push(Action::PgnDelete(PGN, 1));
+            vec![Action::PgnRestore(PGN), Action::PgnRestore(PGN)]
+        }
+        _ => return Err("no such plan".into()),
+    };
+    Ok((prepare, steps))
 }
 
 /// A database of an earlier version. The large ones and those with an index have version 5.
