@@ -512,6 +512,7 @@ dependencies = [
  "crc32fast",
  "getrandom",
  "libc",
+ "rustix",
  "ruzstd",
  "seccompiler",
  "sha2",

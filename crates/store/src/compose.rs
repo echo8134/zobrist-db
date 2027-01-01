@@ -727,6 +727,39 @@ fn publish_replacement(
             return Err(changed_collection());
         }
     }
+    take_place(prepared, path, original)
+}
+
+/// Puts the prepared file in the place of the original one. What another program has saved there
+/// since the last check goes back to its place.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn take_place(prepared: &Path, path: &Path, original: &fs::Metadata) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    use std::os::unix::fs::MetadataExt as _;
+    // No other append may write into the new file while it can still be taken back.
+    let new = File::options().read(true).write(true).open(prepared)?;
+    new.try_lock()?;
+    let exchange = || renameat_with(CWD, prepared, CWD, path, RenameFlags::EXCHANGE);
+    match exchange() {
+        // Network folders and some drives cannot exchange two files.
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => return fs::rename(prepared, path),
+        exchanged => exchanged?,
+    }
+    // The exchange itself can set the time of the last change to the metadata, so that is left out.
+    let version = |file: &fs::Metadata| {
+        let modified = (file.mtime(), file.mtime_nsec());
+        (file.dev(), file.ino(), file.len(), modified)
+    };
+    if version(&fs::symlink_metadata(prepared)?) == version(original) {
+        return Ok(());
+    }
+    exchange()?;
+    Err(changed_collection())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn take_place(prepared: &Path, path: &Path, _original: &fs::Metadata) -> io::Result<()> {
     fs::rename(prepared, path)
 }
 
@@ -954,6 +987,37 @@ mod tests {
         assert_eq!(fs::metadata(&path)?.modified()?, original.modified()?);
         assert!(publish_replacement(&path, &prepared, &source, &original).is_err());
         assert_eq!(fs::read(&path)?, external);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("gap.zobrist"))?;
+        let [path, prepared, other] = ["games", "prepared", "other"].map(|name| root.0.join(name));
+        let write = |bytes: [&str; 3]| -> io::Result<fs::Metadata> {
+            for (path, bytes) in [&path, &prepared, &other].into_iter().zip(bytes) {
+                fs::write(path, bytes)?;
+            }
+            fs::symlink_metadata(&path)
+        };
+        let original = write(["earlier", "new", "theirs"])?;
+        take_place(&prepared, &path, &original)?;
+        assert_eq!(fs::read(&path)?, b"new");
+
+        // One program puts another file there, and one writes into the file itself.
+        let original = write(["earlier", "new", "theirs"])?;
+        fs::rename(&other, &path)?;
+        let replaced = take_place(&prepared, &path, &original);
+        let kept = fs::read(&path)?;
+        let original = write(["earlier", "new", "theirs"])?;
+        fs::write(&path, "earlier and more")?;
+        let extended = take_place(&prepared, &path, &original);
+        assert_eq!(
+            [kept, fs::read(&path)?],
+            [&b"theirs"[..], b"earlier and more"]
+        );
+        assert!(replaced.is_err() && extended.is_err());
         Ok(())
     }
 

@@ -2390,6 +2390,24 @@ fn create_in_every_way(
     ])
 }
 
+/// Most network folders answer like this.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_database_is_written_again_where_two_files_cannot_be_exchanged() {
+    let directory = Directory::new("no-exchange").unwrap();
+    let path = directory.0.join("games");
+    let games: Vec<_> = (0..2).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    // With a second name the file is replaced and not changed in place.
+    fs::hard_link(&path, directory.0.join("second name")).unwrap();
+    refusing(&[(libc::SYS_renameat2, libc::EINVAL)], || {
+        append_database_game(&path, &games[1])
+    })
+    .unwrap();
+    assert_eq!(read(&path).unwrap(), games);
+    assert_eq!(directory.0.read_dir().unwrap().count(), 2);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_database_is_created_where_hard_links_are_refused() {
