@@ -287,6 +287,9 @@ fn main() {
     if args[3] == "facts" {
         return generated::facts(&games);
     }
+    if args[3] == "api" {
+        return check_api(&games, &args[4]);
+    }
     let file = fs::read(&args[3]).unwrap();
     let backup = match args[7].as_str() {
         "backup" => true,
@@ -303,11 +306,15 @@ fn main() {
         }
         assert!(written.read_game(&mut Pgn).unwrap().is_none());
     }
-    let mut lines = BufReader::new(fs::File::open(&args[5]).unwrap()).lines();
+    check_api(&games, &args[5]);
+    let counts = search::plan(&games, &args[6]);
+    println!("{} {layout} {counts}", games.len());
+}
+
+fn check_api(games: &[Game], path: &str) {
+    let mut lines = BufReader::new(fs::File::open(path).unwrap()).lines();
     for (i, game) in games.iter().enumerate() {
         game.check_api(i + 1, &mut lines);
     }
     assert!(lines.next().is_none(), "extra games returned");
-    let counts = search::plan(&games, &args[6]);
-    println!("{} {layout} {counts}", games.len());
 }

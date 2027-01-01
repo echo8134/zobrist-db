@@ -1,5 +1,7 @@
 //! Built as an example in a disposable copy of the exact library revision.
 //! Only emits observations. This process never receives the expected answers.
+#[path = "probe/edit.rs"]
+mod edit;
 #[path = "probe/questions.rs"]
 mod questions;
 
@@ -55,6 +57,23 @@ fn dump_line(out: &mut impl Write, line: &Line) -> io::Result<()> {
     Ok(())
 }
 
+fn emit(game: &Game, mut out: impl Write) {
+    let pos = game.start_position();
+    writeln!(out, "{}", pos.castling_rules() == CastlingRules::Chess960).unwrap();
+    writeln!(out, "{}", pos.written()).unwrap();
+    let tags: Vec<_> = game.tags().iter().map(|t| (&t.name, &t.value)).collect();
+    writeln!(out, "{tags:?}\n{}", game.result()).unwrap();
+    match game.main_line() {
+        MainLine::Empty { comments } => {
+            for note in comments {
+                writeln!(out, "{note:?}").unwrap();
+            }
+        }
+        MainLine::Moves(line) => dump_line(&mut out, line).unwrap(),
+    }
+    writeln!(out, "end").unwrap();
+}
+
 fn dump(path: &Path) {
     let mut db = Database::open(path).unwrap();
     db.verify().unwrap();
@@ -71,20 +90,7 @@ fn dump(path: &Path) {
             Some(&game),
             "game {count} by number"
         );
-        let pos = game.start_position();
-        writeln!(out, "{}", pos.castling_rules() == CastlingRules::Chess960).unwrap();
-        writeln!(out, "{}", pos.written()).unwrap();
-        let tags: Vec<_> = game.tags().iter().map(|t| (&t.name, &t.value)).collect();
-        writeln!(out, "{tags:?}\n{}", game.result()).unwrap();
-        match game.main_line() {
-            MainLine::Empty { comments } => {
-                for note in comments {
-                    writeln!(out, "{note:?}").unwrap();
-                }
-            }
-            MainLine::Moves(line) => dump_line(&mut out, line).unwrap(),
-        }
-        writeln!(out, "end").unwrap();
+        emit(&game, &mut out);
     }
     out.flush().unwrap();
     assert_eq!(count, db.game_count());
@@ -355,6 +361,8 @@ fn main() {
     }
     let path = Path::new(&args[2]);
     match command {
+        "edit" => return edit::run(&args[2..]),
+        "navigate" => return edit::navigate(&args[2]),
         "questions" => return questions::ask(&args[2..]),
         "import" => {
             let report = zobrist_store::import_pgn(Path::new(&args[3]), path, |_| Ok(())).unwrap();

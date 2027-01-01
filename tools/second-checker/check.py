@@ -658,6 +658,7 @@ def damage_tests(root, env):
 
 
 def generated_checks(run, seeds, totals, pool):
+    import surface
     import generated
     import questions
     import sizes
@@ -675,11 +676,13 @@ def generated_checks(run, seeds, totals, pool):
         return trial
 
     trials = [pool.submit(part, test) for test in (sizes.counts, sizes.lengths, sizes.segments, sizes.rewrites)]
+    extras = pool.submit(surface.run, run)
     for seed in seeds:
         print(f"generated checks --seed {seed}", flush=True)
         for test in (generated.trees, questions.questions):
             trials.append(pool.submit(part, test, seed))
     require(len(trials) == 4 + 2 * len(seeds) and seeds, "missing generated checks")
+    totals.append(extras.result())
     for result in trials:
         totals.append(result.result())
 

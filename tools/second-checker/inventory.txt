@@ -12,28 +12,30 @@
 -error variant core::editor::AnnotationError NoMove InvalidComment
 -error enum core::editor EditVariationError
 -error variant core::editor::EditVariationError NoVariation TooDeep
--unused enum core::editor EditableTag
--unused variant core::editor::EditableTag Event Site Date Round White Black
+editing enum core::editor EditableTag
+editing variant core::editor::EditableTag Event Site Date Round White Black
 -error enum core::editor InsertGameError
 -error variant core::editor::InsertGameError NeverMeets NullMove TooDeep
--unused enum core::editor MoveSymbol
--unused variant core::editor::MoveSymbol Good Mistake Brilliant Blunder Interesting Dubious
--unused method core::editor::MoveSymbol from_glyph
+editing enum core::editor MoveSymbol
+editing variant core::editor::MoveSymbol Good Mistake Brilliant Blunder Interesting Dubious
+editing method core::editor::MoveSymbol from_glyph
 -error enum core::editor PlayError
 -error variant core::editor::PlayError IllegalMove TooDeep
--unused enum core::editor PositionSymbol
--unused variant core::editor::PositionSymbol Equal Unclear WhiteSlight BlackSlight WhiteClear BlackClear WhiteDecisive BlackDecisive
--unused method core::editor::PositionSymbol from_glyph
+editing enum core::editor PositionSymbol
+editing variant core::editor::PositionSymbol Equal Unclear WhiteSlight BlackSlight WhiteClear BlackClear WhiteDecisive BlackDecisive
+editing method core::editor::PositionSymbol from_glyph
 -error enum core::editor TagError
 -error variant core::editor::TagError LineBreak InvalidDate UnwritableValue RepeatedFirstTag
--unused fn core::editor board_target split_comments
--unused struct core::editor GameEditor
--unused method core::editor::GameEditor new counting_from edit_revision can_undo can_redo undo forget_last_change redo in_variation has_next_move game into_game position place moves_to_place branch_off ending opening walk back forward go_to play add_variation follow_line insert_game add_notes cite_game set_start_position comment set_comment set_move_comment_at set_comment_before_at edit_move_comment set_move_times_at mark_novelty mark_mistake take_back_mistakes in_one_step record_evaluations set_shapes set_tag set_result set_move_symbol set_move_symbol_at set_position_symbol set_position_symbol_at promote promote_at delete_variation delete_variation_at delete_rest delete_rest_at
--error struct core::editor NoSuchPlace
--unused struct core::editor Place
--unused structfield core::editor::Place 0
--unused struct core::editor PlacedStep
--unused method core::editor::PlacedStep step place variations
+editing fn core::editor board_target
+-unused fn core::editor split_comments
+editing struct core::editor GameEditor
+editing method core::editor::GameEditor new counting_from edit_revision can_undo can_redo undo forget_last_change redo in_variation has_next_move game into_game position place moves_to_place branch_off walk back forward go_to play add_variation follow_line insert_game add_notes cite_game set_start_position comment set_comment set_move_comment_at set_comment_before_at edit_move_comment set_move_times_at mark_novelty mark_mistake take_back_mistakes in_one_step record_evaluations set_shapes set_tag set_result set_move_symbol set_move_symbol_at set_position_symbol set_position_symbol_at promote promote_at delete_variation delete_variation_at delete_rest delete_rest_at
+-unused method core::editor::GameEditor ending opening
+editing struct core::editor NoSuchPlace
+editing struct core::editor Place
+editing structfield core::editor::Place 0
+editing struct core::editor PlacedStep
+editing method core::editor::PlacedStep step place variations
 -unused enum core::ending Ending
 -unused variant core::ending::Ending Checkmate Checkmate.field.winner Stalemate InsufficientMaterial Repetition FiftyMoves
 -unused method core::ending::Ending after outcome
@@ -49,7 +51,8 @@ games variant core::game::Outcome WhiteWin BlackWin Draw Unknown
 -unused method core::game::Outcome as_str
 -error enum core::game VariationError
 -error variant core::game::VariationError NoMove TooDeep
--unused fn core::game move_number pgn_year played_on
+editing fn core::game move_number
+-unused fn core::game pgn_year played_on
 games struct core::game AnnotationSymbol
 games structfield core::game::AnnotationSymbol 0
 -indirect associatedconstant core::game::AnnotationSymbol NOVELTY
@@ -57,7 +60,8 @@ games struct core::game Counts
 games structfield core::game::Counts main_line_moves variations comments
 games struct core::game Game
 games method core::game::Game tags tag start_position main_line result counts
--unused method core::game::Game citation steps
+editing method core::game::Game citation
+-unused method core::game::Game steps
 -unused struct core::game GameBuilder
 -unused method core::game::GameBuilder new size position play play_uci annotate comment movetext_comment begin_variation end_variation finish
 games struct core::game Line
@@ -65,9 +69,9 @@ games method core::game::Line nodes
 -error struct core::game NoMove NoSuchOutcome
 games struct core::game Node
 games method core::game::Node played annotation_symbols comments_before comments_after variations
--unused struct core::game Step
--unused method core::game::Step node position_before position_after notation variations
--unused struct core::game Steps
+editing struct core::game Step
+editing method core::game::Step node position_before position_after notation variations
+editing struct core::game Steps
 games struct core::game Tag
 games structfield core::game::Tag name value
 -unused fn core::openings opening_at
@@ -132,16 +136,19 @@ games method core::rules::ChessPosition castling_rules written
 games struct core::rules WrittenPosition
 -indirect structfield core::rules::WrittenPosition board turn castling_rooks en_passant halfmoves fullmoves
 -unused method core::rules::WrittenPosition start castling_rules check
--unused enum core::shapes Color
--unused variant core::shapes::Color Green Red Yellow Blue
+editing enum core::shapes Color
+-unused variant core::shapes::Color Green Red
+editing variant core::shapes::Color Yellow Blue
 -unused fn core::shapes join split
--unused struct core::shapes Arrow
--unused structfield core::shapes::Arrow color
--unused method core::shapes::Arrow new start end
--unused struct core::shapes ColoredSquare
--unused structfield core::shapes::ColoredSquare color square
--unused struct core::shapes Shapes
--unused method core::shapes::Shapes squares arrows add_square add_arrow
+editing struct core::shapes Arrow
+editing structfield core::shapes::Arrow color
+editing method core::shapes::Arrow new
+-unused method core::shapes::Arrow start end
+editing struct core::shapes ColoredSquare
+editing structfield core::shapes::ColoredSquare color square
+editing struct core::shapes Shapes
+-unused method core::shapes::Shapes squares arrows
+editing method core::shapes::Shapes add_square add_arrow
 sizes constant store FORMAT_VERSION
 questions enum store AnnotationKind
 questions variant store::AnnotationKind Comment Variation Shape Novelty
@@ -274,7 +281,8 @@ games pgn moves pawn piece capture check mate en-passant castle-short castle-lon
 -unused pgn moves disambiguate-file disambiguate-rank disambiguate-both capture-promotion no-move-numbers zeros-castling coordinate suffixes
 games pgn result white black draw unknown
 trees pgn annotation variation siblings nested before after opening trailing numeric-nag repeated-nag shape
--unused pgn annotation semicolon empty-variation empty-comment symbol-suffix arrows squares clock elapsed fractional-time evaluation mate-reading unknown-command marker literal
+-unused pgn annotation semicolon empty-variation empty-comment symbol-suffix unknown-command literal
+editing pgn annotation arrows squares clock elapsed fractional-time evaluation mate-reading marker
 sizes pgn limits game-bytes plies depth tag-length comment-length
 -unused pgn limits single-game-plies
 -error pgn recovery stray-text malformed-tag damaged-comment bad-move ambiguous orphan-variation invalid-fen over-limit
