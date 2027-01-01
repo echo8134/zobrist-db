@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::io::{Seek, SeekFrom, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::ops::{Range, RangeInclusive};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +22,8 @@ use zobrist_store::{
     SideMaterial, append_database_game, replace_database_game,
 };
 
+#[path = "shared/indexes.rs"]
+mod indexes;
 #[path = "shared/lists.rs"]
 mod lists;
 #[path = "shared/positions.rs"]
@@ -31,6 +33,7 @@ mod random;
 #[path = "shared/rows.rs"]
 mod rows;
 
+use indexes::{indexes, without_index};
 use lists::{list, matching, names, on_page};
 use positions::{Collections, Occurrence, count_moves, occurrences};
 use random::Random;
@@ -71,39 +74,9 @@ fn grow(path: &Path, games: &[Game], first: usize) -> Result<()> {
     Ok(())
 }
 
-/// Where the newest state of a collection says that its indexes lie.
-fn indexes(bytes: &[u8]) -> Vec<Range<usize>> {
-    let number = |start| usize::from_le_bytes(array::from_fn(|index| bytes[start + index]));
-    let state = number(12);
-    let counts = number(state + 44).to_le_bytes();
-    let [segments, indexes] = [0, 4].map(|start| {
-        let count = array::from_fn(|index| counts[start + index]);
-        u32::from_le_bytes(count) as usize
-    });
-    let entries = state + 68 + 68 * segments;
-    let entries = (0..indexes).map(|index| entries + 16 * index);
-    let places = entries.map(|entry| (number(entry), number(entry + 8)));
-    places
-        .map(|(start, length)| start..start + length)
-        .collect()
-}
-
 fn write_at(mut file: &fs::File, bytes: &[u8], place: usize) -> io::Result<()> {
     file.seek(SeekFrom::Start(place as u64))?;
     file.write_all(bytes)
-}
-
-/// Opens a copy of a collection whose indexes are damaged, so that every search reads its games.
-fn without_index(path: &Path) -> Result<Database> {
-    let mut bytes = fs::read(path)?;
-    let indexes = indexes(&bytes);
-    assert_ne!(indexes, []);
-    for index in indexes {
-        bytes[index.end - 1] ^= 1;
-    }
-    let copy = path.with_extension("without-index");
-    fs::write(&copy, bytes)?;
-    Ok(Database::open(&copy)?)
 }
 
 fn tag(name: &str, value: &str) -> Tag {

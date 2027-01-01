@@ -17,11 +17,14 @@ use zobrist_store::{
     PgnGameRow, PositionComparison, PositionQuery, append_database_game, import_pgn,
 };
 
+#[path = "shared/indexes.rs"]
+mod indexes;
 #[path = "shared/positions.rs"]
 mod positions;
 #[path = "shared/rows.rs"]
 mod rows;
 
+use indexes::{indexes, without_index};
 use positions::Collections;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -135,25 +138,6 @@ fn store(path: &Path, games: &[Game]) -> Result<()> {
         append_database_game(path, game)?;
     }
     Ok(())
-}
-
-/// Where the newest state of a collection says that its first index lies.
-fn index(bytes: &[u8]) -> std::ops::Range<usize> {
-    let number = |start| usize::from_le_bytes(array::from_fn(|index| bytes[start + index]));
-    let state = number(12);
-    let segments = number(state + 44) & 0xffff_ffff;
-    let entry = state + 68 + 68 * segments;
-    number(entry)..number(entry) + number(entry + 8)
-}
-
-/// Opens a copy of a collection whose index is damaged, so that every search reads its games.
-fn without_index(path: &Path) -> Result<Database> {
-    let mut bytes = fs::read(path)?;
-    let index = index(&bytes);
-    bytes[index.end - 1] ^= 1;
-    let copy = path.with_extension("without-index");
-    fs::write(&copy, bytes)?;
-    Ok(Database::open(&copy)?)
 }
 
 fn page(number: usize) -> NonZeroUsize {
@@ -687,7 +671,7 @@ fn damage_and_stopped_searches_never_change_an_order() {
     assert_eq!(answers(&database), expected);
 
     let mut bytes = fs::read(&path).unwrap();
-    for offset in index(&bytes).step_by(31) {
+    for offset in indexes(&bytes)[0].clone().step_by(31) {
         bytes[offset] ^= 1;
         fs::write(&path, &bytes).unwrap();
         let database = Database::open(&path).unwrap();
