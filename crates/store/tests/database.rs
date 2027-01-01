@@ -647,12 +647,12 @@ fn an_append_that_was_interrupted_anywhere_leaves_the_earlier_games() {
 
 /// Leaves the newest place that the header names half-written, as a crash can. These are the bytes
 /// of the file before its last save.
-fn tear(path: &Path, before: &[u8]) {
-    let mut bytes = fs::read(path).unwrap();
+fn tear(path: &Path, before: &[u8]) -> io::Result<()> {
+    let mut bytes = fs::read(path)?;
     let whole = bytes.clone();
     bytes[12..20].copy_from_slice(&before[12..20]);
     assert!(bytes != whole && bytes[12..28] != before[12..28]);
-    fs::write(path, bytes).unwrap();
+    fs::write(path, bytes)
 }
 
 #[test]
@@ -694,21 +694,20 @@ fn a_header_that_was_written_in_part_leads_to_the_newest_games() {
 fn whatever_is_saved_after_a_torn_header_keeps_every_game() {
     let directory = Directory::new("torn-saves").unwrap();
     let path = directory.0.join("games");
-    let small = |path: &Path| -> Result<Vec<Game>, Box<dyn Error>> {
-        let games: Vec<_> = (0..3).map(|number| small_game(number).unwrap()).collect();
-        store(path, &games)?;
-        Ok(games)
-    };
-    // A replaced game gets a new file in the first collection, and stays in the file of the other.
-    let collections: [&dyn Fn(&Path) -> Result<Vec<Game>, Box<dyn Error>>; 2] =
-        [&small, &|path| store_large(path, 150)];
-    for (collection, in_place) in collections.into_iter().zip([false, true]) {
+    // A replaced game stays in the file of a large collection, and brings a small one a new file.
+    for in_place in [false, true] {
         fs::remove_file(&path).ok();
-        let mut games = collection(&path).unwrap();
+        let mut games = if in_place {
+            store_large(&path, 150).unwrap()
+        } else {
+            let games = [0, 1, 2].map(|number| small_game(number).unwrap());
+            store(&path, &games).unwrap();
+            games.to_vec()
+        };
         let save = |number: usize| {
             let before = fs::read(&path).unwrap();
             append_database_game(&path, &small_game(number).unwrap()).unwrap();
-            tear(&path, &before);
+            tear(&path, &before).unwrap();
             small_game(number).unwrap()
         };
         let is_whole = || {
@@ -728,7 +727,7 @@ fn whatever_is_saved_after_a_torn_header_keeps_every_game() {
         games.push(save(501));
         let copy = directory.0.join(format!("copy {in_place}"));
         back_up_database(&path, &copy, &PendingWrite::default()).unwrap();
-        assert!(read(&copy).unwrap() == games);
+        assert_eq!(read(&copy).unwrap(), games);
         let other = small_game(777).unwrap();
         let file = first.file_identity().unwrap();
         let place = games.len() - 2;
@@ -788,23 +787,29 @@ fn a_changed_byte_after_games_were_added_never_changes_a_game() {
     let path = directory.0.join("games");
     let games: Vec<_> = (0..10).map(|number| small_game(number).unwrap()).collect();
     store(&path, &games[..2]).unwrap();
-    for game in &games[2..] {
+    for game in &games[2..9] {
         append_database_game(&path, game).unwrap();
     }
+    let before = fs::read(&path).unwrap();
+    append_database_game(&path, &games[9]).unwrap();
     let bytes = fs::read(&path).unwrap();
-    let mut changed = bytes.clone();
-    let mut refused = 0;
-    for offset in 0..bytes.len() {
-        changed[offset] ^= 1;
-        fs::write(&path, &changed).unwrap();
-        // Only bytes that a later append has superseded may change unnoticed.
-        match read(&path) {
-            Ok(found) => assert!(found == games, "changed byte {offset}"),
-            Err(_) => refused += 1,
+    tear(&path, &before).unwrap();
+    for sound in [fs::read(&path).unwrap(), bytes.clone()] {
+        let mut changed = sound.clone();
+        let mut refused = 0;
+        for offset in 0..sound.len() {
+            changed[offset] ^= 1;
+            fs::write(&path, &changed).unwrap();
+            // Only bytes that a later append has superseded may change unnoticed.
+            match read(&path) {
+                Ok(found) => assert!(found == games, "changed byte {offset}"),
+                Err(_) => refused += 1,
+            }
+            changed[offset] ^= 1;
         }
-        changed[offset] ^= 1;
+        assert!(refused > 400, "{refused} changes were refused");
     }
-    assert!(refused > 400, "{refused} changes were refused");
+    let mut changed = bytes.clone();
     // An impossible number of tag values, with a checksum that fits.
     let state = number(&bytes, 12);
     changed[state + 36..state + 44].copy_from_slice(&u64::MAX.to_le_bytes());
