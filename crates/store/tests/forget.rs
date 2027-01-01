@@ -210,6 +210,24 @@ fn a_text_stays_while_another_game_uses_it() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn an_added_game_removes_what_a_stopped_save_left() -> Result<()> {
+    let directory = Directory::new("stopped")?;
+    let path = directory.0.join("games");
+    collection(&path, 3, 0, 1)?;
+    let left = directory.0.join(".zobrist-1-0");
+    fs::create_dir(&left)?;
+    fs::write(left.join("lock"), "")?;
+    fs::copy(&path, left.join("games"))?;
+    let opened = Database::open(&path)?;
+    append_database_game(&path, &game(&PLAIN_TAGS, PLAIN_NOTES)?)?;
+    // The game went into the same file, so this save had no folder of its own.
+    let grown = Database::open(&path)?;
+    assert_eq!(grown.file_identity()?, opened.file_identity()?);
+    assert!(!left.exists());
+    Ok(())
+}
+
 /// Text that hardly gets shorter when it is packed.
 fn noise(length: usize) -> String {
     let mut state = 1_u64;

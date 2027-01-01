@@ -246,6 +246,8 @@ impl Addition {
             }
         };
         let Some(unused) = unused else {
+            // A save that writes a new file does this when it makes its own folder.
+            StagingDirectory::sweep(path);
             let end = earlier.place.end();
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
@@ -454,7 +456,7 @@ fn verify_growth(
     if read != added || dictionary.values() as u64 != written.state.values {
         return Err(unexpected("The new game did not read back unchanged."));
     }
-    Ok(())
+    unused.verify(written)
 }
 
 /// Whether the copy of a segment holds the same blocks. Those with an unused text have to hold zeros
@@ -1224,6 +1226,42 @@ mod tests {
         let games = database.games().map_err(io::Error::other)?;
         let games: Result<Vec<_>, _> = games.collect();
         assert_eq!(games.map_err(io::Error::other)?, [game("theirs")]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_text_that_a_game_uses_cannot_be_cleared() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("used.zobrist"))?;
+        let game = |name: &str, value: &str| {
+            let tag = Tag {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            };
+            GameBuilder::new(vec![tag], ChessPosition::default()).finish(Outcome::Unknown)
+        };
+        let task = PendingWrite::default();
+        for (number, (name, value)) in [("White", "Beta"), ("Coach", "Alpha")].iter().enumerate() {
+            let path = root.0.join(format!("games-{number}"));
+            let mut writer = DatabaseWriter::create(&path)?;
+            writer.push(&game("White", "Alpha"))?;
+            writer.push(&game(name, value))?;
+            writer.finish()?;
+            let database = Database::open(&path).map_err(io::Error::other)?;
+            // What would be unused without the second game, which stays.
+            let second = NonZeroU64::new(2).unwrap();
+            let without = Exchange::new(&database, second, &game("White", "Alpha"))?;
+            let mistaken = Unused::of(&database, without.as_ref().map(|(exchange, _)| exchange))?;
+            for (unused, sound) in [(Unused::default(), true), (mistaken, false)] {
+                let file = File::options()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(root.0.join(format!("copy-{number}-{sound}")))?;
+                let copy = Growth::back_up(&database, &unused, file, &task)?;
+                let verified = verify_growth(&database, &copy, None, &unused, 0, |_| false);
+                assert_eq!(verified.is_ok(), sound);
+            }
+        }
         Ok(())
     }
 

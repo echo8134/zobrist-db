@@ -71,13 +71,14 @@ pub fn upgrade_database(path: &Path, task: &PendingWrite) -> io::Result<()> {
     let path = std::path::absolute(path)?;
     let (replacement, file) = Replacement::of(&path, open_to_replace(&path)?, task)?;
     let source = Source::new(replacement.source.try_clone()?);
+    let mut unused = Unused::default();
     let (growth, count) = match version(&source).map_err(io::Error::other)? {
         VERSION => return Ok(()),
         version @ 2.. => {
             let earlier = without_index(version, source).map_err(io::Error::other)?;
             let saves = earlier.all_saves(version)?;
             // What was replaced before the upgrade is gone after it.
-            let unused = Unused::of(&earlier, None)?;
+            unused = Unused::of(&earlier, None)?;
             let growth = if version >= 4 {
                 Growth::rewrite(&earlier, &saves, None, &unused, file, task)?
             } else {
@@ -89,6 +90,7 @@ pub fn upgrade_database(path: &Path, task: &PendingWrite) -> io::Result<()> {
         _ => copy_parts(parts(&source).map_err(io::Error::other)?, file)?,
     };
     let written = growth.finish(&path, task)?;
+    unused.verify(&written)?;
     written.replay(task)?;
     if written.game_count() != count {
         return Err(damaged());
