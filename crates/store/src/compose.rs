@@ -288,7 +288,7 @@ impl Addition {
     /// file does.
     fn finish_without_games(self, task: &PendingWrite) -> io::Result<()> {
         if self.replacement.is_none() {
-            return Ok(());
+            return check_place(&self.earlier, &self.path);
         }
         let sync_error = self.finish(task, 0, |_| false, |_| Ok(()))?;
         sync_error.map_or(Ok(()), Err)
@@ -323,10 +323,7 @@ impl Addition {
         remember(&mut written)?;
         self.unpublished.0 = None;
         written.publish()?;
-        // Another program can have put another file there, which does not have the new games.
-        if written.file_identity()? != file_identity(&File::open(&self.path)?)? {
-            return Err(changed_collection());
-        }
+        check_place(&written, &self.path)?;
         Ok(written.source.file.sync_data().err())
     }
 }
@@ -971,6 +968,14 @@ fn replace_alone(path: &Path) -> io::Result<File> {
         })
 }
 
+/// Another program can have put another file at the path, which does not have these games.
+fn check_place(collection: &Database, path: &Path) -> io::Result<()> {
+    if collection.file_identity()? != file_identity(&File::open(path)?)? {
+        return Err(changed_collection());
+    }
+    Ok(())
+}
+
 fn changed_collection() -> io::Error {
     io::Error::other("The database changed while the game was being saved. Please retry.")
 }
@@ -1252,6 +1257,21 @@ mod tests {
         let games = database.games().map_err(io::Error::other)?;
         let games: Result<Vec<_>, _> = games.collect();
         assert_eq!(games.map_err(io::Error::other)?, [game("theirs")]);
+        Ok(())
+    }
+
+    #[test]
+    fn games_in_a_file_that_has_lost_its_place_are_not_skipped() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("place.zobrist"))?;
+        let [path, other] = ["games", "other"].map(|name| root.0.join(name));
+        for path in [&path, &other] {
+            DatabaseWriter::create(path)?.finish()?;
+        }
+        let task = PendingWrite::default();
+        Addition::to(&path, None, &task)?.finish_without_games(&task)?;
+        let addition = Addition::to(&path, None, &task)?;
+        fs::rename(&other, &path)?;
+        assert!(addition.finish_without_games(&task).is_err());
         Ok(())
     }
 
