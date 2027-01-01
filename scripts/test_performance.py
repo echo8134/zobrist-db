@@ -33,6 +33,18 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing"):
             read_checks(self.path, 4)
 
+    def test_compare_answers_across_file_formats(self):
+        def checks(version, export, total):
+            self.path.write_text(f"export,{version},,4,{export * 64}\n"
+                                 + f"query,1,1,{total},{'a' * 64}\n" * 16)
+            return read_checks(self.path, 4)
+
+        earlier, later = checks(4, "a", 2), checks(5, "a", 2)
+        self.assertEqual((earlier["format_version"], later["format_version"]), (4, 5))
+        self.assertEqual(earlier["answers_sha256"], later["answers_sha256"])
+        for other in (checks(5, "b", 2), checks(5, "a", 3)):
+            self.assertNotEqual(earlier["answers_sha256"], other["answers_sha256"])
+
     def test_withhold_partial_results(self):
         for status in ("failed", "incomparable"):
             report = {"games": 4, "seed": 1, "status": status, "attempts": {
