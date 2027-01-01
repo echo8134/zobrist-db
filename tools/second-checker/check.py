@@ -713,8 +713,7 @@ def main():
     finally:
         counts = " ".join(f"{sum(getattr(t, k) for t in totals)} {k}" for k in
                           ("games", "positions", "searches", "faults"))
-        print(f"checker {checker} candidate {candidate} baseline {baseline}",
-              counts, "including 100000 empty games and 400 publication checks, decoder v6,", status)
+        print(f"checker {checker} candidate {candidate} baseline {baseline}", counts, status)
     return int(status == "failed")
 
 

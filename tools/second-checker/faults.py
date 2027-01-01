@@ -317,7 +317,10 @@ fn fill("""),
         written.source.file.sync_all()?;""",
          """written.source.file.sync_all()?;
         written.publish()?;"""),
-    54: ("samples", "compose", "Ok(self.parent.sync_all().err())", "Ok(None)"),
+    54: ("samples", "compose",
+         "publish_replacement(path, &self.staging, &prepared, &self.source, &self.original)?;",
+         """publish_replacement(path, &self.staging, &prepared, &self.source, &self.original)?;
+        if path.is_file() { return Ok(None); }"""),
     55: ("durability", "compose",
          """self.unpublished.0 = None;
         written.publish()?;""",
@@ -357,7 +360,10 @@ fn fill("""),
          "Self::with_saves(earlier.id(), &saves[1..], file)?",
          "Self::with_saves(DatabaseId::random()?, &saves[1..], file)?"),
     70: ("durability", "writer", "written.source.file.sync_all()?;", ""),
-    71: ("durability", "writer", "directory.sync_all()?;", ""),
+    71: ("durability", "writer",
+         "drop(self.staging);",
+         """drop(self.staging);
+        if self.target.is_file() { return Ok(prepared); }"""),
     72: ("durability", "compose", "Ok(written.source.file.sync_data().err())", "Ok(None)"),
     73: ("durability", "compose",
          "Ok(written.source.file.sync_data().err())",
