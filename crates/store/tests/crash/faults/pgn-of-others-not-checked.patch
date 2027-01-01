@@ -1,0 +1,24 @@
+A PGN save does not look whether another program has saved in the meantime.
+Noticed by: several_pgn
+
+diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
+--- a/crates/store/src/pgn_file.rs
++++ b/crates/store/src/pgn_file.rs
+@@ -911,7 +911,7 @@ impl Staged {
+         let replaces = self.replaces.take();
+         let check = |destination: &Path, file: Option<&mut File>| {
+             let version = file.map(|file| content_version(destination, file));
+-            Ok(version.transpose()? == replaces)
++            Ok(version.transpose()? == replaces || true)
+         };
+         let changed = || io::Error::other("The file changed while it was being saved. Try again.");
+         self.publish_if(check, changed)
+@@ -972,7 +972,7 @@ impl Staged {
+ #[cfg(unix)]
+ fn is_alone(old: &File, original: &fs::Metadata, destination: &Path) -> bool {
+     use std::os::unix::fs::MetadataExt as _;
+-    match old.try_lock() {
++    match Ok::<(), fs::TryLockError>(()) {
+         // Another save can have replaced the file before it was locked here.
+         Ok(()) => fs::metadata(destination)
+             .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino())),

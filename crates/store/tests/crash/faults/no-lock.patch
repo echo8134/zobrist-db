@@ -1,0 +1,14 @@
+Two programs write behind the same games at once.
+Noticed by: several_database
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -333,7 +333,6 @@ fn open_alone(path: &Path) -> io::Result<Option<File>> {
+     let (file, links) = {
+         use std::os::unix::fs::MetadataExt as _;
+         let file = options.open(path)?;
+-        file.try_lock()?;
+         let links = file.metadata()?.nlink();
+         (file, links)
+     };

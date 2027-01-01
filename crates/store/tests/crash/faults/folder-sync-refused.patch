@@ -1,0 +1,15 @@
+A PGN save or export fails in a folder that cannot be synced, such as some network folders.
+Noticed by: unsynced_folder_all
+
+diff --git a/crates/store/src/lib.rs b/crates/store/src/lib.rs
+--- a/crates/store/src/lib.rs
++++ b/crates/store/src/lib.rs
+@@ -743,7 +743,7 @@ fn sync_directory(path: &Path) -> io::Result<()> {
+         Err(error)
+             if matches!(
+                 error.kind(),
+-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
++                io::ErrorKind::Unsupported
+             ) =>
+         {
+             Ok(())

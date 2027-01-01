@@ -1,0 +1,16 @@
+A backup is reported before its name is synced.
+Noticed by: backup_small copy_index
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -1048,8 +1048,7 @@ fn copy_verified(
+     let parent = crate::open_directory(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+     task.begin_publication()?;
+     publish_new(&staging.file(&target)?, &target)?;
+-    drop(staging);
+-    parent.sync_all()?;
++    drop((staging, parent));
+     Ok(games)
+ }
+ 

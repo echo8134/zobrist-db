@@ -1,0 +1,15 @@
+A new file takes the place of the old one, and the folder is never synced.
+Noticed by: replace_small upgrade_1
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -175,7 +175,7 @@ impl Replacement {
+         remember(&mut written)?;
+         drop(written);
+         publish_replacement(path, &self.staging, &prepared, &self.source, &self.original)?;
+-        Ok(self.parent.sync_all().err())
++        Ok(None)
+     }
+ }
+ 

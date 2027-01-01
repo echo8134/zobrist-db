@@ -1,0 +1,15 @@
+A damaged list of the parts of a file is read as if it were sound.
+Noticed by: changed_byte_small
+
+diff --git a/crates/store/src/storage.rs b/crates/store/src/storage.rs
+--- a/crates/store/src/storage.rs
++++ b/crates/store/src/storage.rs
+@@ -160,7 +160,7 @@ impl Place {
+         }
+         let mut bytes = vec![0; length];
+         source.read(&mut bytes, self.offset)?;
+-        if crc32fast::hash(&bytes) != self.checksum || length < STATE_START {
++        if length < STATE_START {
+             return Err(OpenError::Damaged);
+         }
+         Ok(bytes)

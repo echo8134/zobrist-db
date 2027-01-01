@@ -1,0 +1,15 @@
+A save in the same file is reported before its header is synced.
+Noticed by: append_small batch_small
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -307,7 +307,7 @@ impl Addition {
+         if written.file_identity()? != file_identity(&File::open(&self.path)?)? {
+             return Err(changed_collection());
+         }
+-        Ok(written.source.file.sync_data().err())
++        Ok(None)
+     }
+ }
+ 
