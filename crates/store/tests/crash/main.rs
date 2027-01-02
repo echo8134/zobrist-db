@@ -278,15 +278,17 @@ fn fault(problem: impl Display) -> Box<dyn Error> {
 }
 const FAULT: &str = "FAULT:";
 
-/// Fails if somebody else has ended this program, as the system does when memory runs out. Nobody can
-/// tell what it would have done. Other signals, such as that of an abort, are its own doing.
-fn not_killed(status: ExitStatus) -> Result<()> {
+/// Why a program that should have gone on has ended. Nobody can tell what it would have done if
+/// somebody else has ended it, as the system does when memory runs out, or if `strace` itself has
+/// failed. Everything else is its own doing, also the signal of an abort.
+fn gave_up(status: ExitStatus) -> Box<dyn Error> {
     /// SIGHUP, SIGINT, SIGKILL and SIGTERM on every system.
     const FROM_OUTSIDE: [i32; 4] = [1, 2, 9, 15];
-    if (status.signal()).is_some_and(|signal| FROM_OUTSIDE.contains(&signal)) {
-        return Err(format!("somebody else has ended the program with {status}").into());
+    let was_ended = (status.signal()).is_some_and(|signal| FROM_OUTSIDE.contains(&signal));
+    if was_ended || status.code() == Some(1) {
+        return format!("somebody else has ended the program with {status}").into();
     }
-    Ok(())
+    fault(format!("the program ended by itself with {status}"))
 }
 
 /// How many of each thing a test has tried.

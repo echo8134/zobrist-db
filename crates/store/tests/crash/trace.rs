@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufRead as _, BufReader};
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::disk::{Disk, Id, ROOT};
 use crate::plan::{DATABASE, LINK};
-use crate::{Result, not_killed};
+use crate::{Result, gave_up};
 
 /// The calls that change files, read them, lock them or say which file another call means. One that
 /// changes a file and is missing here shows when the disk of the model differs from the real folder in
@@ -62,14 +63,17 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
     let output = wrap(strace, command)
         .output()
         .map_err(|error| format!("These tests need strace: {error}"))?;
-    // `strace` ends with the signal that has ended the command.
-    if !refusals.iter().any(|refusal| refusal.error == KILLED) {
-        not_killed(output.status)?;
-    }
     if log.metadata()?.len() == 0 {
         return Err(format!("no log: {}", String::from_utf8_lossy(&output.stderr)).into());
     }
-    Ok(())
+    // `strace` ends as the command has ended.
+    let status = output.status;
+    let mut numbered = refusals.iter().filter(|refusal| refusal.number.is_some());
+    let as_wanted = match status.signal() {
+        Some(signal) => signal == 9 && numbered.any(|refusal| refusal.error == KILLED),
+        None => status.success() || numbered.any(|refusal| refusal.error != KILLED),
+    };
+    as_wanted.then_some(()).ok_or_else(|| gave_up(status))
 }
 
 /// A program that stands still after some of its calls.
@@ -131,21 +135,22 @@ impl<'a> Stopped<'a> {
         let start = Instant::now();
         loop {
             let ended = self.strace.try_wait()?;
-            if let Some(status) = ended {
-                not_killed(status)?;
-            }
             let log = fs::read_to_string(self.log)?;
+            if let Some(status) = ended {
+                // Without a line `strace` has not even started the program.
+                if log.is_empty() {
+                    return Err("no log, strace did not start".into());
+                }
+                if !status.success() {
+                    return Err(gave_up(status));
+                }
+            }
             let stops = stops(&log);
             if stops.len() >= stop {
                 return Ok(true);
             }
             if ended.is_some() {
-                // Without a line `strace` has not even started the program.
-                return if log.is_empty() {
-                    Err("no log, strace did not start".into())
-                } else {
-                    Ok(false)
-                };
+                return Ok(false);
             }
             // Once for each stop: a second signal could take back the next stop before it begins.
             if let Some(thread) = stops.last()

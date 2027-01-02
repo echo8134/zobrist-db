@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
@@ -16,7 +17,7 @@ use zobrist_store::{
 use crate::crashes::{Verdict, read_file};
 use crate::plan::{self, Action, DATABASE, Files, PGN, Plan, Saved, game};
 use crate::{
-    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, is_full, not_killed,
+    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, gave_up, is_full,
     refuse_exchanges, report, saver, write_tree,
 };
 
@@ -97,11 +98,15 @@ impl Running {
 
     /// Fails if the program has given up, because then it has found something wrong.
     fn still_runs(&mut self) -> Result<()> {
-        let Some(status) = self.0.try_wait()? else {
-            return Ok(());
-        };
-        not_killed(status)?;
-        Err(fault(format!("the program ended by itself with {status}")))
+        // While Linux writes down the memory of a program after an abort, it still counts as running.
+        let state = fs::read_to_string(format!("/proc/{}/status", self.0.id())).unwrap_or_default();
+        if state.contains("CoreDumping:\t1") {
+            return Err(gave_up(self.0.wait()?));
+        }
+        match self.0.try_wait()? {
+            Some(status) => Err(gave_up(status)),
+            None => Ok(()),
+        }
     }
 
     /// Ends the program at once, whatever it does.
@@ -487,8 +492,7 @@ pub fn fill_disk(name: &str) -> Result<Counts> {
             fs::create_dir(&end)?;
             let script = "mount -t tmpfs -o size=\"$1\" none \"$2\" || exit 9
                 cp -a \"$3/.\" \"$2\" 2>/dev/null || exit 8
-                \"$5\" --exact saves --ignored >/dev/null 2>&1
-                case $? in 129|130|137|143) exit 6 ;; esac
+                \"$5\" --exact saves --ignored >/dev/null 2>&1 || exit $?
                 cp -a \"$2/.\" \"$4\" || exit 7";
             let output = Command::new("unshare")
                 .args(["-rm", "sh", "-c", script, "sh", &(pages * 4096).to_string()])
@@ -505,7 +509,9 @@ pub fn fill_disk(name: &str) -> Result<Counts> {
                     fs::remove_dir_all(&end)?;
                     continue;
                 }
-                Some(6) => return Err("somebody else has ended the program".into()),
+                // A shell adds 128 to the number of a signal.
+                Some(code @ 129..) => return Err(gave_up(ExitStatus::from_raw(code - 128))),
+                Some(101) => return Err(gave_up(ExitStatus::from_raw(101 << 8))),
                 code => {
                     let error = String::from_utf8_lossy(&output.stderr).into_owned();
                     return Err(format!("no small drive, {code:?}: {error}").into());

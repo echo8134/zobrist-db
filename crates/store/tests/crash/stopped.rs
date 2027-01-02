@@ -59,11 +59,8 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
         write_tree(&root, &start)?;
         fs::write(&report, "")?;
         let command = saver(&plan_name, &root, &report)?;
-        let Some(stopped) = Stopped::after(&log, &plan.unknown, &call.name, call.number, &command)?
-        else {
-            *counts.entry("missed-stops").or_default() += 1;
-            continue;
-        };
+        let stopped = Stopped::after(&log, &plan.unknown, &call.name, call.number, &command)?;
+        let stopped = stopped.ok_or_else(|| format!("no stop after {}", call.text))?;
         let saved = save_other(&path, &other);
         stopped.go_on()?;
         *counts.entry("stops").or_default() += 1;
