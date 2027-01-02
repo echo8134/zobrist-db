@@ -9,7 +9,7 @@ use crc32fast::Hasher;
 use crate::pgn_file::{
     Staged, content_version, list_changed, open, resolve_file, stage_without_game,
 };
-use crate::{PendingWrite, PgnWriteConflict, StagingDirectory, read_bytes};
+use crate::{Locked, PendingWrite, PgnWriteConflict, StagingDirectory, read_bytes};
 
 const MAGIC: &[u8; 8] = b"ZPGNHST\x01";
 const HEADER_BYTES: u64 = 28;
@@ -44,7 +44,7 @@ pub struct PgnStateDetails {
 
 struct StateFolder {
     path: PathBuf,
-    _owner_lock: File,
+    _owner_lock: Locked,
 }
 
 struct HistoryFailure {
@@ -177,7 +177,7 @@ impl StateFolder {
             {
                 return Err(unreadable_owner(ErrorKind::InvalidData.into()));
             }
-            let mut identity = File::open(&owner_path).map_err(unreadable_owner)?;
+            let mut identity = Locked(File::open(&owner_path).map_err(unreadable_owner)?);
             loop {
                 match identity.try_lock() {
                     Ok(()) => break,
@@ -192,7 +192,7 @@ impl StateFolder {
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             let mut stored_owner = Vec::new();
-            (&mut identity)
+            (&mut *identity)
                 .take(owner.len() as u64 + 1)
                 .read_to_end(&mut stored_owner)
                 .map_err(unreadable_owner)?;
