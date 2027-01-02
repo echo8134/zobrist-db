@@ -3618,7 +3618,7 @@ fn an_edited_game_with_more_than_fifty_thousand_plies_reads_back_whole() {
     );
     let path = directory.0.join("analysis");
     store(&path, std::slice::from_ref(&game)).unwrap();
-    assert!(read(&path).unwrap() == [game]);
+    assert_eq!(read(&path).unwrap(), [game]);
 }
 
 #[test]
@@ -3640,7 +3640,7 @@ fn an_edited_game_beyond_the_pgn_memory_limit_cannot_be_written() {
     let mut text = Vec::new();
     let error = pgn::write_game(&game, &mut text).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(text.is_empty());
+    assert_eq!(text.len(), 0);
     assert!(pgn::write_game_partly(&game, io::sink()).is_err());
 }
 
