@@ -17,6 +17,7 @@ use zobrist_store::{
     upgrade_database,
 };
 
+use crate::trace::Refusal;
 use crate::{Directory, Random, Result, Tree, read_tree, write_tree};
 
 pub const DATABASE: &str = "games.zobrist";
@@ -29,6 +30,8 @@ pub const SAME_KEY: [&str; 2] = ["587fd3befe5c6ffa.pgn", "e2f3679cc5968d27.pgn"]
 pub const LINK: &str = "link.zobrist";
 /// Where the history of PGN files lies.
 pub const DATA: &str = "data";
+/// The same for another program.
+pub const OTHER_DATA: &str = "other-data";
 
 /// What a file of the player has to hold.
 #[derive(Clone, PartialEq)]
@@ -79,6 +82,8 @@ pub enum Action {
     /// Gives a file a second name.
     Link(&'static str, &'static str),
     PgnAdd(&'static str, Game),
+    /// By a program that has its history in another folder, or none.
+    PgnAddBy(Option<&'static str>, &'static str, Game),
     PgnAddMany(&'static str, Vec<Game>),
     PgnBatch(&'static str, Vec<Game>),
     PgnReplace(&'static str, usize, Game),
@@ -148,7 +153,7 @@ impl Action {
             Ok(())
         };
         match self {
-            Self::Append(name, game) | Self::PgnAdd(name, game) => {
+            Self::Append(name, game) | Self::PgnAdd(name, game) | Self::PgnAddBy(_, name, game) => {
                 change(name, &|games| games.push(game.clone()))?;
             }
             // A database does not take a game twice.
@@ -310,6 +315,11 @@ impl Action {
                     .1
                     .into());
             }
+            Self::PgnAddBy(data, name, game) => {
+                let data = data.map(|data| root.join(data));
+                let history = data.as_deref().map(|root| PgnHistory { root, ..history });
+                return Ok(add_pgn_game(&root.join(name), game, history)?.1.into());
+            }
             Self::PgnAddMany(name, games) => {
                 let supply =
                     |add: &mut dyn FnMut(&Game) -> io::Result<()>| games.iter().try_for_each(add);
@@ -419,17 +429,44 @@ pub fn check_history(root: &Path, name: &str, content: &Content) -> Result<()> {
         if wanted.is_empty() {
             break;
         }
-        let stamp = prepare_pgn_restore(&path, &data, state.number)?;
-        restore_pgn_state(&path, history, state.number, &stamp)?;
-        let found = read_pgn(&fs::read(&path)?)?;
+        let found = read_state(root, name, history, state.number, &tree)?;
         wanted.retain(|wanted| **wanted != found);
-        // This change has added a state as well, and only the last 20 stay.
-        write_tree(root, &tree)?;
     }
     if wanted.is_empty() {
         return Ok(());
     }
     Err(format!("the {} earlier states lack a version", states.len()).into())
+}
+
+/// All earlier states of a PGN file in the history of this folder. The folder is written once more.
+pub fn earlier_states(root: &Path, name: &str, data: &str) -> Result<Vec<Vec<Game>>> {
+    let data = root.join(data);
+    let history = PgnHistory {
+        root: &data,
+        captured_at: 1_798_800_000,
+    };
+    let tree = read_tree(root)?;
+    let states = pgn_states(&root.join(name), &data)?;
+    let states = states.iter().map(|state| state.number);
+    states
+        .map(|number| read_state(root, name, history, number, &tree))
+        .collect()
+}
+
+fn read_state(
+    root: &Path,
+    name: &str,
+    history: PgnHistory<'_>,
+    number: u64,
+    tree: &Tree,
+) -> Result<Vec<Game>> {
+    let path = root.join(name);
+    let stamp = prepare_pgn_restore(&path, history.root, number)?;
+    restore_pgn_state(&path, history, number, &stamp)?;
+    let found = read_pgn(&fs::read(&path)?)?;
+    // This change has added a state as well, and only the last 20 stay.
+    write_tree(root, tree)?;
+    Ok(found)
 }
 
 /// Every game differs from every other one, also from other versions of itself.
@@ -468,7 +505,7 @@ pub struct Plan {
     /// What the player saves if the only step has failed and changed nothing.
     pub instead: Option<Action>,
     /// Calls that this drive does not know, and the error that it returns.
-    pub unknown: Option<(&'static str, &'static str)>,
+    pub unknown: Vec<Refusal>,
 }
 
 impl Plan {
@@ -478,6 +515,9 @@ impl Plan {
         if operation == "interrupted" || operation == "following" {
             return Self::of_two(size, operation == "following");
         }
+        if operation == "pgn-one" || operation == "pgn-other" {
+            return Self::of_one(operation == "pgn-one", size);
+        }
         let games = |count: u64, noise| -> Result<Vec<Game>> {
             (0..count).map(|number| game(number, 0, noise)).collect()
         };
@@ -485,6 +525,8 @@ impl Plan {
         // a game, and then a part of 64 MiB that holds the game decides whether the file grows.
         let many = match size {
             "index" => games(200, 0)?,
+            // A damaged first block can hide later games without hiding the tag dictionary.
+            "unindexed" => games(1, 20_000)?,
             "large" => games(40, 300_000)?,
             _ => games(6, 0)?,
         };
@@ -496,7 +538,13 @@ impl Plan {
         };
         let new = |number| game(1000 + u64::from(number), 1, noise(number));
         let some = vec![new(0)?, new(1)?, new(2)?];
-        let (mut instead, mut unknown) = (None, None);
+        let mut instead = None;
+        let mut unknown = Vec::new();
+        let refuse = |call: &str, error| Refusal {
+            call: call.to_owned(),
+            number: None,
+            error,
+        };
         let mut prepare = vec![Action::Create(DATABASE, many.clone())];
         let mut steps = match operation {
             "create" => vec![prepare.remove(0)],
@@ -557,8 +605,8 @@ impl Plan {
             "after-failure" => instead = steps.pop(),
             "after-crash" => prepare.push(Action::Unfinished(DATABASE, new(8)?)),
             "torn" => prepare.push(Action::Tear(DATABASE)),
-            "no-exchange" => unknown = Some(("renameat2", "EINVAL")),
-            "no-links" => unknown = Some(("linkat", "EPERM")),
+            "no-exchange" => unknown.push(refuse("renameat2", "EINVAL")),
+            "no-links" => unknown.push(refuse("linkat", "EPERM")),
             _ => {}
         }
         Ok(Self {
@@ -566,6 +614,37 @@ impl Plan {
             steps,
             instead,
             unknown,
+        })
+    }
+
+    /// One program adds a game to a PGN file, or another one does the same, where files cannot be
+    /// exchanged.
+    fn of_one(first: bool, size: &str) -> Result<Self> {
+        let (number, data) = if first {
+            (1000, DATA)
+        } else {
+            (9000, OTHER_DATA)
+        };
+        let prepare = if size == "new" {
+            vec![]
+        } else {
+            let many = (0..6).map(|number| game(number, 0, 0));
+            vec![Action::PgnAddMany(PGN, many.collect::<Result<_>>()?)]
+        };
+        let refuse = |call: &str, error| Refusal {
+            call: call.to_owned(),
+            number: None,
+            error,
+        };
+        Ok(Self {
+            prepare,
+            steps: vec![Action::PgnAddBy(
+                (size == "history").then_some(data),
+                PGN,
+                game(number, 1, 40)?,
+            )],
+            instead: None,
+            unknown: vec![refuse("renameat2", "EINVAL"), refuse("linkat", "EPERM")],
         })
     }
 
@@ -651,7 +730,7 @@ impl Plan {
             prepare,
             steps: vec![step],
             instead: None,
-            unknown: None,
+            unknown: Vec::new(),
         })
     }
 

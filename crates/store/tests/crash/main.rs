@@ -40,6 +40,8 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 const PLAN: &str = "ZOBRIST_CRASH_PLAN";
 const ROOT: &str = "ZOBRIST_CRASH_ROOT";
 const REPORT: &str = "ZOBRIST_CRASH_REPORT";
+/// So many calls of each kind does a saving program make before it starts to save.
+const UNCOUNTED: u64 = 200;
 /// The file for the counts of each test.
 const RESULTS: &str = "ZOBRIST_CRASH_RESULTS";
 /// Set for the full run.
@@ -169,6 +171,36 @@ fn saver(plan: &str, root: &Path, report: &Path) -> Result<Command> {
     Ok(command)
 }
 
+/// From here on this program can neither exchange two files nor give one a name that is free only, as
+/// in the simplest network folders. `strace` would slow several programs down that save at once.
+#[cfg(target_os = "linux")]
+fn refuse_exchanges() -> Result<()> {
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule,
+    };
+
+    let with_flags = SeccompCondition::new(4, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)?;
+    let with_flags = SeccompRule::new(vec![with_flags])?;
+    let filter = SeccompFilter::new(
+        [
+            (libc::SYS_linkat, vec![]),
+            (libc::SYS_renameat2, vec![with_flags]),
+        ]
+        .into(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EINVAL.unsigned_abs()),
+        env::consts::ARCH.try_into()?,
+    )?;
+    seccompiler::apply_filter(&BpfProgram::try_from(filter)?)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn refuse_exchanges() -> Result<()> {
+    Err("only Linux can refuse a call".into())
+}
+
 /// Adds a line for the test that waits for this program.
 fn report(line: &str) -> Result<()> {
     let path = env::var_os(REPORT).ok_or("no report")?;
@@ -191,7 +223,7 @@ fn saves() -> Result<()> {
     let expected = plan.expected()?;
     // A refusal names a call by its number in any thread. The first ones of the main thread belong
     // to the start of the program, so this thread leaves their numbers behind.
-    for _ in 0..200 {
+    for _ in 0..UNCOUNTED {
         let mut nothing = OpenOptions::new()
             .read(true)
             .write(true)
@@ -407,13 +439,37 @@ tests! {
         stopped_create "stopped/create"
         stopped_append "stopped/append"
         stopped_replace "stopped/replace"
+        stopped_replace_no_exchange "stopped/replace-no-exchange"
         stopped_copy "stopped/copy"
         stopped_open "stopped/open"
         stopped_open_torn "stopped/open-torn"
         stopped_pgn_create "stopped/pgn-create"
         stopped_pgn_add "stopped/pgn-add"
+        stopped_pgn_no_exchange "stopped/pgn-no-exchange"
         stopped_pgn_replace "stopped/pgn-replace"
         stopped_pgn_delete "stopped/pgn-delete"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::save_at_the_last_moment {
+        stopped_last_moment "stopped/last-moment"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::stop_without_locks {
+        stopped_pgn_no_locks "stopped/pgn-no-locks"
+        stopped_pgn_locks_for_first "stopped/pgn-locks-for-first"
+        stopped_pgn_locks_for_other "stopped/pgn-locks-for-other"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::export_meanwhile {
+        stopped_pgn_export "stopped/pgn-export"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::kill_without_locks {
+        killed_pgn_no_locks "killed/pgn-no-locks"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::refuse_locks {
+        failed_lock_all "failed-lock/all"
     }
     #[cfg(unix)]
     killed::kill {
@@ -429,6 +485,10 @@ tests! {
         several_database "several/database"
         several_pgn "several/pgn"
     }
+    #[cfg_attr(not(target_os = "linux"), ignore = "refuses calls as only Linux can")]
+    killed::kill_one_of_several {
+        several_pgn_no_exchange "several/pgn-no-exchange"
+    }
     #[ignore = "only in the full run"]
     killed::fill_disk {
         full_disk_all "full-disk/all"
@@ -436,6 +496,7 @@ tests! {
     #[cfg(unix)]
     damaged::change_every_byte {
         changed_byte_small "changed-byte/small"
+        changed_byte_unindexed "changed-byte/unindexed"
         changed_byte_index "changed-byte/index"
         changed_byte_version_1 "changed-byte/version-1"
         changed_byte_version_2 "changed-byte/version-2"

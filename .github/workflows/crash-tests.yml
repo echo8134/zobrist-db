@@ -59,7 +59,7 @@ jobs:
           - pgn-add/large
           - pgn-replace/large
           - interrupted/*
-          - killed/* several/* stopped/* full-disk/*
+          - killed/* several/* stopped/* failed-lock/* full-disk/*
           - changed-byte/*
           - fault/[a-e]*
           - fault/[f-k]*

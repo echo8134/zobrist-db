@@ -1,0 +1,25 @@
+A PGN save goes on if it cannot lock the file, as if it were the only one. The library did this until January 2027.
+Noticed by: failed_lock_all stopped_pgn_no_locks stopped_pgn_locks_for_first stopped_pgn_locks_for_other
+
+diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
+--- a/crates/store/src/pgn_file.rs
++++ b/crates/store/src/pgn_file.rs
+@@ -990,7 +990,7 @@ pub(crate) fn is_alone(
+         Ok(()) => Ok(fs::metadata(destination)
+             .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino()))),
+         Err(fs::TryLockError::WouldBlock) => Ok(false),
+-        Err(fs::TryLockError::Error(error)) => Err(unlockable(&error)),
++        Err(fs::TryLockError::Error(_)) => Ok(true),
+     }
+ }
+ 
+@@ -1002,8 +1002,7 @@ fn has_locks(file: &File) -> io::Result<bool> {
+         return Ok(true);
+     }
+     match file.try_lock().map_err(io::Error::from) {
+-        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(false),
+-        Err(error) => Err(unlockable(&error)),
++        Err(_) => Ok(true),
+         Ok(()) => Ok(true),
+     }
+ }
