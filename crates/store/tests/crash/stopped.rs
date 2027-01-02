@@ -348,6 +348,14 @@ impl Pair {
 /// saves after that is gone, also from the histories.
 pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
     type Change<'a> = &'a dyn Fn(Stopped<'_>) -> Result<()>;
+    // The versions in the file, in the history of the first program and in that of the other one.
+    // Each is named after the games that it has besides those of the start.
+    type Versions = [&'static [&'static str]; 3];
+    const STAYS: Versions = [&["foreign"], &[], &[]];
+    const IS_GONE: Versions = [&["first"], &[""], &[]];
+    const BOTH: Versions = [&["first other"], &[""], &["first"]];
+    const BOTH_IN_ONE: Versions = [&["first other"], &["first", ""], &[]];
+
     let pair = Pair::new(name, "history", [true, true])?;
     let (root, log) = (pair.folder.root(), pair.folder.beside("log"));
     let path = root.join(PGN);
@@ -382,13 +390,6 @@ pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
     };
     let save: Change<'_> = &|stopped| pair.save_too_and_again(stopped);
     let save_by: Change<'_> = &|stopped| pair.save_too_with_the_same_history(stopped);
-    // The versions in the file, in the history of the first program and in that of the other one.
-    // Each is named after the games that it has besides those of the start.
-    type Versions = [&'static [&'static str]; 3];
-    const STAYS: Versions = [&["foreign"], &[], &[]];
-    const IS_GONE: Versions = [&["first"], &[""], &[]];
-    const BOTH: Versions = [&["first other"], &[""], &["first"]];
-    const BOTH_IN_ONE: Versions = [&["first other"], &["first", ""], &[]];
     let read = &early[early.len() - 1..];
     let cases: [(&str, Change<'_>, &[&Call], Versions); 8] = [
         ("replaced", replace, &early, STAYS),
