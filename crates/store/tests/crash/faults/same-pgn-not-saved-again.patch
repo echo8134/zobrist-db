@@ -4,12 +4,12 @@ Noticed by: interrupted_pgn_replace_again
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -395,7 +395,8 @@ impl SaveTarget {
+@@ -559,7 +559,8 @@
          let old = File::open(&self.path);
          let nothing_to_keep = match &old {
              // The disk may not have the same bytes or their name yet, so they are saved again.
--            Ok(file) => equal_bytes(file, &staged.file).unwrap_or(false),
-+            Ok(file) if equal_bytes(file, &staged.file).unwrap_or(false) => return Ok(None),
+-            Ok(file) => equal_bytes(file, &staged.file, 0).unwrap_or(false),
++            Ok(file) if equal_bytes(file, &staged.file, 0).unwrap_or(false) => return Ok(None),
 +            Ok(_) => false,
              Err(error) => error.kind() == ErrorKind::NotFound,
          };

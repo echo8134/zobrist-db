@@ -468,6 +468,10 @@ tests! {
         killed_pgn_no_locks "killed/pgn-no-locks"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::kill_many_in_a_row {
+        killed_pgn_in_a_row "killed/pgn-in-a-row"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::refuse_locks {
         failed_lock_all "failed-lock/all"
     }

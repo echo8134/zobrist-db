@@ -4,10 +4,10 @@ Noticed by: interrupted_pgn_restore_again
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -566,6 +566,9 @@ impl ProtectedChange {
+@@ -732,6 +732,9 @@
              read_state(&folder.state(number), &staged.file)?;
              // The disk may not have the same bytes or their name yet, so they are saved again.
-             keeps_current = !equal_bytes(&current, &staged.file)?;
+             keeps_current = !equal_bytes(&current, &staged.file, 0)?;
 +            if !keeps_current {
 +                return Ok(target);
 +            }

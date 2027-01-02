@@ -4,11 +4,11 @@ Noticed by: unsynced_folder_history
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -285,7 +285,6 @@
+@@ -288,7 +288,6 @@
          // A folder that holds a state has been through this.
          #[cfg(unix)]
          if previous.is_empty() {
 -            self.sync_name()?;
          }
-         let number = previous
-             .first()
+         let (_staging, temporary, mut state) =
+             write.stage(&self.path.join("state"), |staging| {

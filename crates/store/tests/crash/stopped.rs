@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use std::{fs, thread};
+use std::{fs, slice, thread};
 
 use zobrist_core::game::Game;
 use zobrist_core::pgn::write_game;
@@ -20,7 +20,7 @@ use crate::plan::{
     read_database, read_pgn,
 };
 use crate::refused::save;
-use crate::trace::{Call, Refusal, Stopped, record};
+use crate::trace::{Call, KILLED, Refusal, Stopped, record};
 use crate::{Counts, Directory, Result, Tree, UNCOUNTED, fault, saver, write_tree};
 
 pub fn stop_at_each_call(name: &str) -> Result<Counts> {
@@ -531,6 +531,57 @@ pub fn kill_without_locks(name: &str) -> Result<Counts> {
         })?;
     }
     Ok(counts)
+}
+
+/// Many saves of a PGN file in a row are killed after they have kept its state, and before they
+/// change it. None of its earlier versions may leave the history for that.
+pub fn kill_many_in_a_row(name: &str) -> Result<Counts> {
+    /// The library keeps 20 states.
+    const KILLS: u64 = 25;
+    let plan_name = "pgn-add/small";
+    let folder = Directory::new(name)?;
+    let (root, log, report) = (folder.root(), folder.beside("log"), folder.beside("report"));
+    // This leaves the file with a few earlier states.
+    let (calls, _) = save(
+        plan_name,
+        &folder,
+        &Plan::named(plan_name)?.start(&root)?,
+        &[],
+    )?;
+    let change = calls.iter().find(|call| call.name == "renameat2");
+    let change = change.ok_or("the files are not exchanged")?;
+    let kill = Refusal {
+        call: change.name.clone(),
+        number: Some(change.number),
+        error: KILLED,
+    };
+    let content = fs::read(root.join(PGN))?;
+    let mut versions = vec![read_pgn(&content)?];
+    versions.extend(earlier_states(&root, PGN, DATA)?);
+    let command = saver(plan_name, &root, &report)?;
+    for _ in 0..KILLS {
+        fs::write(&report, "")?;
+        record(&log, slice::from_ref(&kill), &command)?;
+        let reports = fs::read_to_string(&report)?;
+        if reports != "start\n" || fs::read(root.join(PGN))? != content {
+            return Err(format!("not killed before the change: {reports:?}").into());
+        }
+    }
+    let states = earlier_states(&root, PGN, DATA)?;
+    if states.first() != versions.first() {
+        return Err("the killed saves have not kept the state".into());
+    }
+    if states != versions {
+        let problem = format!("{} states instead of {}", states.len(), versions.len());
+        return Err(fault(format!("{problem} after {KILLS} killed saves")));
+    }
+    if !save_with_history(&root.join(DATA), &root.join(PGN), &game(9000, 1, 40)?)? {
+        return Err(fault("the next save gets a warning"));
+    }
+    if earlier_states(&root, PGN, DATA)? != versions {
+        return Err(fault("the next save has changed the earlier states"));
+    }
+    Ok(Counts::from([("kills", KILLS)]))
 }
 
 /// A save of a PGN file that cannot be sure to be alone has to say that it has failed, unless the
