@@ -725,7 +725,7 @@ fn reads_other_notations_the_same_from_a_source_that_hands_out_one_byte_at_a_tim
 #[test]
 fn leaves_a_comment_behind_a_damaged_tag_as_it_is() {
     for text in [
-        "[Event\n%x {Sf3 Cf3} 1. e4 *\n",
+        "[Event\nx {Sf3 Cf3} 1. e4 *\n",
         "[Event \"A\"]\n\u{feff}%x {Sf3 Cf3} 1. e4 *\n",
         "[Event \"A \\\u{feff}[ {\"]\n\n{Sf3 Cf3} 1. e4 *\n",
     ] {
@@ -1848,6 +1848,114 @@ fn a_tag_ends_with_its_line_also_behind_a_backslash() {
 }
 
 #[test]
+fn a_tag_line_reads_the_same_with_both_line_ends() {
+    // The longest line that the reader takes, without its line end.
+    let longest = "x".repeat((1 << 17) - 1 - "[White \"".len());
+    let longest_line = format!("[White \"{longest}");
+    let lines = [
+        ("[White \"Alpha\"]", Some("Alpha")),
+        ("[White \"Alpha\"", Some("Alpha")),
+        ("[White \"\"]", Some("")),
+        ("[White \"Alpha", Some("Alpha")),
+        ("[White \"Alpha ", Some("Alpha ")),
+        ("[White \"Alpha\\", Some("Alpha\\")),
+        ("[White \"Alpha\\\\", Some("Alpha\\")),
+        ("[White \"Alpha\\\"", Some("Alpha\"")),
+        ("[White \"", Some("")),
+        (&longest_line, Some(longest.as_str())),
+        ("[White Alpha", None),
+        ("[White", None),
+        ("[White Alpha\n]", None),
+        // A carriage return that ends no line is text.
+        ("[White \"Al\rpha\"]", Some("Al\rpha")),
+        ("[White \"Alpha\r\"]", Some("Alpha\r")),
+        ("[White \"Al\rpha", Some("Al\rpha")),
+    ];
+    let games = |source: &str| -> Vec<_> {
+        let entries = read(source.as_bytes()).unwrap();
+        let game = |entry| match entry {
+            Entry::Game {
+                game,
+                problem,
+                left_out,
+                ..
+            } => Some((game, problem, left_out)),
+            Entry::StrayText { .. } => None,
+        };
+        entries.into_iter().map(game).collect()
+    };
+    for (line, white) in lines {
+        for source in [
+            format!("{line}\n[Black \"Beta\"]\n\n1. e4 *\n"),
+            format!("[Black \"Beta\"]\n{line}\n\n1. e4 *\n"),
+            format!("[Black \"Beta\"]\n{line}\n"),
+        ] {
+            let shown = &source[..source.len().min(60)];
+            let unix = games(&source);
+            assert_eq!(unix.len(), 1, "{shown:?}");
+            let (game, problem, _) = unix[0].as_ref().unwrap();
+            assert_eq!(game.tag("White"), white, "{shown:?}");
+            assert_eq!(game.tag("Black"), Some("Beta"), "{shown:?}");
+            assert_eq!(*problem, None, "{shown:?}");
+            let windows = games(&source.replace('\n', "\r\n"));
+            assert!(windows == unix, "{shown:?} differs with Windows line ends");
+        }
+        // Without a line end the file stops inside a tag that is not closed.
+        let source = format!("[Black \"Beta\"]\n{line}");
+        let windows = games(&source.replace('\n', "\r\n"));
+        assert!(windows == games(&source), "cut off at the end of the file");
+    }
+}
+
+#[test]
+fn a_percent_line_behind_any_tag_line_is_skipped() {
+    // Longer than the reader takes.
+    let too_long = format!("[Event \"{}\"]", "x".repeat(1 << 17));
+    let lines = [
+        "[Event \"Cup\"]",
+        "[Event \"Cup\"] behind",
+        "[Event \"Cup\" behind]",
+        "[Event \"Cup\"",
+        "[Event \"Cup",
+        "[Event \"Cup\\",
+        "[Event Cup]",
+        "[Event Cup",
+        "[Event",
+        "[",
+        "[Event Cup\n]",
+        "\u{feff}[Event \"Cup\"]",
+        "\u{feff}[Event Cup",
+        "[Event Cup\u{feff}[Site \"Bonn\"]",
+        "[Event Cup\u{feff}[Site Bonn",
+        too_long.as_str(),
+    ];
+    for line in lines {
+        for end in ["\n", "\r\n", "\n\n", "\n \t"] {
+            let shown = &line[..line.len().min(40)];
+            let source = |percent: &str| {
+                format!("[White \"A\"]\n{line}{end}{percent}[Black \"B\"]\n\n1. e4 *\n")
+            };
+            let whole = read(source("").as_bytes()).unwrap();
+            let entries = read(source("%note [Round \"1\"]\n").as_bytes()).unwrap();
+            assert_eq!(entries.len(), 1, "{shown:?} {end:?}");
+            let (expected, _) = split(&whole[0]).unwrap();
+            let (game, _) = split(&entries[0]).unwrap();
+            assert_eq!(game, expected, "{shown:?} {end:?}");
+            assert_eq!(game.tag("Black"), Some("B"), "{shown:?} {end:?}");
+            assert_eq!(game.tag("Round"), None, "{shown:?} {end:?}");
+            // A tag line that is too long costs the moves.
+            let moves: &[&str] = if line == too_long { &[] } else { &["e4"] };
+            assert_eq!(notation(game), moves, "{shown:?} {end:?}");
+            let Entry::Game { left_out, .. } = &entries[0] else {
+                unreachable!()
+            };
+            let report = left_out.to_string();
+            assert!(report.contains("%note"), "{shown:?} {end:?}: {report}");
+        }
+    }
+}
+
+#[test]
 fn writes_comments_variations_and_glyphs_in_their_lines() {
     assert_written(
         b"{start} e4!? $42 {after} (d4 {side} (c4) d5) (Nf3) {before} Z0 *",
@@ -1915,7 +2023,7 @@ fn refuses_start_positions_the_tags_cannot_reproduce() {
 }
 
 #[test]
-fn keeps_a_damaged_empty_game_but_refuses_moves_a_bad_fen_would_hide() {
+fn keeps_a_damaged_empty_game_and_the_moves_that_a_bad_fen_would_hide() {
     let tags = vec![tag("FEN", "broken")];
     let mut builder = GameBuilder::new(tags, ChessPosition::default());
     let mut output = Vec::new();
@@ -1923,10 +2031,11 @@ fn keeps_a_damaged_empty_game_but_refuses_moves_a_bad_fen_would_hide() {
     assert_eq!(output, b"[FEN \"broken\"]\n\n*\n");
     builder.play("e4".parse().unwrap()).unwrap();
     let game = builder.finish(Outcome::Unknown);
-    assert_eq!(
-        pgn::write_game(&game, io::sink()).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+    output.clear();
+    pgn::write_game(&game, &mut output).unwrap();
+    let start = WrittenPosition::start();
+    assert_eq!(output, format!("[FEN \"{start}\"]\n\n1. e4 *\n").as_bytes());
+    assert_eq!(pgn::read_single_game(&output), Some(game));
 }
 
 #[test]

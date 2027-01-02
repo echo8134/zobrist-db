@@ -13,6 +13,7 @@ use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 #[cfg(target_os = "linux")]
 use seccompiler::SeccompRule;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+use zobrist_core::editor::{GameEditor, MoveSymbol};
 use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Outcome, Tag};
 use zobrist_core::pgn::{self, Entry};
 use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenPosition};
@@ -464,6 +465,63 @@ fn a_whole_collection_becomes_a_new_pgn_file_or_none() -> io::Result<()> {
     Ok(())
 }
 
+/// An earlier version wrote this file. It had refused the `FEN` tags of the games, and then a player
+/// put 1. e4 into the first two.
+#[test]
+fn a_stored_game_with_a_refused_start_position_can_be_exported_edited_and_saved()
+-> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("refused-fen")?;
+    let path = directory.0.join("games");
+    fs::write(&path, include_bytes!("fixtures/refused-fen.zobrist"))?;
+    let games = read(&path)?;
+    let play = |editor: &mut GameEditor| {
+        let [from, to] = ["e2", "e4"].map(|square| square.parse().unwrap());
+        editor.play(from, to, None).unwrap();
+    };
+    for game in &games {
+        let mut editor = GameEditor::new(game.clone());
+        editor.set_move_symbol(Some(MoveSymbol::Good)).unwrap_err();
+        assert_eq!((editor.game(), editor.can_undo()), (game, false));
+        editor.set_comment("good").unwrap();
+        editor.undo();
+        play(&mut editor);
+        // A move that is there already leaves the comment to be redone.
+        let is_known = game.steps().next().is_some();
+        assert_eq!(
+            (editor.can_undo(), editor.can_redo()),
+            (!is_known, is_known)
+        );
+    }
+
+    let target = directory.0.join("games.pgn");
+    let report = export_pgn(
+        &mut Database::open(&path)?,
+        &target,
+        &PendingWrite::default(),
+    )?;
+    assert_eq!((report.games, report.problems), (3, 0));
+    let start = WrittenPosition::start();
+    assert_eq!(
+        fs::read_to_string(&target)?,
+        format!(
+            "[White \"Ada\"]\n[FEN \"{start}\"]\n\n1. e4 *\n\n\
+             [White \"Ben\"]\n[FEN \"{start}\"]\n\n1. e4 *\n\n\
+             [White \"Ada\"]\n[FEN \"nowhere\"]\n\n*\n"
+        )
+    );
+
+    for (place, game) in games.iter().enumerate() {
+        let mut editor = GameEditor::new(game.clone());
+        play(&mut editor);
+        editor.set_comment("good").unwrap();
+        replace_database_game(&path, id(&path)?, one_based(place), editor.game(), game)?;
+        assert_eq!(read(&path)?[place], *editor.game());
+        // This also reads the file back and compares the game.
+        zobrist_store::add_pgn_game(&target, editor.game(), None)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn an_export_goes_on_behind_a_game_that_pgn_cannot_hold() -> io::Result<()> {
     let directory = Directory::new("export-unwritable")?;
@@ -646,6 +704,54 @@ fn append_database_game_requires_an_existing_writable_unlocked_database() {
     assert!(append_database_game(&path, &game).is_err());
     assert_eq!(fs::read(&path).unwrap(), damaged);
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+/// A new program holds a copy of every file that this one has open until it has found itself. Here
+/// it looks in many folders that are not there.
+#[cfg(unix)]
+#[test]
+fn a_program_that_starts_meanwhile_keeps_no_save_away() {
+    const ROUNDS: usize = 40;
+    let directory = Directory::new("starting").unwrap();
+    let path = directory.0.join("games");
+    let pgn = directory.0.join("games.pgn");
+    let games: Vec<_> = (0..=ROUNDS)
+        .map(|number| small_game(number).unwrap())
+        .collect();
+    store(&path, &games[..1]).unwrap();
+    let database = id(&path).unwrap();
+    let folders = "/nowhere:".repeat(5_000);
+    let started = std::thread::scope(|scope| {
+        // Without room for a message, each one is sent in the moment in which it is received.
+        let (start, starts) = std::sync::mpsc::sync_channel(0);
+        let programs = scope.spawn(move || {
+            let mut started = 0;
+            while start.send(()).is_ok() {
+                let mut program = process::Command::new("zobrist-nowhere");
+                let missing = program.env("PATH", &folders).status().unwrap_err();
+                assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+                started += 1;
+            }
+            started
+        });
+        for number in 1..=ROUNDS {
+            starts.recv().unwrap();
+            let [old, new] = [&games[number - 1], &games[number]];
+            append_database_game(&path, new).unwrap();
+            replace_database_game(&path, database, one_based(0), new, old).unwrap();
+            // A refused save must not keep the next one away either.
+            replace_database_game(&path, database, one_based(number), new, old).unwrap_err();
+            let (place, _) = zobrist_store::add_pgn_game(&pgn, new, None).unwrap();
+            assert_eq!(place, one_based(number - 1));
+        }
+        drop(starts);
+        programs.join().unwrap()
+    });
+    assert_eq!(started, ROUNDS);
+    let stored = [&games[ROUNDS..], &games[1..]].concat();
+    assert_eq!(read(&path).unwrap(), stored);
+    let saves = Database::open(&path).unwrap().saves().count();
+    assert_eq!(saves, 1 + 2 * ROUNDS);
 }
 
 fn small_game(number: usize) -> Result<Game, String> {

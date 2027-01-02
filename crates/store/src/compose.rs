@@ -16,7 +16,7 @@ use crate::storage::{BLOCK, NEWEST, PARTS, PLACE, PLACES, Source, StoredSegment,
 use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
-    Condition, Database, DatabaseId, DatabaseWriter, Folder, Name, OpenError, PendingWrite,
+    Condition, Database, DatabaseId, DatabaseWriter, Folder, Locked, Name, OpenError, PendingWrite,
     PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
 };
 
@@ -129,13 +129,16 @@ struct Addition {
     growth: Growth,
     replacement: Option<Replacement>,
     unpublished: Unpublished,
+    /// The locked file, if the games go into it. It is the last field, so that nobody else writes
+    /// there before the unpublished bytes are gone.
+    _alone: Option<Locked>,
 }
 
 /// The unfinished file, and what the file that it replaces must still look like then.
 pub(super) struct Replacement {
     folder: Folder,
     staging: Arc<StagingDirectory>,
-    pub source: File,
+    pub source: Locked,
     original: fs::Metadata,
 }
 
@@ -144,7 +147,7 @@ impl Replacement {
     /// was read from it. Returns also the empty file for the new one.
     pub(super) fn of(
         path: &Path,
-        (source, original): (File, fs::Metadata),
+        (source, original): (Locked, fs::Metadata),
         task: &PendingWrite,
     ) -> io::Result<(Self, File)> {
         let folder = Folder::of(path)?;
@@ -277,6 +280,7 @@ impl Addition {
                 unused: Unused::default(),
                 replacement: None,
                 unpublished,
+                _alone: Some(source.0),
             });
         };
         let (replacement, file) = Replacement::of(path, source, task)?;
@@ -290,6 +294,7 @@ impl Addition {
             unused,
             replacement: Some(replacement),
             unpublished: Unpublished(None),
+            _alone: None,
         })
     }
 
@@ -340,7 +345,7 @@ impl Addition {
 
 /// Opens the collection for writing, unless its file cannot be changed in place. No other append
 /// can change or replace it while the file is open.
-fn open_alone(path: &Path) -> io::Result<Option<File>> {
+fn open_alone(path: &Path) -> io::Result<Option<Locked>> {
     let mut options = File::options();
     options.read(true).write(true);
     #[cfg(windows)]
@@ -364,6 +369,7 @@ fn open_alone(path: &Path) -> io::Result<Option<File>> {
         let links = file.metadata()?.nlink();
         (file, links)
     };
+    let file = Locked(file);
     if file.metadata()?.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -372,7 +378,7 @@ fn open_alone(path: &Path) -> io::Result<Option<File>> {
 }
 
 /// Opens a collection that a new file will replace. Returns also what it looks like now.
-pub(super) fn open_to_replace(path: &Path) -> io::Result<(File, fs::Metadata)> {
+pub(super) fn open_to_replace(path: &Path) -> io::Result<(Locked, fs::Metadata)> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -387,7 +393,7 @@ pub(super) fn open_to_replace(path: &Path) -> io::Result<(File, fs::Metadata)> {
         const READ_AND_DELETE: u32 = 1 | 4;
         options.share_mode(READ_AND_DELETE);
     }
-    let source = options.open(path)?;
+    let source = Locked(options.open(path)?);
     let original = source.metadata()?;
     if original.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -912,7 +918,7 @@ fn take_place_by(
     };
     // No other append may write into the new file while it can still be taken back. Where files
     // cannot be locked, there are no such appends.
-    let new = File::options().read(true).write(true).open(prepared)?;
+    let new = Locked(File::options().read(true).write(true).open(prepared)?);
     new.try_lock().ok();
     let prepared_as = new.metadata()?;
     let mut placed = identity(&prepared_as);
