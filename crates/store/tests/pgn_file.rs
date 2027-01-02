@@ -359,10 +359,12 @@ fn refuses_to_save_over_a_game_whose_unreadable_start_position_can_hide_text() -
 #[test]
 fn refuses_to_add_a_game_that_the_end_of_the_file_would_take_in() -> io::Result<()> {
     let path = target("add-one-open");
-    let open_ends: [&[u8]; 4] = [
+    let open_ends: [&[u8]; 5] = [
         b"1. d4 {unfinished",
         b"1. d4 *\n\n[Black \"Cut",
-        // These give the same tags and the same first problem as the game with only tags.
+        // The reader gives the same game for these as for the new one, and reports another problem
+        // first or the same one.
+        b"[White \"New\"]\n\n1. d4 d5 2. Ke5 {unfinished",
         b"[White \"Ada\"]\n[FEN \"nowhere\"]\n\n{unfinished",
         b"[White \"Ada\"]\n[FEN \"nowhere\"]\n\n1. e4 stray {unfinished",
     ];
