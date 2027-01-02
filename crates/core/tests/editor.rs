@@ -111,27 +111,52 @@ fn a_game_with_a_refused_start_position_can_be_written_after_every_edit() -> io:
             "1. e4 *\n",
         ),
     ];
-    // Earlier versions also refused the second one, which has castling rights without the rooks
-    // and kings for them.
-    for fen in [
-        "nowhere",
-        "rnbq1bnr/ppppkppp/8/4p3/4P3/8/PPPPKPPP/RNBQ1BNR w KQkq - 2 3",
+    for (edit, moves) in edits {
+        let mut editor = GameEditor::new(with_refused_fen("nowhere", &[]));
+        // The tags say what was there as long as the game has nothing else.
+        editor.set_tag(EditableTag::Black, "Cy").unwrap();
+        let named = "[White \"Ada\"]\n[Black \"Cy\"]\n[FEN \"nowhere\"]\n[FEN \"8/8 w\"]\n\n*\n";
+        assert_state(&editor, &[], named)?;
+        edit(&mut editor, other.game());
+        let written = named.replace("nowhere", usual).replace("*\n", moves);
+        let place = editor.place().0.clone();
+        assert_state(&editor, &place, &written)?;
+        assert_eq!(open(&written)?.game(), editor.game());
+        assert!(editor.undo());
+        assert_state(&editor, &[], named)?;
+    }
+    Ok(())
+}
+
+/// Earlier versions also refused castling rights without the rooks and kings for them, and an en
+/// passant square that no pawn has passed.
+#[test]
+fn a_game_with_only_tags_starts_at_a_position_that_was_refused_earlier() -> io::Result<()> {
+    let usual = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    for (fen, from, to, moves) in [
+        (
+            "rnbq1bnr/ppppkppp/8/4p3/4P3/8/PPPPKPPP/RNBQ1BNR w KQkq - 2 3",
+            at("e2"),
+            at("f3"),
+            "3. Kf3 *\n",
+        ),
+        (
+            "rnbqkbnr/pppp1ppp/8/4p3/8/4P3/PPPP1PPP/RNBQKBNR w KQkq d6 0 2",
+            at("d1"),
+            at("h5"),
+            "2. Qh5 *\n",
+        ),
     ] {
-        for (edit, moves) in edits {
-            let mut editor = GameEditor::new(with_refused_fen(fen, &[]));
-            // The tags say what was there as long as the game has nothing else.
-            editor.set_tag(EditableTag::Black, "Cy").unwrap();
-            let named =
-                format!("[White \"Ada\"]\n[Black \"Cy\"]\n[FEN \"{fen}\"]\n[FEN \"8/8 w\"]\n\n*\n");
-            assert_state(&editor, &[], &named)?;
-            edit(&mut editor, other.game());
-            let written = named.replace(fen, usual).replace("*\n", moves);
-            let place = editor.place().0.clone();
-            assert_state(&editor, &place, &written)?;
-            assert_eq!(open(&written)?.game(), editor.game());
-            assert!(editor.undo());
-            assert_state(&editor, &[], &named)?;
-        }
+        let tags = format!("[White \"Ada\"]\n[FEN \"{fen}\"]\n[FEN \"8/8 w\"]\n\n");
+        let mut editor = GameEditor::new(with_refused_fen(fen, &[]));
+        assert_eq!(editor.game(), open(&format!("{tags}*\n"))?.game());
+        editor.play(from, to, None).unwrap();
+        assert_state(&editor, &[0], &format!("{tags}{moves}"))?;
+
+        // A move that somebody played from the usual start stays as it was.
+        let moved = GameEditor::new(with_refused_fen(fen, &["e4"]));
+        let tags = tags.replace(fen, usual);
+        assert_state(&moved, &[], &format!("{tags}1. e4 *\n"))?;
     }
     Ok(())
 }

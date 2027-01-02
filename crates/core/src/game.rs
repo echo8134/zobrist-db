@@ -7,7 +7,7 @@
 use std::str::FromStr;
 use std::{fmt, iter, mem, slice};
 
-use crate::pgn::correct_fen;
+use crate::pgn::{correct_fen, corrected_start};
 use crate::rules::{ChessMove, ChessPosition, Coordinates, MoveMismatch, WrittenMove};
 
 /// One tag pair, like `[White "Alpha"]`, decoded to text.
@@ -681,7 +681,9 @@ impl GameBuilder {
     }
 
     /// Closes every open variation and returns the game with this result. The `FEN` tag of a game
-    /// with a move or a comment names its start position then, even if it said something else.
+    /// with a move or a comment names its start position then, even if it said something else. A
+    /// game with only tags and the standard position starts where its `FEN` tag says, if only the
+    /// castling rights or the en passant square there are impossible.
     #[must_use]
     pub fn finish(mut self, result: Outcome) -> Game {
         while !self.variations.is_empty() {
@@ -697,6 +699,9 @@ impl GameBuilder {
             main_line,
             result,
         };
+        if let Some(start) = corrected_start(&game) {
+            game.start = start;
+        }
         correct_fen(&mut game);
         game
     }

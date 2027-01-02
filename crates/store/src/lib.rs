@@ -87,6 +87,10 @@
 //! | 3 | The start position is one of Chess960. |
 //! | 4 | The game has annotations. |
 //!
+//! Earlier versions refused a `FEN` tag with impossible castling rights or an impossible en passant
+//! square. They stored such a game with its tags, without moves and without a start position. It
+//! starts where the tag says, without what is impossible there.
+//!
 //! Each annotation instruction starts with one byte. Operands follow immediately.
 //!
 //! | Byte | Instruction |
