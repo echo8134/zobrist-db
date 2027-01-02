@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use zobrist_core::game::Game;
+use zobrist_core::pgn::write_game;
 use zobrist_store::{DatabaseWriter, add_pgn_game, append_database_game};
 
 use crate::killed::lock_of;
@@ -33,7 +34,16 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
     let path = root.join(file);
     let other = game(9000, 1, 40)?;
     let mut counts = Counts::new();
-    for call in calls {
+    // Where files cannot be exchanged, what a program without this library saves at the last moment
+    // is overwritten.
+    let others: &[fn(&Path, &Game) -> Result<()>] = match file {
+        PGN if operation != "pgn-no-exchange" => &[save_too, save_without_library],
+        _ => &[save_too],
+    };
+    for (call, save_other) in calls
+        .iter()
+        .flat_map(|call| others.iter().map(move |save| (call, save)))
+    {
         // A lock ends when its file is closed, so a close counts.
         if call.refused || ["lseek", "fcntl", "dup"].contains(&call.name.as_str()) {
             continue;
@@ -46,7 +56,7 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
             *counts.entry("missed-stops").or_default() += 1;
             continue;
         };
-        let saved = save_too(&path, &other);
+        let saved = save_other(&path, &other);
         stopped.go_on()?;
         *counts.entry("stops").or_default() += 1;
         if saved.is_ok() {
@@ -57,6 +67,7 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
         let failed = reports.lines().any(|line| line.starts_with("failed"));
         // Each step has one line, and the first one says only that the program is ready.
         let done = reports.lines().count() - 1 - usize::from(failed);
+        *counts.entry("refused-saves").or_default() += u64::from(failed);
         let what = format!(
             "{name}, stopped after {}. It says {reports:?}, and the other one {saved:?}",
             call.text
@@ -106,6 +117,21 @@ fn save_too(path: &Path, game: &Game) -> Result<()> {
         writer.finish()?;
     }
     Ok(())
+}
+
+/// The same by a program that does not know this library and its lock. It puts a whole new file at the
+/// path, as an editor does.
+fn save_without_library(path: &Path, game: &Game) -> Result<()> {
+    let mut games = if path.try_exists()? {
+        fs::read(path)?
+    } else {
+        Vec::new()
+    };
+    games.push(b'\n');
+    write_game(game, &mut games)?;
+    let new = path.with_file_name("tmp").join("new.pgn");
+    fs::write(&new, games)?;
+    Ok(fs::rename(new, path)?)
 }
 
 /// Two programs that each add a game to one PGN file, where files cannot be exchanged.
