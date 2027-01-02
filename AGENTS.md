@@ -120,8 +120,10 @@ These can lose games, so they need more than the usual checks.
   run: `gh workflow run crash-tests.yml --ref YOUR-BRANCH -f commit=YOUR-COMMIT`. They take about
   50 minutes. Without `--ref`, the crash tests of `main` run on your library. Give the commit as
   well, because a branch moves, and write it down. A run for other commits counts too if the two
-  that it names, `Library` and `Tests`, differ from yours only in `.md` files. So it can start
-  before the pull request that yours builds on is merged.
+  that it names, `Library` and `Tests`, differ from yours only in files that the crash tests do
+  not read: `.md` files and `tools/second-checker/`. Then
+  `git diff --stat THEIR-COMMIT YOUR-COMMIT -- . ':!*.md' ':!tools/second-checker'` prints
+  nothing. So it can start before the pull request that yours builds on is merged.
 - Name the versions whose files you tested with each other, and those that you did not. A few
   files of one version show only those files.
 - For a change that the app has to follow, the app's pull request pins your last commit first, so
