@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{array, env, fs, io, process, slice, thread};
 
 use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Move, Outcome, Tag};
-use zobrist_core::pgn::{Entry, read_games};
+use zobrist_core::pgn::{self, Entry, read_games};
 use zobrist_core::rules::{
     Board, CastlingRules, ChessMove, ChessPosition, Color, Coordinates, Piece, Square, WrittenMove,
     WrittenPosition,
@@ -2351,10 +2351,27 @@ fn copies_with_only_a_utc_date_count_once_across_an_earlier_and_a_new_index() {
     assert_eq!(found.rows[0].origins, [(0, 3), (1, 3)]);
 }
 
+/// The only game of `text`. This doesn't use the answer of `read_single_game`, so the second checker can
+/// build these tests with a library that returns more than the game.
+fn single_game(text: &[u8]) -> Option<Game> {
+    let mut entries = Vec::new();
+    pgn::read_complete_games(text, |entry| entries.push(entry)).ok()?;
+    match <[Entry; 1]>::try_from(entries).ok()? {
+        [
+            Entry::Game {
+                game,
+                problem: None,
+                ..
+            },
+        ] if pgn::is_single_game(text) => Some(*game),
+        _ => None,
+    }
+}
+
 fn every_game_matches(test: &str, pgn: &[u8], condition: Condition) -> Result<()> {
     let directory = Directory::new(test)?;
     let path = directory.0.join("games");
-    let game = zobrist_core::pgn::read_single_game(pgn).ok_or("invalid game fixture")?;
+    let game = single_game(pgn).ok_or("invalid game fixture")?;
     let query = GameQuery {
         conditions: vec![condition],
         ..GameQuery::default()
@@ -2399,7 +2416,7 @@ fn an_average_half_a_point_below_the_limit_does_not_qualify() -> Result<()> {
     let path = directory.0.join("games");
     let games = [1999, 2000].map(|rating| {
         let pgn = format!("[WhiteElo \"{rating}\"]\n[BlackElo \"2000\"]\n\n1. e4 *");
-        zobrist_core::pgn::read_single_game(pgn.as_bytes()).unwrap()
+        single_game(pgn.as_bytes()).unwrap()
     });
     store(&path, &games)?;
     let query = GameQuery {
@@ -2419,7 +2436,7 @@ fn a_higher_minimum_rating_changes_an_already_ordered_page() -> Result<()> {
     let path = directory.0.join("games");
     let games = [1500, 2500].map(|rating| {
         let pgn = format!("[WhiteElo \"{rating}\"]\n[BlackElo \"{rating}\"]\n\n1. e4 *");
-        zobrist_core::pgn::read_single_game(pgn.as_bytes()).unwrap()
+        single_game(pgn.as_bytes()).unwrap()
     });
     store(&path, &games)?;
     let sources = [Database::open(&path)?];
