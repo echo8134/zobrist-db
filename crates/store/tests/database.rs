@@ -1050,29 +1050,63 @@ fn an_index_can_still_reach_games_saved_after_damage() -> Result<(), Box<dyn Err
 #[test]
 fn a_save_after_damage_must_also_appear_in_the_list() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("list-after-damage")?;
-    let path = directory.0.join("games");
-    store_annotated(&path, 128)?;
-    let before = damage_first_block(&path)?;
     // Adding the first UTCDate makes the list look for missing dates in the older games.
     let mut game = GameBuilder::new(vec![tag("UTCDate", "2026.01.01")], ChessPosition::default());
     play(&mut game, &["e4"])?;
     let extra = game.finish(Outcome::Unknown);
-    match append_database_game(&path, &extra) {
-        Ok(saved) => {
-            assert_eq!(saved.number, 129);
-            assert_eq!(
-                Database::open(&path)?.game(one_based(128))?.as_ref(),
-                Some(&extra)
-            );
-            check_saved(&path, one_based(128), &extra)?;
-        }
-        Err(error) => {
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(error.to_string().contains("damaged"));
-            assert!(fs::read(&path)? == before);
+    for count in [128, 199, 200, 201, 300] {
+        let path = directory.0.join(count.to_string());
+        store_annotated(&path, count)?;
+        let before = damage_first_block(&path)?;
+        // A page holds 100 games. Alone on its page, the new game needs no older one.
+        let alone = count % 100 == 0;
+        match append_database_game(&path, &extra) {
+            Ok(saved) => {
+                assert_eq!(saved.number, one_based(count).get());
+                check_saved(&path, one_based(count), &extra)?;
+            }
+            Err(error) => {
+                assert!(!alone, "behind {count} games: {error}");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("damaged"));
+                assert!(fs::read(&path)? == before);
+            }
         }
     }
     Ok(())
+}
+
+/// A save cuts off what an interrupted one has left behind the published games, but never in a
+/// damaged collection, because it could not undo that.
+#[test]
+fn a_refusal_removes_at_most_what_an_interrupted_save_has_left() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("refusal-and-tail")?;
+    let path = directory.0.join("games");
+    store_annotated(&path, 128)?;
+    let published = fs::read(&path)?;
+    let with_tail = |bytes: &[u8]| [bytes, b"x"].concat();
+    fs::write(&path, with_tail(&published))?;
+    let mut batch = PgnBatch::new()?;
+    batch.push_game(&small_game(2)?)?;
+    let key = GameKey(&[("White", |name| Some(name.into()))]);
+    let refused = batch
+        .add_new_to_database(&path, Some(id(&path)?), key, |_| {
+            Err(io::Error::other("the owner refuses"))
+        })
+        .unwrap_err();
+    assert_eq!(refused.to_string(), "the owner refuses");
+    assert!(fs::read(&path)? == published);
+
+    let damaged = damage_first_block(&path)?;
+    fs::write(&path, with_tail(&damaged))?;
+    for _ in 0..2 {
+        let refused = append_database_game(&path, &small_game(2)?).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(fs::read(&path)? == with_tail(&damaged));
+    }
+    fs::write(&path, &damaged)?;
+    append_database_game(&path, &small_game(2)?)?;
+    check_saved(&path, one_based(128), &small_game(2)?)
 }
 
 #[test]
