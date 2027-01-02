@@ -806,7 +806,7 @@ impl PgnGameRow {
 /// files, and on macOS the name that the new file had before.
 pub fn resolve_file(path: &Path) -> io::Result<PathBuf> {
     for _ in 0..100 {
-        let resolved = path.canonicalize()?;
+        let resolved = look_twice(|| path.canonicalize())?;
         if resolved.symlink_metadata().is_ok() {
             return Ok(resolved);
         }
