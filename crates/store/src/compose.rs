@@ -1214,6 +1214,58 @@ fn in_the_way(lock: &Path) -> io::Error {
     ))
 }
 
+/// Creates the file of a lock. When a save has just ended, Windows denies all access to its lock until
+/// it has deleted it. It says the same where this user may not create files, but then nothing has the
+/// name. The lock can be gone by the time of this look, so a few more tries follow, each within
+/// microseconds.
+fn create_lock(new: &fs::OpenOptions, lock: &Path) -> io::Result<File> {
+    let mut more_tries = 0..10;
+    loop {
+        let created = new.open(lock);
+        if !created.as_ref().is_err_and(is_denied_by_windows) {
+            return created;
+        }
+        match fs::symlink_metadata(lock) {
+            Ok(found) if found.is_file() => return Err(io::ErrorKind::WouldBlock.into()),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && more_tries.next().is_some() => {}
+            _ => return created,
+        }
+    }
+}
+
+fn is_denied_by_windows(error: &io::Error) -> bool {
+    cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied
+}
+
+/// Opens the file of a lock that is there already.
+fn take_over_lock(
+    options: &fs::OpenOptions,
+    new: &fs::OpenOptions,
+    lock: &Path,
+) -> io::Result<File> {
+    // A file with content belongs to somebody else.
+    if !is_empty_file(lock)? {
+        return Err(in_the_way(lock));
+    }
+    let opened = match options.open(lock) {
+        Err(error) if is_denied_by_windows(&error) => create_lock(new, lock),
+        opened => opened,
+    };
+    opened.map_err(|error| {
+        use io::ErrorKind::{AlreadyExists, IsADirectory, PermissionDenied};
+        // Another user can have left it, or a folder has taken its place since.
+        if matches!(
+            error.kind(),
+            AlreadyExists | IsADirectory | PermissionDenied
+        ) {
+            in_the_way(lock)
+        } else {
+            error
+        }
+    })
+}
+
 /// Stops other replacements of this file while the result exists, or fails with
 /// [`io::ErrorKind::WouldBlock`] during another one. Whatever gives a PGN file its
 /// name takes this lock. One on the file itself would end before the new one is in its place, and on
@@ -1263,24 +1315,9 @@ pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceL
         // Not for a file that is there, because it can get content before it is open.
         new.share_mode(0).custom_flags(DELETE_ON_CLOSE);
     }
-    let opened = match new.open(&path_of_lock) {
+    let opened = match create_lock(&new, &path_of_lock) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            // A file with content belongs to somebody else.
-            is_empty_file(&path_of_lock).and_then(|is_empty| {
-                if is_empty {
-                    // Another user can have left it, or a folder has taken its place since.
-                    options.open(&path_of_lock).map_err(|error| {
-                        use io::ErrorKind::{IsADirectory, PermissionDenied};
-                        if matches!(error.kind(), IsADirectory | PermissionDenied) {
-                            in_the_way(&path_of_lock)
-                        } else {
-                            error
-                        }
-                    })
-                } else {
-                    Err(in_the_way(&path_of_lock))
-                }
-            })
+            take_over_lock(&options, &new, &path_of_lock)
         }
         #[cfg(unix)]
         Ok(created) => {
