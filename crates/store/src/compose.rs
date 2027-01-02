@@ -469,9 +469,19 @@ fn verify_growth(
     let dictionary = Dictionary::of_added(written, earlier.state.values, lengths[VALUES])?;
     let decoder =
         |number, location| Decoder::with_dictionary(written, &dictionary, number, location);
+    // Growth::finish opened this state with Database::at, just as open will once the header
+    // names it. Keep the lookups independent of the writer's dictionary and offsets.
+    let mut reader = written.clone();
     let mut rows = Vec::new();
     let mut check = |index, game: &Game| -> io::Result<()> {
-        verify_saved(written, index, game, &mut rows)?;
+        let number = NonZeroU64::MIN.saturating_add(index);
+        // Check a replacement and both ends of a batch directly as well.
+        if (index <= count || number.get() == written.game_count())
+            && reader.game(number).map_err(OpenError::into_io)?.as_ref() != Some(game)
+        {
+            return Err(codec::damaged());
+        }
+        verify_row(written, number, game, &mut rows)?;
         if !expected(game) {
             return Err(unexpected("The new game did not read back unchanged."));
         }
@@ -488,46 +498,100 @@ fn verify_growth(
         }
     }
     // The names and values of an exchanged game lie behind the others and belong to no other game.
-    let mut decoder = decoder(count, Location::after(ends))?;
-    let mut read = 0;
-    while let Some(game) = decoder.next_game()? {
-        check(count + read, &game)?;
-        read += 1;
-    }
-    if read != added || dictionary.values() as u64 != written.state.values {
+    let appended = decoder(count, Location::after(ends))?;
+    if count.checked_add(added) != Some(written.game_count())
+        || dictionary.values() as u64 != written.state.values
+    {
         return Err(unexpected("The new game did not read back unchanged."));
     }
+    verify_appended(earlier, written, appended, check)?;
     unused.verify(written)
 }
 
-/// `Growth::finish` opened this state with `Database::at`, just as `open` will once the header
-/// names it. Look up the game and its row without the writer's offsets or dictionary.
-fn verify_saved(
+/// For each game, walk exactly the path of `Database::game` from `near`. Games starting
+/// at the same place share the skips. Compare all three positions with the decoder
+/// that actually reads the game, so a skip that lands elsewhere refuses the save.
+fn verify_appended(
+    earlier: &Database,
     written: &Database,
-    index: u64,
+    mut direct: Decoder<'_>,
+    mut check: impl FnMut(u64, &Game) -> io::Result<()>,
+) -> io::Result<()> {
+    let count = earlier.game_count();
+    let batch = written.game_count() - count > 1;
+    if batch {
+        verify_values(written, earlier.state.values, &mut direct)?;
+    }
+    let mut walk = None;
+    for index in count..written.game_count() {
+        if batch {
+            let near = written.near(index);
+            if walk.as_ref().is_none_or(|(from, _)| *from != near) {
+                let mut decoder = Decoder::for_few_games(written, near.0, near.1)?;
+                for _ in near.0..index {
+                    decoder.skip_stored_game()?;
+                }
+                walk = Some((near, decoder));
+            }
+            let (_, decoder) = walk.as_mut().ok_or_else(codec::damaged)?;
+            if decoder.location() != direct.location() {
+                return Err(codec::damaged());
+            }
+            decoder.skip_stored_game()?;
+        }
+        let game = direct.next_game()?.ok_or_else(codec::damaged)?;
+        check(index, &game)?;
+    }
+    direct.check_end()
+}
+
+/// The encoder gives the batch its own tag values. Check every one by number in
+/// file order, once even when many games share it.
+fn verify_values(written: &Database, mut first: u64, direct: &mut Decoder<'_>) -> io::Result<()> {
+    let end = written.state.values;
+    let mut check = |number, value: &[u8]| {
+        let index = usize::try_from(number).map_err(|_| codec::damaged())?;
+        if direct.value(index)?.as_bytes() != value {
+            return Err(codec::damaged());
+        }
+        Ok(())
+    };
+    if let Some(index) = &written.index {
+        let mut reader = written.reader(VALUES, 0)?;
+        index.visit_values(&mut reader, first..index.covered.values, &mut check)?;
+        first = first.max(index.covered.values);
+    }
+    if first < end {
+        let mut reader = Decoder::for_few_games(written, 0, Location::default())?;
+        for number in first..end {
+            let value = usize::try_from(number).map_err(|_| codec::damaged())?;
+            check(number, reader.value(value)?.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_row(
+    written: &Database,
+    number: NonZeroU64,
     game: &Game,
     rows: &mut Vec<PgnGameRow>,
 ) -> io::Result<()> {
-    let number = NonZeroU64::MIN.saturating_add(index);
-    let reader = || Database {
-        indexes: Arc::default(),
-        ..written.clone()
-    };
-    if reader().game(number).map_err(OpenError::into_io)?.as_ref() != Some(game) {
-        return Err(codec::damaged());
-    }
     // Games in a batch share a page. Its rows can depend on other games on the same page.
-    let index = usize::try_from(index).map_err(|_| codec::damaged())?;
+    let index = usize::try_from(number.get() - 1).map_err(|_| codec::damaged())?;
     let offset = index % PAGE_SIZE;
     if rows
         .get(offset)
         .is_none_or(|row| row.number != number.get())
     {
         let page = NonZeroUsize::new(index / PAGE_SIZE + 1);
-        *rows = reader()
-            .query(&GameQuery::default(), page)
-            .map_err(OpenError::into_io)?
-            .rows;
+        *rows = Database {
+            indexes: Arc::default(),
+            ..written.clone()
+        }
+        .query(&GameQuery::default(), page)
+        .map_err(OpenError::into_io)?
+        .rows;
     }
     if rows.get(offset) != Some(&PgnGameRow::new(number.get(), game)) {
         return Err(codec::damaged());
@@ -1734,7 +1798,7 @@ mod tests {
         let key = GameKey(&[("GameId", WHOLE)]);
         let report = batch.add_new_to_database(&path, Some(earlier.id()), key, |_| Ok(()))?;
         assert_eq!(report.added, count);
-        let written = Database::open(&path).map_err(OpenError::into_io)?;
+        let mut written = Database::open(&path).map_err(OpenError::into_io)?;
         let opened = written.source.bytes_read.load(Ordering::Relaxed);
         let mut games = 0;
         verify_growth(
@@ -1754,6 +1818,17 @@ mod tests {
         // Allow several blocks per group of indexed games, even at part boundaries.
         let groups = count.div_ceil(crate::index_file::BLOCK_GAMES);
         assert!(read < groups * 12 * BLOCK as u64, "{read} bytes");
+        let mut reader = Database::open(&path).map_err(OpenError::into_io)?;
+        let mut stored = written.games().map_err(OpenError::into_io)?;
+        for index in 0..count {
+            let number = NonZeroU64::MIN.saturating_add(index);
+            let expected = stored.next().unwrap().map_err(OpenError::into_io)?;
+            assert_eq!(
+                reader.game(number).map_err(OpenError::into_io)?,
+                Some(expected)
+            );
+        }
+        assert!(stored.next().is_none());
         Ok(())
     }
 
