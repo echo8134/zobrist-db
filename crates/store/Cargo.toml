@@ -22,7 +22,7 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 zobrist-core = { path = "../core", version = "0.6.0" }
 
 # Exchanges two files in one step. Tempfile already builds it.
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.4", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]

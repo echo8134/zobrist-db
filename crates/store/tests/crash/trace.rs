@@ -13,11 +13,12 @@ use crate::Result;
 use crate::disk::{Disk, Id, ROOT};
 use crate::plan::{DATABASE, LINK};
 
-/// The calls that change files, read them or say which file another call means. One that is missing
-/// here shows when the disk of the model differs from the real folder in the end.
+/// The calls that change files, read them, lock them or say which file another call means. One that
+/// changes a file and is missing here shows when the disk of the model differs from the real folder in
+/// the end.
 const CALLS: &str = "open,openat,openat2,creat,close,dup,dup2,dup3,fcntl,lseek,\
     read,readv,pread64,write,writev,pwrite64,pwritev,pwritev2,copy_file_range,sendfile,splice,\
-    truncate,ftruncate,fallocate,fsync,fdatasync,sync,syncfs,\
+    truncate,ftruncate,fallocate,fsync,fdatasync,sync,syncfs,flock,\
     link,linkat,rename,renameat,renameat2,unlink,unlinkat,rmdir,mkdir,mkdirat,symlink,symlinkat,\
     mmap,io_uring_setup";
 
@@ -25,7 +26,8 @@ const CALLS: &str = "open,openat,openat2,creat,close,dup,dup2,dup3,fcntl,lseek,\
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Refusal {
     pub call: String,
-    /// Only the call with this number in its thread, counted from one, or each of them.
+    /// Only the call with this number in its thread, counted from one, or each of them. A drive that
+    /// does not know a lock does not know the later ones either.
     pub number: Option<u64>,
     pub error: &'static str,
 }
@@ -33,32 +35,26 @@ pub struct Refusal {
 /// Instead of an error: the program ends before the call.
 pub const KILLED: &str = "EIO:signal=SIGKILL";
 
-/// Writes the calls of a program to the log.
-fn strace(log: &Path, signal: &str) -> Command {
+/// Writes these calls of a program to the log.
+fn strace(log: &Path, calls: &str, signal: &str) -> Command {
     let mut strace = Command::new("strace");
     strace
         .args(["-f", "-qq", "-xx", "-a", "1", "-s", "67108864"])
         .args(["-e", signal, "-e", "raw=read,readv,pread64"])
-        .args(["-e", &format!("trace={CALLS}"), "-o"])
+        .args(["-e", &format!("trace={calls}"), "-o"])
         .arg(log);
     strace
 }
 
 /// Runs a command and writes its calls to the log.
 pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()> {
-    let mut strace = strace(log, "signal=none");
+    let mut strace = strace(log, CALLS, "signal=none");
     // That is faster, but then strace does not send the signal that kills a program.
     if !refusals.iter().any(|refusal| refusal.error == KILLED) {
         strace.arg("--seccomp-bpf");
     }
-    for Refusal {
-        call,
-        number,
-        error,
-    } in refusals
-    {
-        let when = number.map_or(String::new(), |number| format!(":when={number}"));
-        strace.args(["-e", &format!("inject={call}:error={error}{when}")]);
+    for refusal in refusals {
+        strace.args(["-e", &format!("inject={}", injection(refusal))]);
     }
     // The command can fail because of a refusal. What it reports about its saves counts.
     let output = wrap(strace, command)
@@ -79,22 +75,27 @@ pub struct Stopped<'a> {
 }
 
 impl<'a> Stopped<'a> {
-    /// None if the program has ended without this call.
+    /// None if the program has ended without this call. No call with this name may be refused.
     pub fn after(
         log: &'a Path,
+        refusals: &[Refusal],
         call: &str,
         number: u64,
         command: &Command,
     ) -> Result<Option<Self>> {
-        let stop = format!("{call}:signal=SIGSTOP:when={number}");
-        Self::after_any(log, &[stop], command)
+        let mut calls: Vec<_> = refusals.iter().map(injection).collect();
+        calls.push(format!("{call}:signal=SIGSTOP:when={number}"));
+        Self::after_any(log, &calls, command)
     }
 
-    /// Stands still after each of these calls. They are written as `strace` wants them.
+    /// Stands still after each of these calls, or refuses them. They are written as `strace` wants
+    /// them.
     pub fn after_any(log: &'a Path, calls: &[String], command: &Command) -> Result<Option<Self>> {
         fs::write(log, "")?;
+        let names = calls.iter().filter_map(|call| call.split(':').next());
+        let traced = [CALLS].into_iter().chain(names).collect::<Vec<_>>();
         // With `--seccomp-bpf` strace does not send the signal.
-        let mut strace = strace(log, "signal=SIGSTOP");
+        let mut strace = strace(log, &traced.join(","), "signal=SIGSTOP");
         for call in calls {
             strace.args(["-e", &format!("inject={call}")]);
         }
@@ -105,6 +106,17 @@ impl<'a> Stopped<'a> {
             woken: 0,
         };
         Ok(stopped.go_on_to(1)?.then_some(stopped))
+    }
+
+    /// Ends the program where it stands.
+    pub fn kill(mut self) -> Result<()> {
+        let log = fs::read_to_string(self.log)?;
+        let thread = stops(&log).pop().ok_or("no stop")?;
+        if !signal("KILL", thread)? {
+            return Err("the program had already ended".into());
+        }
+        self.strace.wait()?;
+        Ok(())
     }
 
     /// Lets the program go on until it stands still for this time, counted from one. False if it
@@ -156,12 +168,13 @@ impl Drop for Stopped<'_> {
     }
 }
 
-fn signal(name: &str, thread: &str) -> Result<()> {
-    Command::new("sh")
+/// False if the program has already ended.
+fn signal(name: &str, thread: &str) -> Result<bool> {
+    let status = Command::new("sh")
         .args(["-c", "kill -\"$1\" \"$2\"", "sh", name, thread])
         .stderr(Stdio::null())
         .status()?;
-    Ok(())
+    Ok(status.success())
 }
 
 /// The thread of each call after which the whole program stood still.
@@ -178,6 +191,19 @@ fn stops(log: &str) -> Vec<&str> {
         }
     }
     stops
+}
+
+/// How `strace` wants a refusal.
+fn injection(refusal: &Refusal) -> String {
+    let Refusal {
+        call,
+        number,
+        error,
+    } = refusal;
+    let has_no_locks = call == "flock" && *error == "EOPNOTSUPP";
+    let later = if has_no_locks { "+" } else { "" };
+    let when = number.map_or(String::new(), |number| format!(":when={number}{later}"));
+    format!("{call}:error={error}{when}")
 }
 
 /// Lets `strace` run a command.
@@ -482,6 +508,13 @@ impl<'a> Replay<'a> {
                 }
                 let text = format!("{} {count} bytes at {start}", self.name_of(file));
                 Some((count > 0, text))
+            }
+            "flock" => {
+                let Some(opened) = self.descriptors.get(&descriptor(0)?).copied() else {
+                    return Ok(None);
+                };
+                let name = self.name_of(self.opened[opened].file);
+                Some((false, format!("{name} {}", argument(1)?)))
             }
             "ftruncate" | "fsync" | "fdatasync" => {
                 let Some(opened) = self.descriptors.get(&descriptor(0)?).copied() else {

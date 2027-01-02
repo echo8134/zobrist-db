@@ -11,14 +11,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{array, env, fs, io, process, slice, thread};
 
 use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Move, Outcome, Tag};
+use zobrist_core::pgn::{Entry, read_games};
 use zobrist_core::rules::{
     Board, CastlingRules, ChessMove, ChessPosition, Color, Coordinates, Piece, Square, WrittenMove,
     WrittenPosition,
 };
 use zobrist_store::{
     AnnotationKind, AnnotationQuery, BishopSquares, Condition, Database, DatabaseMove,
-    DatabaseWriter, GameColumn, GameQuery, MaterialQuery, Name, NameColumn, NameKind, NameQuery,
-    NameRow, OpenError, PgnGameRow, PlacementQuery, PositionComparison, PositionQuery,
+    DatabaseWriter, GameColumn, GameOrder, GameQuery, MaterialQuery, Name, NameColumn, NameKind,
+    NameQuery, NameRow, OpenError, PgnGameRow, PlacementQuery, PositionComparison, PositionQuery,
     RatedPlayers, ReferenceCount, SideMaterial, append_database_game, replace_database_game,
 };
 
@@ -262,6 +263,21 @@ fn assert_answer(
     }
 }
 
+/// Asks for a position on several pages, with a move and in some years.
+fn assert_answers(database: &Database, target: &ChessPosition, games: &[Occurrence]) {
+    assert_answer(database, target, games, None, 1, None);
+    if games.len() > 1 {
+        let san = games[0].next.as_ref().map(|(_, san)| san.as_str());
+        let pages = games.len().div_ceil(100);
+        assert_answer(database, target, games, None, pages, None);
+        assert_answer(database, target, games, None, pages + 1, None);
+        assert_answer(database, target, games, san, 1, None);
+        assert_answer(database, target, games, san, 1, Some(&(1990..=2003)));
+        assert_answer(database, target, games, None, 1, Some(&(2003..=u16::MAX)));
+        assert_answer(database, target, games, None, 2, Some(&(0..=1998)));
+    }
+}
+
 #[test]
 fn every_position_of_every_game_gets_the_answer_of_a_replay() {
     let directory = Directory::new("replay").unwrap();
@@ -273,17 +289,7 @@ fn every_position_of_every_game_gets_the_answer_of_a_replay() {
     let occurrences = occurrences(&games);
     assert!(occurrences.values().any(|games| games.len() > 100));
     for (target, games) in &occurrences {
-        assert_answer(&database, target, games, None, 1, None);
-        if games.len() > 1 {
-            let san = games[0].next.as_ref().map(|(_, san)| san.as_str());
-            let pages = games.len().div_ceil(100);
-            assert_answer(&database, target, games, None, pages, None);
-            assert_answer(&database, target, games, None, pages + 1, None);
-            assert_answer(&database, target, games, san, 1, None);
-            assert_answer(&database, target, games, san, 1, Some(&(1990..=2003)));
-            assert_answer(&database, target, games, None, 1, Some(&(2003..=u16::MAX)));
-            assert_answer(&database, target, games, None, 2, Some(&(0..=1998)));
-        }
+        assert_answers(&database, target, games);
     }
     for absent in ["e4 e5 Nf3 Nf6 Nc3 Bb4 a3 a5 h4", "h4 h5 Rh3"] {
         assert_answer(&database, &after(absent).unwrap(), &[], None, 1, None);
@@ -604,6 +610,142 @@ fn a_line_gets_the_same_evidence_with_and_without_an_index() {
     assert!(games_with("a4", 1) < games_with("a4", usize::MAX));
     for (count, san) in counts.iter().zip(["a4", "Nf3", "Na3"]) {
         assert_eq!(count.played, games_with(san, usize::MAX), "{san}");
+    }
+}
+
+/// 440 games. In some, only the `FEN` tag says where they start.
+fn games_with_start_tags() -> Result<Vec<Game>> {
+    const KINDS: [(&str, &str); 12] = [
+        ("", "1. e4 e5 2. Ke2 Ke7"),
+        ("", "1. e4 e5 2. Ke2 Ke7 3. Ke1"),
+        ("", "1. e4 e5 2. Ke2 Ke7"),
+        ("", "1. e4 e5"),
+        ("", "1. e3 e5"),
+        ("", ""),
+        // Both kings have moved, so nobody can castle. The games above share the position.
+        (
+            "rnbq1bnr/ppppkppp/8/4p3/4P3/8/PPPPKPPP/RNBQ1BNR w KQkq - 2 3",
+            "",
+        ),
+        // No pawn has just passed e3. This is the position after 1. e3.
+        (
+            "rnbqkbnr/pppppppp/8/8/8/4P3/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+            "",
+        ),
+        // The usual start, but for the en passant square.
+        (
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq e6 0 1",
+            "",
+        ),
+        ("nowhere", ""),
+        ("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", ""),
+        ("", "1. Nf3 Nf6 2. Ng1 Ng8"),
+    ];
+    let texts = (0..440).map(|index| {
+        let (fen, moves) = KINDS[index % 12];
+        let fen = match fen {
+            "" => String::new(),
+            fen => format!("[FEN \"{fen}\"]\n"),
+        };
+        let year = 1998 + index % 9;
+        let result = ["*", "1-0", "0-1", "1/2-1/2"][index % 7 % 4];
+        format!(
+            "[White \"Ada\"]\n[Black \"Ben\"]\n[Round \"{index}\"]\n[Date \"{year}\"]\n\
+             {fen}\n{moves} {result}\n\n"
+        )
+    });
+    let mut games = Vec::new();
+    read_games(texts.collect::<String>().as_bytes(), |entry| {
+        if let Entry::Game { game, .. } = entry {
+            games.push(*game);
+        }
+    })?;
+    Ok(games)
+}
+
+/// An earlier version wrote the fixture from the same games. Its reader refused the tags with
+/// impossible castling rights or an impossible en passant square and gave these games the usual
+/// start. The fixture has an index of the first 300 games and one of the next 130.
+#[test]
+fn a_game_whose_start_an_earlier_version_refused_is_found_where_its_tag_says() {
+    let directory = Directory::new("refused-starts").unwrap();
+    let paths = ["earlier", "rewritten", "now"].map(|name| directory.0.join(name));
+    let [earlier, rewritten, now] = &paths;
+    let games = games_with_start_tags().unwrap();
+    let fixture = include_bytes!("fixtures/refused-starts.zobrist");
+    fs::write(earlier, fixture).unwrap();
+    assert_eq!(indexes(fixture).len(), 2);
+    // Each change writes the indexes again, but leaves the other games as they are.
+    fs::write(rewritten, fixture).unwrap();
+    for [before, after] in [[0, 1], [1, 0]].map(|places| places.map(|place| &games[place])) {
+        let id = Database::open(rewritten).unwrap().id();
+        replace_database_game(rewritten, id, NonZeroU64::MIN, after, before).unwrap();
+    }
+    store(now, &games).unwrap();
+    let mut databases = [
+        Database::open(earlier).unwrap(),
+        without_index(earlier).unwrap(),
+        Database::open(now).unwrap(),
+        without_index(now).unwrap(),
+        Database::open(rewritten).unwrap(),
+    ];
+
+    let collections = Collections::new(&[games.clone(), games.clone()]);
+    for (target, found) in &occurrences(&games) {
+        let next = found.iter().find_map(|game| legal(game.next.as_ref()?.0));
+        let played = next.unwrap_or_else(|| target.legal_moves()[0]);
+        // No game goes on after it repeats a position.
+        let count = |counts: &dyn Fn(Option<ChessMove>) -> bool| {
+            let nexts = found.iter().map(|game| legal(game.next.as_ref()?.0));
+            nexts.filter(|next| counts(*next)).count()
+        };
+        let evidence = ReferenceCount {
+            reached: count(&|_| true),
+            continued: count(&|next| next.is_some()),
+            played: count(&|next| next == Some(played)),
+        };
+        for database in &databases {
+            assert_answers(database, target, found);
+            let line = [(target.clone(), played)];
+            assert_eq!(database.reference_counts(&line).unwrap(), [evidence]);
+        }
+
+        let query = PositionQuery {
+            target: target.clone(),
+            order: GameOrder {
+                column: GameColumn::Number,
+                descending: true,
+            },
+            ..PositionQuery::default()
+        };
+        let mut expected = collections.answer(&query, |_| true);
+        expected.rows.reverse();
+        expected.rows.truncate(100);
+        for sources in [&databases[..2], &databases[1..3], &databases[3..]] {
+            let found = Database::position_games(sources, &query, NonZeroUsize::MIN).unwrap();
+            assert_eq!(format!("{found:?}"), format!("{expected:?}"), "{target:?}");
+        }
+    }
+
+    let kings_moved = after("e4 e5 Ke2 Ke7").unwrap();
+    let placement = Condition::Placement(PlacementQuery {
+        pieces: *kings_moved.board(),
+        exact: true,
+        reversed: false,
+    });
+    let reached = &occurrences(&games)[&kings_moved];
+    let reached: Vec<_> = reached.iter().map(|game| game.row.number).collect();
+    let prepared = databases[3].preparation("Ada", &[]).unwrap();
+    for database in &mut databases {
+        for (number, game) in (1..).zip(&games) {
+            let number = NonZeroU64::new(number).unwrap();
+            assert_eq!(database.game(number).unwrap().as_ref(), Some(game));
+        }
+        assert_eq!(
+            listed(database, slice::from_ref(&placement)).unwrap(),
+            reached
+        );
+        assert_eq!(database.preparation("Ada", &[]).unwrap(), prepared);
     }
 }
 
@@ -1321,6 +1463,70 @@ fn combined_filters_agree_with_and_without_an_index() {
 }
 
 #[test]
+fn a_game_has_to_meet_every_condition_about_its_moves() -> Result<()> {
+    let directory = Directory::new("every-condition")?;
+    let path = directory.0.join("games");
+    let games = [
+        "1. e4 d6 2. d4 e5 3. dxe5 dxe5 4. Qxd8+ {No queens} Kxd8 *",
+        "1. e4 e5 2. d4 exd4 3. Qxd4 Qf6 4. Qxf6 {No queens} Nxf6 *",
+        "1. e4 d5 2. e5 {Space} *",
+        "1. e4 d6 2. d4 e5 3. dxe5 dxe5 4. Qxd8+ Kxd8 *",
+    ]
+    .map(|pgn| {
+        zobrist_core::pgn::read_single_game(pgn.as_bytes())
+            .unwrap()
+            .game
+    });
+    store(&path, &games)?;
+    let mut database = Database::open(&path)?;
+    let no_queens = || SideMaterial {
+        queens: 0..=0,
+        ..any()
+    };
+    // Each condition alone leaves out one game.
+    let wanted = [
+        (
+            Condition::Annotations(AnnotationQuery {
+                kinds: vec![AnnotationKind::Comment],
+                ..AnnotationQuery::default()
+            }),
+            [1, 2, 3],
+        ),
+        (
+            Condition::Material(MaterialQuery {
+                white: no_queens(),
+                black: no_queens(),
+                bishops: None,
+                reversed: false,
+                positions: NonZeroUsize::MIN,
+            }),
+            [1, 2, 4],
+        ),
+        (
+            Condition::Placement(PlacementQuery {
+                pieces: "8/8/8/4P3/8/8/8/8".parse().unwrap(),
+                exact: false,
+                reversed: false,
+            }),
+            [1, 3, 4],
+        ),
+    ];
+    for (first, with_first) in &wanted {
+        assert_eq!(listed(&mut database, slice::from_ref(first))?, with_first);
+        for (second, with_second) in &wanted {
+            let mut both = with_first.to_vec();
+            both.retain(|number| with_second.contains(number));
+            let conditions = [first.clone(), second.clone()];
+            let found = listed(&mut database, &conditions)?;
+            assert_eq!(found, both, "{conditions:?}");
+        }
+    }
+    let all = wanted.map(|(condition, _)| condition);
+    assert_eq!(listed(&mut database, &all)?, [1]);
+    Ok(())
+}
+
+#[test]
 fn a_stopped_search_gives_no_answer_and_the_next_one_a_whole_one() {
     let directory = Directory::new("stop").unwrap();
     let path = directory.0.join("games");
@@ -1786,19 +1992,23 @@ fn assert_finds_among_few_and_all(
     Ok(fewest)
 }
 
+/// A side with any pieces.
+fn any() -> SideMaterial {
+    SideMaterial {
+        queens: 0..=9,
+        rooks: 0..=9,
+        bishops: 0..=9,
+        knights: 0..=9,
+        pawns: 0..=9,
+    }
+}
+
 #[test]
 fn games_with_a_material_are_found_with_and_without_an_index() {
     let directory = Directory::new("material").unwrap();
     let path = directory.0.join("games");
     let games = varied_games(700).unwrap();
     grow(&path, &games, 650).unwrap();
-    let any = || SideMaterial {
-        queens: 0..=9,
-        rooks: 0..=9,
-        bishops: 0..=9,
-        knights: 0..=9,
-        pawns: 0..=9,
-    };
     let query = |positions| MaterialQuery {
         white: SideMaterial {
             pawns: 7..=7,
@@ -1838,6 +2048,75 @@ fn games_with_a_material_are_found_with_and_without_an_index() {
 }
 
 #[test]
+fn a_material_search_counts_every_kind_of_piece() -> Result<()> {
+    let directory = Directory::new("kinds")?;
+    let path = directory.0.join("games");
+    // In each game White has one piece besides the king, each time of another kind.
+    let games = ["Q", "R", "B", "N", "P"].map(|piece| {
+        let fen = format!("4k3/8/8/8/8/8/{piece}7/4K3 w - - 0 1");
+        let start = position(&fen, CastlingRules::Standard).unwrap();
+        GameBuilder::new(Vec::new(), start).finish(Outcome::Unknown)
+    });
+    store(&path, &games)?;
+    let mut database = Database::open(&path)?;
+    for (kind, number) in (1..=5).enumerate() {
+        let mut white = any();
+        let counts = [
+            &mut white.queens,
+            &mut white.rooks,
+            &mut white.bishops,
+            &mut white.knights,
+            &mut white.pawns,
+        ];
+        *counts[kind] = 1..=1;
+        let material = Condition::Material(MaterialQuery {
+            white,
+            black: any(),
+            bishops: None,
+            reversed: false,
+            positions: NonZeroUsize::MIN,
+        });
+        let found = listed(&mut database, slice::from_ref(&material))?;
+        assert_eq!(found, [number], "{material:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_material_that_comes_back_has_to_last_long_enough_again() -> Result<()> {
+    let directory = Directory::new("comes-back")?;
+    let path = directory.0.join("games");
+    // White has a queen in the first position. Black takes it, and White promotes to a new one,
+    // which the first game shows in two positions and the second game in three.
+    let moves = ["Rxa1+", "Kd2", "Kd7", "h8=Q", "Ke7", "Qxa1"];
+    let games = [&moves[..5], &moves].map(|moves| {
+        let start = position("4k3/7P/8/8/8/8/r7/Q3K3 b - - 0 1", CastlingRules::Standard);
+        let mut game = GameBuilder::new(Vec::new(), start.unwrap());
+        for san in moves {
+            game.play(san.parse().unwrap()).unwrap();
+        }
+        game.finish(Outcome::Unknown)
+    });
+    store(&path, &games)?;
+    let mut database = Database::open(&path)?;
+    for (positions, expected) in [(2, &[1, 2][..]), (3, &[2]), (4, &[])] {
+        let material = Condition::Material(MaterialQuery {
+            white: SideMaterial {
+                queens: 1..=1,
+                ..any()
+            },
+            black: any(),
+            bishops: None,
+            reversed: false,
+            positions: NonZeroUsize::new(positions).unwrap(),
+        });
+        let found = listed(&mut database, &[material])?;
+        assert_eq!(found, expected, "{positions} in a row");
+    }
+    Ok(())
+}
+
+#[test]
 fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
     let directory = Directory::new("bishops").unwrap();
     let path = directory.0.join("games");
@@ -1867,13 +2146,6 @@ fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
     games.extend(certain(Some("2003.11.02")));
     games.extend(certain(None));
     grow(&path, &games, 650).unwrap();
-    let any = || SideMaterial {
-        queens: 0..=9,
-        rooks: 0..=9,
-        bishops: 0..=9,
-        knights: 0..=9,
-        pawns: 0..=9,
-    };
     // Like a1, a square is dark if its file and its rank are both even or both odd.
     let is_dark = |square: Square| (square.file() + square.rank()).is_multiple_of(2);
     for squares in [BishopSquares::Same, BishopSquares::Opposite] {
@@ -1960,6 +2232,27 @@ fn games_with_pieces_on_their_squares_are_found_with_and_without_an_index() {
             assert_finds_among_few_and_all(&path, &games, &placement, &expected).unwrap();
         }
     }
+}
+
+#[test]
+fn a_reversed_placement_also_finds_the_other_side_with_the_same_pieces() -> Result<()> {
+    let directory = Directory::new("reversed-placement")?;
+    let path = directory.0.join("games");
+    // White reaches e5 with a pawn, then Black reaches e4. In the last game both stop one short.
+    let games = ["e4 d5 e5", "a3 e5 b3 e4", "e4 e5"]
+        .map(|moves| play(&[], moves, Outcome::Unknown).unwrap());
+    store(&path, &games)?;
+    let mut database = Database::open(&path)?;
+    for (reversed, expected) in [(false, &[1][..]), (true, &[1, 2])] {
+        let placement = Condition::Placement(PlacementQuery {
+            pieces: "8/8/8/4P3/8/8/8/8".parse().unwrap(),
+            exact: false,
+            reversed,
+        });
+        let found = listed(&mut database, &[placement])?;
+        assert_eq!(found, expected, "reversed: {reversed}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -2212,7 +2505,9 @@ fn copies_with_only_a_utc_date_count_once_across_an_earlier_and_a_new_index() {
 fn every_game_matches(test: &str, pgn: &[u8], condition: Condition) -> Result<()> {
     let directory = Directory::new(test)?;
     let path = directory.0.join("games");
-    let game = zobrist_core::pgn::read_single_game(pgn).ok_or("invalid game fixture")?;
+    let game = zobrist_core::pgn::read_single_game(pgn)
+        .ok_or("invalid game fixture")?
+        .game;
     let query = GameQuery {
         conditions: vec![condition],
         ..GameQuery::default()
@@ -2257,7 +2552,9 @@ fn an_average_half_a_point_below_the_limit_does_not_qualify() -> Result<()> {
     let path = directory.0.join("games");
     let games = [1999, 2000].map(|rating| {
         let pgn = format!("[WhiteElo \"{rating}\"]\n[BlackElo \"2000\"]\n\n1. e4 *");
-        zobrist_core::pgn::read_single_game(pgn.as_bytes()).unwrap()
+        zobrist_core::pgn::read_single_game(pgn.as_bytes())
+            .unwrap()
+            .game
     });
     store(&path, &games)?;
     let query = GameQuery {
@@ -2277,7 +2574,9 @@ fn a_higher_minimum_rating_changes_an_already_ordered_page() -> Result<()> {
     let path = directory.0.join("games");
     let games = [1500, 2500].map(|rating| {
         let pgn = format!("[WhiteElo \"{rating}\"]\n[BlackElo \"{rating}\"]\n\n1. e4 *");
-        zobrist_core::pgn::read_single_game(pgn.as_bytes()).unwrap()
+        zobrist_core::pgn::read_single_game(pgn.as_bytes())
+            .unwrap()
+            .game
     });
     store(&path, &games)?;
     let sources = [Database::open(&path)?];
