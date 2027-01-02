@@ -1,0 +1,37 @@
+name: trial
+on:
+  push:
+    branches: ['trial/found-by-its-name']
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [without, with]
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache: false
+          rustflags: ""
+      - if: matrix.library == 'without'
+        run: git checkout f834b60429f88a837abc7f8b5897f6ca48509778 -- crates/store/src && git diff --cached --stat
+      - name: Repeat the tests with several programs
+        shell: bash
+        run: |
+          cargo test --locked -p zobrist-store --test crash --no-run
+          end=$((SECONDS + 240))
+          for lane in 1 2 3; do
+            ( round=0; while (( SECONDS < end )); do round=$((round + 1))
+                cargo test -q --locked -p zobrist-store --test crash -- several_ > "lane$lane-$round.log" 2>&1 || touch failed
+              done; echo "LANE $lane: $round rounds" ) &
+          done; wait
+          cat lane*.log | grep -a 'Error:' | sed 's/[0-9][0-9]* games/N games/; s/only [0-9]*/only N/' | cut -c1-110 | sort | uniq -c | sed 's/^/KIND /'
+          cat lane*.log | grep -a 'Error:' | cut -c1-500 | awk '!seen[substr($0,1,60)]++' | sed 's/^/FIRST /'
