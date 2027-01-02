@@ -59,6 +59,123 @@ fn start_position(fen: &str) -> io::Result<ChessPosition> {
         .map_err(|faults| io::Error::other(format!("{faults:?}")))
 }
 
+/// A game as the library stored it when it could not read its `FEN` tag: with the tags, the usual
+/// start and the moves that somebody played from there.
+fn with_refused_fen(fen: &str, moves: &[&str]) -> Game {
+    let tags = [("White", "Ada"), ("FEN", fen), ("FEN", "8/8 w")];
+    let tags = tags.map(|(name, value)| Tag {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    });
+    let mut builder = GameBuilder::new(tags.to_vec(), ChessPosition::default());
+    for played in moves {
+        builder.play(played.parse().unwrap()).unwrap();
+    }
+    builder.finish(Outcome::Unknown)
+}
+
+type Edit = fn(&mut GameEditor, &Game);
+
+#[test]
+fn a_game_with_a_refused_start_position_can_be_written_after_every_edit() -> io::Result<()> {
+    let usual = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    let other = open("[White \"Ben\"]\n\n{Notes} 1. e4 {Centre} *")?;
+    let edits: [(Edit, &str); 6] = [
+        (
+            |editor, _| editor.play(at("e2"), at("e4"), None).unwrap(),
+            "1. e4 *\n",
+        ),
+        (
+            |editor, _| editor.set_comment("Mine").unwrap(),
+            "{Mine} *\n",
+        ),
+        (
+            |editor, other| assert!(editor.cite_game(other)),
+            "{Ben – ?} *\n",
+        ),
+        (
+            |editor, other| assert_eq!(editor.add_notes(other), Ok(true)),
+            "{Notes} 1. e4 {Centre} *\n",
+        ),
+        (
+            |editor, other| {
+                editor.insert_game(other).unwrap();
+            },
+            "1. e4 {Ben – ?} *\n",
+        ),
+        (
+            |editor, _| {
+                let moves = |editor: &mut GameEditor| editor.play(at("e2"), at("e4"), None);
+                editor.in_one_step(moves).unwrap();
+            },
+            "1. e4 *\n",
+        ),
+    ];
+    // Earlier versions also refused the second one, which has castling rights without the rooks
+    // and kings for them.
+    for fen in [
+        "nowhere",
+        "rnbq1bnr/ppppkppp/8/4p3/4P3/8/PPPPKPPP/RNBQ1BNR w KQkq - 2 3",
+    ] {
+        for (edit, moves) in edits {
+            let mut editor = GameEditor::new(with_refused_fen(fen, &[]));
+            // The tags say what was there as long as the game has nothing else.
+            editor.set_tag(EditableTag::Black, "Cy").unwrap();
+            let named =
+                format!("[White \"Ada\"]\n[Black \"Cy\"]\n[FEN \"{fen}\"]\n[FEN \"8/8 w\"]\n\n*\n");
+            assert_state(&editor, &[], &named)?;
+            edit(&mut editor, other.game());
+            let written = named.replace(fen, usual).replace("*\n", moves);
+            let place = editor.place().0.clone();
+            assert_state(&editor, &place, &written)?;
+            assert_eq!(open(&written)?.game(), editor.game());
+            assert!(editor.undo());
+            assert_state(&editor, &[], &named)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_edit_leaves_a_game_with_a_refused_start_position_as_it_was() {
+    let game = with_refused_fen("nowhere", &["e4"]);
+    let mut editor = GameEditor::new(game.clone());
+    assert_eq!(
+        editor.set_move_symbol(Some(MoveSymbol::Good)),
+        Err(AnnotationError::NoMove)
+    );
+    assert_eq!(editor.game(), &game);
+    assert_eq!((editor.edit_revision(), editor.can_undo()), (0, false));
+}
+
+#[test]
+fn a_known_move_keeps_what_can_be_redone_in_a_game_with_a_refused_start_position() {
+    let mut editor = GameEditor::new(with_refused_fen("nowhere", &["e4"]));
+    editor.set_comment("x").unwrap();
+    assert!(editor.undo());
+    editor.play(at("e2"), at("e4"), None).unwrap();
+    assert_eq!(editor.place(), &Place(vec![0]));
+    assert_eq!((editor.edit_revision(), editor.can_undo()), (2, false));
+    assert!(editor.redo());
+    assert_eq!(editor.comment().0, "x");
+}
+
+#[test]
+fn a_refused_start_position_comes_back_once_the_moves_are_gone() {
+    let game = with_refused_fen("nowhere", &[]);
+    let mut editor = GameEditor::new(game.clone());
+    let play_and_delete = |editor: &mut GameEditor| {
+        editor.play(at("e2"), at("e4"), None).unwrap();
+        editor.delete_rest_at(&Place::default())
+    };
+    editor.in_one_step(play_and_delete).unwrap();
+    assert_eq!(editor.game(), &game);
+    assert_eq!((editor.edit_revision(), editor.can_undo()), (0, false));
+    play_and_delete(&mut editor).unwrap();
+    assert_eq!(editor.game(), &game);
+    assert_eq!(editor.edit_revision(), 2);
+}
+
 #[test]
 fn resetting_the_start_position_replaces_the_moves_and_undo_restores_them() -> io::Result<()> {
     let original = "[White \"Alpha\"]\n\n1. e4 e5 *\n";
