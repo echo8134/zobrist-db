@@ -25,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = "crates/store/tests/crash"
-LEAST_FAULTS = 42
+LEAST_FAULTS = 43
 
 
 def run(*command, **options):

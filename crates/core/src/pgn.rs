@@ -74,36 +74,55 @@ pub fn read_export_record(source: &[u8], each: impl FnMut(Entry)) -> io::Result<
 /// malformed analyses at that many moves without excluding a game that fits in memory.
 const MAX_ANALYSIS_PLIES: usize = MAX_GAME_SIZE / size_of::<Node>();
 
-/// Whether [`read_single_game`] accepts the source.
+/// Whether the source contains one game that [`read_single_game`] can open.
+/// This can be true even when the reader skipped text. Use [`read_single_game`] to
+/// inspect the omissions before editing or rewriting the game.
 #[must_use]
 pub fn is_single_game(source: &[u8]) -> bool {
     read_single_game(source).is_some()
 }
 
-/// Reads one analysis. Refuses two games, a partial game, or a game over [`MAX_GAME_SIZE`].
+/// One game and the report of what could not be included in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingleGame {
+    /// The game that can be opened and edited.
+    pub game: Game,
+    /// What the reader skipped in the game. Show this before replacing the source.
+    pub left_out: LeftOut,
+}
+
+/// Reads one analysis, including a report of any skipped text. Returns `None` for
+/// multiple games, stray text, a missing result, a [`Problem`] or a game over [`MAX_GAME_SIZE`].
+/// Use [`read_games`] to also see `%` lines outside the game.
 #[must_use]
-pub fn read_single_game(source: &[u8]) -> Option<Game> {
+pub fn read_single_game(source: &[u8]) -> Option<SingleGame> {
     read_single_game_within(source, MAX_ANALYSIS_PLIES)
 }
 
-fn read_single_game_within(source: &[u8], max_plies: usize) -> Option<Game> {
+fn read_single_game_within(source: &[u8], max_plies: usize) -> Option<SingleGame> {
     let mut single = None;
-    let mut clean = true;
+    let mut only_one = true;
     read_entries(
         source,
         |entry| match entry {
             Entry::Game {
                 game,
                 problem: None,
+                left_out,
                 ..
-            } if single.is_none() => single = Some(*game),
-            Entry::Game { .. } | Entry::StrayText { .. } => clean = false,
+            } if single.is_none() => {
+                single = Some(SingleGame {
+                    game: *game,
+                    left_out,
+                });
+            }
+            Entry::Game { .. } | Entry::StrayText { .. } => only_one = false,
         },
         Input::Complete,
         max_plies,
     )
     .ok()?;
-    single.filter(|_| clean)
+    single.filter(|_| only_one)
 }
 
 #[derive(Clone, Copy)]
