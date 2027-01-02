@@ -90,8 +90,10 @@ jobs:
           CANDIDATE: ${{ needs.plan.outputs.candidate }}
           CONTROL: ${{ needs.plan.outputs.control }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends strace zstd
+          # The package lists are fetched only if the install needs them, and a package source
+          # that is down does not stop that.
+          packages() { sudo apt-get install -y --no-install-recommends strace zstd; }
+          packages || { sudo apt-get update -qq || true; packages; }
           python3 -B tools/second-checker/inputs.py --data "$RUNNER_TEMP/games" "$CANDIDATE" "$CONTROL"
           options=(--against "$CONTROL")
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -130,8 +132,10 @@ jobs:
         with: *games
       - name: Run clean controls and plant one fault at a time
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends strace zstd
+          # The package lists are fetched only if the install needs them, and a package source
+          # that is down does not stop that.
+          packages() { sudo apt-get install -y --no-install-recommends strace zstd; }
+          packages || { sudo apt-get update -qq || true; packages; }
           python3 -B tools/second-checker/inputs.py --data "$RUNNER_TEMP/games" "$CONTROL"
           python3 -B tools/second-checker/mutations.py --control "$CONTROL" --group ${{ matrix.group }} \
             --data "$RUNNER_TEMP/games" --out "$RUNNER_TEMP/results"

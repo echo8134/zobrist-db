@@ -81,7 +81,11 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152
           fallback: none
-      - run: sudo apt-get update --quiet && sudo apt-get install --yes --no-install-recommends strace
+      # The package lists are fetched only if the install needs them, and a package source that
+      # is down does not stop that.
+      - run: |
+          packages() { sudo apt-get install --yes --no-install-recommends strace; }
+          packages || { sudo apt-get update --quiet || true; packages; }
       # A full disk is a small one that a test mounts without being root.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: df -hT . /tmp && nproc && free -h

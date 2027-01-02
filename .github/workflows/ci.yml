@@ -29,8 +29,12 @@ jobs:
         with:
           tool: cargo-nextest@0.9.152,cargo-deny@0.22.3
           fallback: none
-      # The crash tests record every call of a save with it.
-      - run: sudo apt-get update --quiet && sudo apt-get install --yes --no-install-recommends strace
+      # The crash tests record every call of a save with it. The package lists are fetched only if
+      # the install needs them, and a package source that is down does not stop that. GitHub's
+      # machines carry sources that we do not use.
+      - run: |
+          packages() { sudo apt-get install --yes --no-install-recommends strace; }
+          packages || { sudo apt-get update --quiet || true; packages; }
       - run: scripts/check.sh --all
 
   # The gate above runs on Linux. These run the same tests on the other two systems that Zobrist is
