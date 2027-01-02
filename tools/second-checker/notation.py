@@ -48,6 +48,10 @@ def notation(t):
                 observed = observed.partition("\n")[2]
             games(t, f"{kind} {source}", observed, [expected or source])
             tried[area]+=1
+    single=observe(t,"parse","single",data=b"1. e4 note e5 *")
+    accepted,report,game=single.split("\n",2)
+    compare([accepted, report],["true",'left out skipped text "note"'],"single game with skipped text")
+    games(t,"single game with skipped text",game,["1. e4 e5 *"])
     escaped=observe(t,"parse","file",data=b"% extra\n1. e4 {} *\n\n% ignored\n1. d4 *\n")
     compare(escaped.splitlines().count("escaped"),2,"escaped lines")
     games(t,"escaped and empty comment",escaped.replace("escaped\n",""),["1. e4 {} *","1. d4 *"])
@@ -61,11 +65,8 @@ def notation(t):
     for n in (49999,50000,50001,50111):
         line = ("Nf3 Nf6 Ng1 Ng8 " * (n//4) + " ".join(["Nf3","Nf6","Ng1"][:n%4])+" *")
         observed=observe(t,"parse","single",data=line.encode())
-        if n>50000:
-            compare(observed,"false\n",f"analysis limit {n}")
-        else:
-            compare(observed.splitlines()[0],"true",f"analysis length {n}")
-            games(t,"single",observed.partition("\n")[2],[line])
+        compare(observed.splitlines()[0],"true",f"analysis length {n}")
+        games(t,"single",observed.partition("\n")[2],[line])
         tried["limit"]+=1
     coverage(tried,{"escaped":1,"notation":32,"fen":40,"tags":16,"file":2,"limit":4})
 
