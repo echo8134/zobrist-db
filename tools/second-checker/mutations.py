@@ -72,18 +72,26 @@ def exercise(case, trial, root, files):
         getattr(edges, case)(trial)
 
 
-def plant(root, sources, number):
-    _, module, *edits = FAULTS[number]
-    crate, _, name = module.partition("/")
+def site(number):
+    crate, _, name = FAULTS[number][1].partition("/")
     if not name:
-        crate, name = "store", module
-    path = root / f"crates/{crate}/src/{name}.rs"
-    data = sources[path]
+        crate, name = "store", crate
+    return f"crates/{crate}/src/{name}.rs"
+
+
+def changed(original, number):
+    _, module, *edits = FAULTS[number]
+    data = original
     for old, new in zip(edits[::2], edits[1::2], strict=True):
         require(old != new and data.count(old.encode()) == 1, f"F{number:02} edit site {module}")
         data = data.replace(old.encode(), new.encode())
-    require(data != sources[path], f"F{number:02} did not change {module}")
-    sources[path] = data
+    require(data != original, f"F{number:02} did not change {module}")
+    return data
+
+
+def plant(root, sources, number):
+    path = root / site(number)
+    data = sources[path] = changed(sources[path], number)
     path.write_bytes(data)
     return hashlib.sha256(data).hexdigest()
 
