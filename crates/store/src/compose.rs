@@ -1931,14 +1931,18 @@ mod tests {
                                     now.fetch_sub(1, SeqCst);
                                     saves += 1;
                                 }
-                                // Only saves have been there, so nobody has to move anything. All
-                                // drives of Windows have locks, so its folders do not count.
+                                // Only saves have been there, so nobody has to move anything. On
+                                // Windows all drives have locks, and no save leaves a folder.
                                 Err(refused) => {
                                     let is_busy = refused.kind() == io::ErrorKind::WouldBlock
                                         || refused
                                             .to_string()
                                             .contains("Another program is saving");
-                                    assert!(is_busy || cfg!(windows), "{savers:?}: {refused}");
+                                    let has_folders = savers != [true; 4];
+                                    assert!(
+                                        is_busy || cfg!(windows) && has_folders,
+                                        "{savers:?}: {refused:?}"
+                                    );
                                     std::thread::yield_now();
                                 }
                             }
@@ -2013,6 +2017,55 @@ mod tests {
         fs::write(lock.join("notes"), "my notes")?;
         drop(running);
         assert_eq!(fs::read(lock.join("notes"))?, b"my notes");
+        Ok(())
+    }
+
+    /// A virus scanner can look at the lock while its save ends. Windows then keeps the name until the
+    /// look is over, and denies all access to it.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_is_busy_while_windows_deletes_the_lock_of_another_one() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let root = StagingDirectory::beside(&env::temp_dir().join("deleted-lock.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let lock = root.0.join(".games.pgn.zobrist-lock");
+        let running = replace_alone(&path, true)?;
+        let look = File::options().access_mode(0).open(&lock)?;
+        drop(running);
+        let refused = replace_alone(&path, true).map(drop);
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(look);
+        replace_alone(&path, true).map(drop)
+    }
+
+    /// Most users can create folders in `C:\`, but no files.
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_right_is_not_taken_for_another_save() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("no-right.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let lock = root.0.join(".games.pgn.zobrist-lock");
+        // Nobody may write into this file, or create a file in this folder.
+        let deny = |path: &Path| -> io::Result<()> {
+            let mut icacls = process::Command::new("icacls");
+            let done = icacls.arg(path).args(["/deny", "*S-1-1-0:(WD)"]).output()?;
+            assert!(done.status.success(), "{done:?}");
+            Ok(())
+        };
+        fs::write(&lock, "")?;
+        deny(&lock)?;
+        let refused = replace_alone(&path, true).map(drop).unwrap_err();
+        assert!(refused.to_string().contains("is in the way"), "{refused}");
+        fs::remove_file(&lock)?;
+
+        fs::write(&lock, "")?;
+        deny(&root.0)?;
+        // What a stopped save has left is free there too.
+        replace_alone(&path, true).map(drop)?;
+        assert!(!lock.try_exists()?);
+        let refused = crate::add_pgn_game(&path, &game("ours"), None).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         Ok(())
     }
 
