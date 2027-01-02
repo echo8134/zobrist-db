@@ -1144,28 +1144,46 @@ fn is_empty_file(path: &Path) -> io::Result<bool> {
     Ok(found.is_file() && found.len() == 0)
 }
 
+/// Whether this is what a save can have left: an empty file, or a folder with nothing but empty
+/// folders.
+fn is_left_by_a_save(lock: &Path) -> io::Result<bool> {
+    let found = fs::symlink_metadata(lock)?;
+    if !found.is_dir() {
+        return Ok(found.is_file() && found.len() == 0);
+    }
+    for inside in fs::read_dir(lock)? {
+        let inside = inside?;
+        if !inside.file_type()?.is_dir() || fs::read_dir(inside.path())?.next().is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Explains why nothing was saved. The player may delete only what a save can have left.
 fn in_the_way(lock: &Path) -> io::Error {
-    let is_empty =
-        |folder: PathBuf| fs::read_dir(folder).is_ok_and(|mut inside| inside.next().is_none());
-    let is_left = match fs::symlink_metadata(lock) {
-        // The other save has just removed it.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let advice = match is_left_by_a_save(lock) {
+        // The other save has removed it since the first look. The next one can already have put a
+        // file in the place of the folder.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
             return io::ErrorKind::WouldBlock.into();
         }
-        Ok(found) if found.is_dir() => fs::read_dir(lock).is_ok_and(|mut inside| {
-            inside.all(|entry| entry.is_ok_and(|entry| is_empty(entry.path())))
-        }),
-        found => found.is_ok_and(|found| found.is_file() && found.len() == 0),
-    };
-    let advice = if is_left {
-        "Another program is saving this file, or a stopped one has left it. If no other program is \
-         saving, delete it and try again."
-    } else {
-        "A save needs this name for a moment. Move or rename what is there, and try again."
+        Ok(true) => {
+            "Another program is saving this file, or a stopped one has left it. If no other program \
+             is saving, delete it and try again."
+        }
+        Ok(false) | Err(_) => {
+            "A save needs this name for a moment. Move or rename what is there, and try again."
+        }
     };
     io::Error::other(format!(
-        "Nothing was saved, because {} is in the way. {advice}",
+        "Nothing was saved, because {} is in the way. Your file manager may hide it, because its \
+         name begins with a dot. {advice}",
         lock.display()
     ))
 }
@@ -1226,7 +1244,15 @@ pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceL
             // A file with content belongs to somebody else.
             is_empty_file(&path_of_lock).and_then(|is_empty| {
                 if is_empty {
-                    options.open(&path_of_lock)
+                    // Another user can have left it, or a folder has taken its place since.
+                    options.open(&path_of_lock).map_err(|error| {
+                        use io::ErrorKind::{IsADirectory, PermissionDenied};
+                        if matches!(error.kind(), IsADirectory | PermissionDenied) {
+                            in_the_way(&path_of_lock)
+                        } else {
+                            error
+                        }
+                    })
                 } else {
                     Err(in_the_way(&path_of_lock))
                 }
