@@ -371,6 +371,8 @@ pub struct State {
     /// The number of the current move, or nothing at the start.
     pub current: Option<usize>,
     marked: Vec<Marked>,
+    /// What the `FEN` tag said when the game was opened, if nobody can read it.
+    refused_fen: Option<String>,
 }
 
 impl State {
@@ -445,6 +447,22 @@ impl State {
             from = Some(played);
         }
         Ok(())
+    }
+
+    /// A `FEN` tag that nobody can read stays as long as the game has only tags. No reader could
+    /// read a move or a comment behind it, so it names the start then.
+    fn name_start(&mut self) {
+        let has_only_tags = self.game.moves.is_empty() && self.game.comments.is_empty();
+        let mut tags = self.game.tags.iter_mut();
+        if let Some(refused) = &self.refused_fen
+            && let Some((_, fen)) = tags.find(|(name, _)| name == "FEN")
+        {
+            *fen = if has_only_tags {
+                refused.clone()
+            } else {
+                self.game.start.fen()
+            };
+        }
     }
 
     /// Goes to the last of these moves that the game still has.
@@ -572,8 +590,11 @@ pub struct Model {
 
 impl Model {
     pub fn new(game: Content, revision: usize) -> Self {
+        let fen = game.tags.iter().find(|(name, _)| name == "FEN");
+        let refused_fen = fen.map(|(_, fen)| fen.clone());
         Self {
             now: State {
+                refused_fen: refused_fen.filter(|fen| fen.parse::<WrittenPosition>().is_err()),
                 game,
                 current: None,
                 marked: Vec::new(),
@@ -590,6 +611,9 @@ impl Model {
         let mut next = self.now.clone();
         edit(&mut next)?;
         drop_comments_without_place(&mut next.game.moves);
+        if next.game != self.now.game {
+            next.name_start();
+        }
         let before = mem::replace(&mut self.now, next);
         if self.now.game == before.game {
             return Ok(false);
@@ -746,6 +770,7 @@ impl Model {
             game.result = Outcome::Unknown;
             state.current = None;
             state.marked.clear();
+            state.refused_fen = None;
             Ok(())
         })
     }

@@ -1975,7 +1975,7 @@ fn refuses_start_positions_the_tags_cannot_reproduce() {
 }
 
 #[test]
-fn keeps_a_damaged_empty_game_but_refuses_moves_a_bad_fen_would_hide() {
+fn keeps_a_damaged_empty_game_and_the_moves_that_a_bad_fen_would_hide() {
     let tags = vec![tag("FEN", "broken")];
     let mut builder = GameBuilder::new(tags, ChessPosition::default());
     let mut output = Vec::new();
@@ -1983,10 +1983,11 @@ fn keeps_a_damaged_empty_game_but_refuses_moves_a_bad_fen_would_hide() {
     assert_eq!(output, b"[FEN \"broken\"]\n\n*\n");
     builder.play("e4".parse().unwrap()).unwrap();
     let game = builder.finish(Outcome::Unknown);
-    assert_eq!(
-        pgn::write_game(&game, io::sink()).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+    output.clear();
+    pgn::write_game(&game, &mut output).unwrap();
+    let start = WrittenPosition::start();
+    assert_eq!(output, format!("[FEN \"{start}\"]\n\n1. e4 *\n").as_bytes());
+    assert_eq!(pgn::read_single_game(&output), Some(game));
 }
 
 #[test]
