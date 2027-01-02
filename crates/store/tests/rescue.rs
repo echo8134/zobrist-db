@@ -486,6 +486,41 @@ fn a_report_about_lost_saves_is_never_better_than_the_truth() -> Result<()> {
 }
 
 #[test]
+fn a_start_that_names_another_save_at_the_same_place_is_not_taken_for_damage() -> Result<()> {
+    let directory = Directory::new("same-place")?;
+    let path = directory.0.join("games.zobrist");
+    let games: Vec<_> = (0..3).map(game).collect::<Result<_>>()?;
+    let base = saved(&path, 3, &games)?;
+    // Two copies of a database each get a game of the same size.
+    let result = |result: &str| -> Result<(Vec<Game>, Vec<u8>)> {
+        let text = format!("[White \"Player\"]\n\n1. e4 e5 {result}");
+        let added = pgn::read_single_game(text.as_bytes()).ok_or("no game")?;
+        fs::write(&path, &base)?;
+        append_database_game(&path, &added.game)?;
+        Ok(([&games[..], &[added.game]].concat(), fs::read(&path)?))
+    };
+    let (_, newer) = result("1-0")?;
+    let (games, mut bytes) = result("0-1")?;
+    let (saved, _) = Database::open(&path)?.saves().next().ok_or("no save")??;
+    assert_eq!(number(&newer, 12)?, number(&bytes, 12)?);
+    assert_ne!(newer[24..28], bytes[24..28]);
+
+    // Only the first page of one of them has reached the other one.
+    bytes[..28].copy_from_slice(&newer[..28]);
+    fs::write(&path, &bytes)?;
+    let (rescue, found) = rescued(&path)?;
+    assert_eq!(compare(&rescue, &found, &games)?, 4);
+    let save = RescuedSave::Earlier {
+        saved,
+        games_in_last_save: None,
+    };
+    assert_eq!(rescue.save, save);
+    assert_eq!(rescue.missing_games(), None);
+    assert!(!rescue.is_complete());
+    Ok(())
+}
+
+#[test]
 fn the_end_of_an_older_longer_file_says_nothing_about_the_last_save() -> Result<()> {
     let directory = Directory::new("longer")?;
     let path = directory.0.join("games.zobrist");
