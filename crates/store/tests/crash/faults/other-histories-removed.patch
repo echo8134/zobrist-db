@@ -4,12 +4,12 @@ Noticed by: unsynced_folder_others
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -169,7 +169,7 @@
-                 if let Err(error) = sync_name(&parent) {
-                     // What a failed sync has lost no later one saves, so the next save has to write
-                     // the name again. This does nothing if another file has its folder there.
--                    fs::remove_dir(&parent).ok();
-+                    fs::remove_dir_all(&parent).ok();
-                     return Err(failed(error));
-                 }
-                 // Racing creators publish a whole folder, including the immutable owner. All of them
+@@ -341,7 +341,7 @@
+     if let Err(error) = sync_name(&shared) {
+         // What a failed sync has lost no later one saves, so the next save has to write the name
+         // again. This does nothing if another file has its folder there.
+-        fs::remove_dir(&shared).ok();
++        fs::remove_dir_all(&shared).ok();
+         return Err(error);
+     }
+     Ok(())

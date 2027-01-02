@@ -28,8 +28,8 @@ pub const PGN: &str = "club.pgn";
 pub const SAME_KEY: [&str; 2] = ["587fd3befe5c6ffa.pgn", "e2f3679cc5968d27.pgn"];
 /// A symbolic link to the database, in the folder above that of the player.
 pub const LINK: &str = "link.zobrist";
-/// Where the history of PGN files lies.
-pub const DATA: &str = "data";
+/// Where the history of PGN files lies. The library creates both folders.
+pub const DATA: &str = "data/app";
 /// The same for another program.
 pub const OTHER_DATA: &str = "other-data";
 

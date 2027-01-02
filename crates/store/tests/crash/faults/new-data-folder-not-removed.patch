@@ -1,0 +1,14 @@
+A new data folder stays there after a failed sync of its name, which no later sync makes up for.
+Noticed by: unsynced_folder_history
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -415,7 +415,6 @@
+         return if unreadable { Ok(()) } else { Err(error) };
+     }
+     // The next save writes the name again. This does nothing if something is in there by now.
+-    fs::remove_dir(folder).ok();
+     if unreadable {
+         return Err(io::Error::other(format!(
+             "Allow reading {}, or create {} yourself.",

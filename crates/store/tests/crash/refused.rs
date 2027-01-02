@@ -3,11 +3,11 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::fs;
+use std::{fs, iter};
 
 use crate::crashes::{Verdict, read_file};
 use crate::disk::{Disk, Effort, find};
-use crate::plan::{Action, Plan};
+use crate::plan::{Action, DATA, Plan};
 use crate::trace::{Call, KILLED, Refusal, Replay, Step, record};
 use crate::{Counts, Directory, Random, Result, Tree, fault, saver, write_tree};
 
@@ -39,7 +39,12 @@ pub fn refuse_folder_sync(name: &str) -> Result<Counts> {
     for plan_name in plans {
         let plan = Plan::named(plan_name)?;
         let folder = Directory::new(name)?;
-        let start = plan.start(&folder.root())?;
+        let mut start = plan.start(&folder.root())?;
+        // For a new data folder the library also syncs the folder of the files, but that says
+        // nothing about a game. `refuse_history_sync` refuses that one.
+        for (at, _) in DATA.match_indices('/').chain([(DATA.len(), "")]) {
+            start.insert(DATA[..at].to_owned(), None);
+        }
         let (calls, _) = save(plan_name, &folder, &start, &plan.unknown)?;
         let syncs: Vec<_> = calls.iter().filter(|call| syncs_root(call)).collect();
         if syncs.len() < plan.steps.len() {
@@ -73,7 +78,7 @@ fn syncs_root(call: &Call) -> bool {
 }
 
 /// The folders whose sync saves the names that lead to the history of a file.
-const ABOVE_HISTORY: [&str; 2] = ["fsync data/pgn-history", "fsync data"];
+const ABOVE_HISTORY: [&str; 3] = ["fsync data/app/pgn-history", "fsync data/app", "fsync data"];
 
 /// Refuses each sync of a name that leads to a new history folder, or stops the program before it.
 /// The next save has to make up for that, or a power cut can still take the earlier states of the
@@ -109,15 +114,22 @@ pub fn refuse_history_sync(name: &str) -> Result<Counts> {
     };
     // Once the names are safe, no save waits for them again, also not that of another program.
     let (calls, syncs, reports) = saves(&[&[], &[]])?;
-    if syncs != [2, 0, 0, 0, 0, 0] || reports != ["done"; 6] {
+    if syncs != [3, 0, 0, 0, 0, 0] || reports != ["done"; 6] {
         return Err(fault(format!(
             "{syncs:?} syncs, and the library says {reports:?}"
         )));
     }
-    let refused = calls
+    // The folder of the player's files holds the first new one. Each save syncs it, but this one
+    // comes before the next new folder.
+    let before = calls
+        .iter()
+        .take_while(|call| call.text != format!("mkdir {DATA}"));
+    let first = before.filter(|call| syncs_root(call)).last();
+    let first = first.ok_or_else(|| fault("the name of the first new folder is not synced"))?;
+    let others = calls
         .iter()
         .filter(|call| ABOVE_HISTORY.contains(&call.text.as_str()));
-    for sync in refused {
+    for sync in iter::once(first).chain(others) {
         let refusal = |error| Refusal {
             call: sync.name.clone(),
             number: Some(sync.number),
@@ -163,7 +175,7 @@ fn check_states(disk: &Disk, promised: usize) -> Result<u64> {
     };
     let crashes = disk.crashes(EFFORT, &mut Random::new(1));
     for (names, order) in &crashes {
-        let history = find(names, "data/pgn-history");
+        let history = find(names, &format!("{DATA}/pgn-history"));
         let folders = names
             .iter()
             .filter(|((above, _), _)| Some(*above) == history);

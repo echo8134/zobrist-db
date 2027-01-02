@@ -1373,6 +1373,50 @@ fn keeps_distinct_owners_when_two_path_keys_collide() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+/// Nobody can wait for the name of a new folder if the one above it cannot be read. A folder that was
+/// there before needs no such wait.
+#[cfg(unix)]
+#[test]
+fn keeps_no_history_in_a_new_folder_whose_name_may_get_lost() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = target("unreadable-folder-above");
+    let above = root.join("above");
+    fs::create_dir_all(above.join("found"))?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let (old, new) = (game(OLD_GAME)?, game(NEW_GAME)?);
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o300))?;
+    let readable = fs::read_dir(&above).is_ok();
+    let save = |folder, game: &Game, held: &Game| {
+        let data = above.join(folder);
+        replace_pgn_game(
+            &file,
+            NonZeroU64::MIN,
+            game,
+            Some(held),
+            Some(history(&data)),
+        )
+    };
+    let in_new = save("new", &new, &old);
+    let in_found = save("found", &old, &new);
+    let left = above.join("new").try_exists();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o700))?;
+    let later = save("new", &new, &old)?;
+    if readable {
+        // This user may read everything.
+        return Ok(());
+    }
+    let warning = in_new?.unwrap();
+    let advice = format!("Allow reading {}, or create", above.display());
+    assert!(warning.contains(&advice), "{warning}");
+    assert!(!left?);
+    assert_eq!(in_found?, None);
+    assert_eq!(later, None);
+    assert_eq!(pgn_states(&file, &above.join("found"))?.len(), 1);
+    assert_eq!(pgn_states(&file, &above.join("new"))?.len(), 1);
+    Ok(())
+}
+
 /// A power cut can take the folder of the first file, or only what is in it.
 #[test]
 fn a_missing_history_folder_hides_no_other_with_the_same_key() -> io::Result<()> {

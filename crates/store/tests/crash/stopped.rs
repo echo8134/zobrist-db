@@ -444,7 +444,7 @@ pub fn stop_without_locks(name: &str) -> Result<Counts> {
                 .map(|entry| Ok(entry?.file_name()))
                 .collect::<Result<Vec<_>>>()?;
             left.retain(|entry| {
-                ![DATA, OTHER_DATA, "tmp", PGN]
+                !["data", OTHER_DATA, "tmp", PGN]
                     .iter()
                     .any(|own| entry == own)
             });

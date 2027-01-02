@@ -163,15 +163,7 @@ impl StateFolder {
                 if !create {
                     return Ok(None);
                 }
-                fs::create_dir_all(&parent).map_err(failed)?;
-                // A file gets a folder in there only after this, so later saves need no such sync.
-                #[cfg(unix)]
-                if let Err(error) = sync_name(&parent) {
-                    // What a failed sync has lost no later one saves, so the next save has to write
-                    // the name again. This does nothing if another file has its folder there.
-                    fs::remove_dir(&parent).ok();
-                    return Err(failed(error));
-                }
+                create_shared_folder(root).map_err(failed)?;
                 // Racing creators publish a whole folder, including the immutable owner. All of them
                 // take the first free place, and no place becomes free again while programs run.
                 let path = name(first);
@@ -336,6 +328,25 @@ impl StateFolder {
     }
 }
 
+/// Creates the folder for the histories of all files. A file gets a folder in there only after this,
+/// so later saves need no such sync.
+fn create_shared_folder(root: &Path) -> io::Result<()> {
+    let shared = root.join("pgn-history");
+    #[cfg(unix)]
+    if !shared.try_exists()? {
+        create_folder(&std::path::absolute(root)?)?;
+    }
+    fs::create_dir_all(&shared)?;
+    #[cfg(unix)]
+    if let Err(error) = sync_name(&shared) {
+        // What a failed sync has lost no later one saves, so the next save has to write the name
+        // again. This does nothing if another file has its folder there.
+        fs::remove_dir(&shared).ok();
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// A new folder with its owner, beside the place where it belongs.
 fn staged_folder(path: &Path, owner: &[u8]) -> io::Result<StagingDirectory> {
     let staging = StagingDirectory::beside(path)?;
@@ -380,6 +391,39 @@ fn next_collision(parent: &Path, key: &str, after: u64) -> io::Result<Option<u64
 #[cfg(unix)]
 fn sync_name(folder: &Path) -> io::Result<()> {
     crate::Folder::of(folder)?.sync()
+}
+
+/// Creates a folder and those above it that are missing. The name of each is on the disk before
+/// anything comes into it, so a folder that holds something has been through this.
+#[cfg(unix)]
+fn create_folder(folder: &Path) -> io::Result<()> {
+    let Some(above) = folder.parent() else {
+        return Ok(());
+    };
+    let create = !folder.try_exists()?;
+    if create {
+        create_folder(above)?;
+        fs::create_dir_all(folder)?;
+    }
+    // A program that was stopped can have created a folder that is found here.
+    let Err(error) = sync_name(folder) else {
+        return Ok(());
+    };
+    let unreadable = error.kind() == ErrorKind::PermissionDenied;
+    if !create {
+        // Somebody else has set up a folder above that nobody may list, and this one in it.
+        return if unreadable { Ok(()) } else { Err(error) };
+    }
+    // The next save writes the name again. This does nothing if something is in there by now.
+    fs::remove_dir(folder).ok();
+    if unreadable {
+        return Err(io::Error::other(format!(
+            "Allow reading {}, or create {} yourself.",
+            above.display(),
+            folder.display()
+        )));
+    }
+    Err(error)
 }
 
 struct Capture {
