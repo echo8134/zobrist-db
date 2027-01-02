@@ -387,6 +387,10 @@ tests! {
         unsynced_folder_all "unsynced-folder/all"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    refused::refuse_history_sync {
+        unsynced_folder_history "unsynced-folder/history"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::stop_at_each_call {
         stopped_create "stopped/create"
         stopped_append "stopped/append"

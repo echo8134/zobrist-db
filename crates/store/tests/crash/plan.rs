@@ -692,13 +692,22 @@ fn pgn_plan(
     [first, second]: [Game; 2],
     some: Vec<Game>,
 ) -> Result<(Vec<Action>, Vec<Action>)> {
-    let mut prepare = vec![Action::PgnAddMany(PGN, many)];
+    let mut prepare = vec![Action::PgnAddMany(PGN, many.clone())];
     let steps = match operation {
         "pgn-create" => {
             prepare.clear();
             vec![Action::PgnAdd(PGN, first), Action::PgnAdd(PGN, second)]
         }
         "pgn-add" => vec![Action::PgnAdd(PGN, first), Action::PgnAdd(PGN, second)],
+        // The file is there, but nobody has kept an earlier state of it yet.
+        "pgn-first-history" => {
+            prepare = vec![
+                Action::Create(DATABASE, many),
+                Action::Export(DATABASE, PGN),
+            ];
+            let adds = some.into_iter().map(|game| Action::PgnAdd(PGN, game));
+            adds.collect()
+        }
         "pgn-add-many" => vec![Action::PgnAddMany(PGN, some)],
         "pgn-batch" => vec![Action::PgnBatch(PGN, some)],
         "pgn-replace" => vec![
