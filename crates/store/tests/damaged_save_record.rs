@@ -115,6 +115,9 @@ fn a_damaged_record_is_reported_and_keeps_nobody_from_the_games() -> Result<()> 
                 matches!(database.verify(), Err(OpenError::Damaged)),
                 "{case}"
             );
+            database
+                .verify_games()
+                .map_err(|error| format!("{case}: {error}"))?;
             // Nobody can read the saves before the damaged one, and nothing takes their place.
             let mut listed = database.saves();
             for save in &saves[..place] {
@@ -152,6 +155,21 @@ fn a_damaged_record_is_reported_and_keeps_nobody_from_the_games() -> Result<()> 
         }
     }
     assert_eq!(tried, 2 * 36 * 3);
+
+    // With a damaged game as well, nothing is exported.
+    let mut changed = bytes.clone();
+    changed[records(&bytes, 36)?[1].start] ^= 1;
+    // The newest state names the offset of its first segment behind its 68 other bytes.
+    let segment = number(&bytes, number(&bytes, 12)? + 68)?;
+    for at in segment..segment + 8 {
+        let mut changed = changed.clone();
+        changed[at] ^= 1;
+        fs::write(&path, &changed)?;
+        let checked = Database::open(&path)?.verify_games();
+        assert!(matches!(checked, Err(OpenError::Damaged)), "byte {at}");
+        assert!(exported(&path).is_err(), "byte {at}");
+        assert!(!path.with_extension("pgn").exists(), "byte {at}");
+    }
     Ok(())
 }
 
