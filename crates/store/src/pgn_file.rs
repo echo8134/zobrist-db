@@ -873,7 +873,8 @@ fn destination_by(
         match target.read_link() {
             Ok(destination) => target.set_file_name(destination),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(target),
-            Err(error) => return Err(error),
+            // Another save has created the file since the first look, so it is no link.
+            Err(_) => return look(&target),
         }
     }
 }
