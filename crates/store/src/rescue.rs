@@ -1,13 +1,22 @@
 //! Takes the games that can still be read out of a damaged database.
 //!
-//! Every block has a checksum, so what is read is what was saved. What a rescue adds is to go on
-//! behind a damaged block. It does so only from places that the file names itself: the start of
-//! each segment, whose rows, moves and annotations belong to the same games, and the games whose
-//! places an index holds.
+//! The header names the state of a save, the state has a checksum for the block table of each
+//! segment, and the table has one for each block. What is read along this chain is what was saved.
+//! A rescue adds two ways to go on where the chain is broken:
+//!
+//! - It reads the blocks of a table that is damaged itself. They fit their checksums there, but the
+//!   table can be that of another save, with the blocks that belong to it.
+//! - It takes places and tag values from an index. Nothing ties an index to its games, because a
+//!   wrong one costs a search only time.
+//!
+//! What comes from there can be wrong, so the rescue keeps track of it and names these games. They
+//! are not confirmed by what follows, even if the reading ends where it should: two games that
+//! changed places, or a start in the middle of a row, can lead to the same end.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
+use std::mem;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::slice;
@@ -16,19 +25,27 @@ use std::sync::Arc;
 use zobrist_core::game::{Game, GameBuilder, Tag};
 use zobrist_core::rules::ChessPosition;
 
-use crate::codec::{Header, damaged, read_number, read_texts, skip_annotations};
-use crate::storage::{ANNOTATIONS, GAMES, MOVES, NAMES, PartReader, Place, Source, State, VALUES};
+use crate::codec::{
+    Header, MAX_STORED_GAME_SIZE, damaged, read_number, read_texts, skip_annotations,
+};
+use crate::storage::{
+    ANNOTATIONS, GAMES, MOVES, NAMES, PartReader, Place, Save, Source, State, StoredSegment, VALUES,
+};
 use crate::{Database, DatabaseWriter, MAGIC, OpenError, PendingWrite, VERSION};
 
 /// What a rescue could save. A game that is in none of these lists came out exactly as it was
 /// saved. Unless [`is_complete`](Self::is_complete) says so, the new database is not a full copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[must_use = "it names the games that are missing or not complete"]
+#[must_use = "it names the games that are missing, not complete or maybe wrong"]
 pub struct Rescue {
-    /// How many games the new database has. Those that lack something count too.
+    /// How many games the new database has. Those that lack something or may be wrong count too.
     pub games: u64,
     /// The games in the new database that lack something, in ascending order.
     pub incomplete: Vec<IncompleteGame>,
+    /// The games in the new database that may be wrong, in ascending order. What told where they
+    /// lie is damaged itself, so they can be as in an older version of the file, or mixed up with
+    /// another game. A game can be incomplete as well.
+    pub maybe_wrong: Vec<MaybeWrongGame>,
     /// The games that are not in the new database, in ascending order.
     pub missing: Vec<MissingGames>,
     /// Which save of the damaged database the games are from.
@@ -39,17 +56,27 @@ impl Rescue {
     /// Whether the new database has every game of the last save without any change.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.incomplete.is_empty() && self.missing.is_empty() && self.save == RescuedSave::Last
+        self.incomplete.is_empty()
+            && self.maybe_wrong.is_empty()
+            && self.missing.is_empty()
+            && self.save == RescuedSave::Last
     }
 
-    /// How many games of that save are not in the new database.
+    /// How many games of the last save are not in the new database, also those that an earlier save
+    /// did not have yet. `None` if the file no longer tells how many games the last save had.
     #[must_use]
-    pub fn missing_games(&self) -> u64 {
+    pub fn missing_games(&self) -> Option<u64> {
+        if let RescuedSave::Earlier {
+            games_in_last_save, ..
+        } = self.save
+        {
+            return games_in_last_save?.checked_sub(self.games);
+        }
         let counts = self.missing.iter().map(|missing| {
             let (first, last) = (missing.numbers.start(), missing.numbers.end());
             last - first + 1
         });
-        counts.sum()
+        Some(counts.sum())
     }
 }
 
@@ -75,13 +102,22 @@ pub struct Lacks {
     pub annotations: bool,
 }
 
+/// A rescued game that nothing proves to be as it was saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaybeWrongGame {
+    /// The number that the game had in the damaged database.
+    pub number: u64,
+    /// Its number in the new one.
+    pub new_number: u64,
+}
+
 /// Games whose moves could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingGames {
     /// The numbers that the games had in the damaged database.
     pub numbers: RangeInclusive<u64>,
     /// The tags that can still be read, so that the player can look for the game elsewhere. Only an
-    /// entry for a single game has them.
+    /// entry for a single game has them, and only if they are certain.
     pub known_tags: Vec<Tag>,
 }
 
@@ -101,22 +137,31 @@ pub enum RescuedSave {
     Earlier {
         /// When it was saved.
         saved: u64,
+        /// How many games the last save had, if the file still tells. That save can also be one
+        /// that was never finished.
+        games_in_last_save: Option<u64>,
     },
 }
 
 /// Writes every game that can still be read in a damaged database into a new one, and says which
-/// games are missing or not complete. The damaged file stays as it is.
+/// games are missing, not complete or maybe wrong. The damaged file stays as it is.
 ///
 /// Nothing else gives out a part of a database: an export or a backup of a damaged one is refused.
-/// The new database has an ID of its own, because its games can have other numbers. If no game can
-/// be read, there is no new database. The owner must call [`PendingWrite::finish`] afterwards.
+/// The new database has an ID of its own, because its games can have other numbers. If a damaged
+/// database has no game that can be read, there is no new one. The owner must call
+/// [`PendingWrite::finish`] afterwards.
 pub fn rescue_games(damaged: &Path, target: &Path, task: &PendingWrite) -> io::Result<Rescue> {
-    let (database, save) = last_readable(File::open(damaged)?).map_err(io::Error::other)?;
+    rescue(Source::new(File::open(damaged)?), target, task)
+}
+
+fn rescue(damaged: Source, target: &Path, task: &PendingWrite) -> io::Result<Rescue> {
+    let (database, save) = last_readable(damaged, task)?;
     let mut output = DatabaseWriter::create_for_task(target, task)?;
-    let mut games = Games::of(&database)?;
+    let mut games = Games::of(&database, task)?;
     let mut rescue = Rescue {
         games: 0,
         incomplete: Vec::new(),
+        maybe_wrong: Vec::new(),
         missing: Vec::new(),
         save,
     };
@@ -124,15 +169,21 @@ pub fn rescue_games(damaged: &Path, target: &Path, task: &PendingWrite) -> io::R
     for index in 0..database.game_count() {
         task.check()?;
         let number = index + 1;
-        let (game, lacks) = match games.read(index)? {
+        let Found { game, lacks, sure } = match games.read(index)? {
             Ok(found) => found,
-            Err(tags) => {
-                rescue.miss(number, tags);
+            Err(known_tags) => {
+                rescue.miss(number, known_tags);
                 continue;
             }
         };
         output.push(&game)?;
         rescue.games += 1;
+        let new_number = rescue.games;
+        if !sure {
+            rescue
+                .maybe_wrong
+                .push(MaybeWrongGame { number, new_number });
+        }
         if lacks != Lacks::default() {
             let lacks = known.get(&lacks).cloned().unwrap_or_else(|| {
                 let lacks = Arc::new(lacks);
@@ -141,12 +192,13 @@ pub fn rescue_games(damaged: &Path, target: &Path, task: &PendingWrite) -> io::R
             });
             rescue.incomplete.push(IncompleteGame {
                 number,
-                new_number: rescue.games,
+                new_number,
                 lacks,
             });
         }
     }
-    if rescue.games == 0 && !rescue.missing.is_empty() {
+    games.find(database.game_count())?;
+    if rescue.games == 0 && !rescue.is_complete() {
         return Err(io::Error::other(OpenError::Damaged));
     }
     output.finish_for_task(task, || ())?;
@@ -172,40 +224,66 @@ impl Rescue {
 }
 
 /// Opens the last save that can be read.
-fn last_readable(file: File) -> Result<(Database, RescuedSave), OpenError> {
-    let source = Arc::new(Source::new(file));
-    let named = Place::newest(&source, VERSION);
-    if let Ok(place) = named
+fn last_readable(source: Source, task: &PendingWrite) -> io::Result<(Database, RescuedSave)> {
+    let source = Arc::new(source);
+    let size = source.file.metadata()?.len();
+    let named = match Place::newest(&source, VERSION) {
+        // What another version has written can mean something else.
+        Err(error @ OpenError::Version { .. }) => return Err(io::Error::other(error)),
+        Err(error @ OpenError::NotDatabase) if !has_version(&source) => {
+            return Err(io::Error::other(error));
+        }
+        named => named.ok(),
+    };
+    if let Some(place) = named
         && let Ok(state) = State::of_rescue(&source, place)
     {
-        return Ok((open(source, place, state)?, RescuedSave::Last));
+        let saved = state.saved;
+        let database = open(Arc::clone(&source), place, state)?;
+        let behind = database.end()?..size;
+        let later = Place::search(&source, behind, task, |_, save| Some(save.games))?;
+        let save = later.map_or(RescuedSave::Last, |games| RescuedSave::Earlier {
+            saved,
+            games_in_last_save: Some(games),
+        });
+        return Ok((database, save));
     }
-    let size = source.file.metadata()?.len();
-    let end = match named {
-        // The header is right, so this save is lost and only those before it are left.
-        Ok(place) if place.is_confirmed(&source) => place.offset,
-        // What another version has written can mean something else.
-        Err(error @ OpenError::Version { .. }) => return Err(error),
-        Err(error @ OpenError::NotDatabase) if !has_version(&source) => return Err(error),
-        _ => size,
-    };
-    let (place, state) = Place::last_before(&source, end).ok_or(OpenError::Damaged)?;
+    // The records of saves whose games are lost can still tell how many these were.
+    let named = named.and_then(|place| {
+        let save = Save::read(VERSION, &source, place.offset).ok()?;
+        Some((place.offset, save.games))
+    });
+    let mut later = None;
+    let found = Place::search(&source, 0..size, task, |place, save| {
+        let state = State::of_rescue(&source, place);
+        if state.is_err() {
+            later = later.max(Some(save.games));
+        }
+        Some((place, state.ok()?))
+    })?;
+    let (place, state) = found.ok_or_else(|| io::Error::other(OpenError::Damaged))?;
     let saved = state.saved;
+    let named = named.filter(|(offset, _)| *offset > place.offset);
     let database = open(source, place, state)?;
     let save = if database.end()? == size {
         RescuedSave::AtTheEnd { saved }
     } else {
-        RescuedSave::Earlier { saved }
+        RescuedSave::Earlier {
+            saved,
+            games_in_last_save: later.max(named.map(|(_, games)| games)),
+        }
     };
     Ok((database, save))
 }
 
 /// Opens this state, without its index if the drive cannot read that.
-fn open(source: Arc<Source>, place: Place, mut state: State) -> Result<Database, OpenError> {
-    Database::with_state(Arc::clone(&source), place, state.clone()).or_else(|_| {
-        state.indexes.clear();
-        Database::with_state(source, place, state)
-    })
+fn open(source: Arc<Source>, place: Place, mut state: State) -> io::Result<Database> {
+    Database::with_state(Arc::clone(&source), place, state.clone())
+        .or_else(|_| {
+            state.indexes.clear();
+            Database::with_state(source, place, state)
+        })
+        .map_err(io::Error::other)
 }
 
 /// Whether the header names the current version, whatever stands before that.
@@ -213,6 +291,14 @@ fn has_version(source: &Source) -> bool {
     let mut version = [0; 4];
     let read = source.read(&mut version, MAGIC.len() as u64);
     read.is_ok() && u32::from_le_bytes(version) == VERSION
+}
+
+/// A game that could be read.
+struct Found {
+    game: Game,
+    lacks: Lacks,
+    /// Whether all of it is surely from this save.
+    sure: bool,
 }
 
 /// The fields of a game in Games.
@@ -223,6 +309,14 @@ struct Row {
     tags: Vec<(u64, u64)>,
 }
 
+/// A byte of a part where the next game starts.
+#[derive(Clone, Copy)]
+struct Start {
+    at: u64,
+    /// Whether this is surely the place in this save.
+    sure: bool,
+}
+
 /// Reads the games one after the other, also behind a damaged block.
 struct Games<'a> {
     database: &'a Database,
@@ -230,15 +324,15 @@ struct Games<'a> {
     rows: PartReader<'a>,
     moves: PartReader<'a>,
     annotations: PartReader<'a>,
-    /// Where the next game lies in Games, Moves and Annotations, as far as this is certain.
-    next: [Option<u64>; 3],
+    /// Where the next game lies in Games, Moves and Annotations, as far as this is known.
+    next: [Option<Start>; 3],
 }
 
 impl<'a> Games<'a> {
-    fn of(database: &'a Database) -> io::Result<Self> {
+    fn of(database: &'a Database, task: &PendingWrite) -> io::Result<Self> {
         Ok(Self {
             database,
-            texts: Texts::of(database)?,
+            texts: Texts::of(database, task)?,
             rows: database.reader(GAMES, 0)?,
             moves: database.reader(MOVES, 0)?,
             annotations: database.reader(ANNOTATIONS, 0)?,
@@ -246,67 +340,105 @@ impl<'a> Games<'a> {
         })
     }
 
-    /// Reads the game with this number, counting from zero, or else the tags that are still known.
-    /// The numbers have to follow each other.
-    fn read(&mut self, number: u64) -> io::Result<Result<(Game, Lacks), Vec<Tag>>> {
-        self.find(number)?;
-        let [row, moves, annotations] = std::mem::take(&mut self.next);
-        let Some(row) = row.and_then(|place| self.read_row(place).ok()) else {
+    /// Reads the game with this number, counting from zero, or else the tags that are still known
+    /// for certain. The numbers have to follow each other.
+    fn read(&mut self, number: u64) -> io::Result<Result<Found, Vec<Tag>>> {
+        // All that a game has in these three parts lies in one segment.
+        let proven = self.find(number)?.is_some_and(is_proven);
+        let [row, moves, annotations] = mem::take(&mut self.next);
+        let Some((place, row)) = row.and_then(|place| Some((place, self.read_row(place.at).ok()?)))
+        else {
             return Ok(Err(Vec::new()));
         };
         let annotated = row.header.annotated();
+        let sure = place.sure && proven;
+        let after = |place: Start, at| Start {
+            at,
+            sure: place.sure && sure,
+        };
         self.next = [
-            Some(self.rows.position),
-            moves.and_then(|place| place.checked_add(row.header.moves)),
+            Some(after(place, self.rows.position)),
+            moves.and_then(|place| {
+                let end = place.at.checked_add(row.header.moves)?;
+                Some(after(place, end))
+            }),
             annotations.and_then(|place| {
-                if !annotated {
-                    return Some(place);
+                if annotated {
+                    self.annotations.seek(place.at).ok()?;
+                    skip_annotations(&mut self.annotations).ok()?;
+                    return Some(after(place, self.annotations.position));
                 }
-                self.annotations.seek(place).ok()?;
-                skip_annotations(&mut self.annotations).ok()?;
-                Some(self.annotations.position)
+                Some(after(place, place.at))
             }),
         ];
-        let (tags, mut lacks) = self.texts.tags(&row.tags);
+        let Some((tags, mut lacks, tags_sure)) = self.texts.tags(&row.tags) else {
+            return Ok(Err(Vec::new()));
+        };
+        let known_tags = if sure && tags_sure {
+            tags.clone()
+        } else {
+            Vec::new()
+        };
         // Their end is known only if all of them could be read.
         let annotations = annotations.filter(|_| annotated && self.next[ANNOTATIONS].is_some());
         lacks.annotations = annotated && annotations.is_none();
-        let builder = GameBuilder::new(tags.clone(), row.start);
+        let Some(moves) = moves else {
+            return Ok(Err(known_tags));
+        };
         let game = (|| {
-            self.moves.seek(moves.ok_or_else(damaged)?)?;
+            self.moves.seek(moves.at)?;
             let annotations = match annotations {
                 Some(place) => {
-                    self.annotations.seek(place)?;
+                    self.annotations.seek(place.at)?;
                     Some(&mut self.annotations)
                 }
                 None => None,
             };
+            let builder = GameBuilder::new(tags, row.start);
             row.header.read_game(builder, &mut self.moves, annotations)
         })();
-        Ok(game.map(|game| (game, lacks)).map_err(|_| tags))
+        let places_sure = moves.sure && annotations.is_none_or(|place| place.sure);
+        Ok(game.map_err(|_| known_tags).map(|game| Found {
+            game,
+            lacks,
+            sure: sure && tags_sure && places_sure,
+        }))
     }
 
-    /// Finds the next game if the file names its place. It may not contradict the games before it.
-    fn find(&mut self, number: u64) -> io::Result<()> {
-        let segments = &self.database.state.segments;
+    /// Finds the next game if the file names its place, and returns its segment.
+    fn find(&mut self, number: u64) -> io::Result<Option<&'a StoredSegment>> {
+        let state = &self.database.state;
+        let segments = &state.segments;
         let own =
             segments.partition_point(|stored| stored.games_before + stored.segment.games <= number);
-        if let Some(stored) = segments.get(own)
-            && stored.games_before == number
-        {
-            for (next, start) in self.next.iter_mut().zip(stored.before) {
-                if next.replace(start).is_some_and(|place| place != start) {
+        let own = segments.get(own);
+        let starts = match own {
+            Some(stored) if stored.games_before == number => Some(stored.before),
+            Some(_) => None,
+            None => Some(state.lengths()),
+        };
+        if let Some(starts) = starts {
+            for (next, at) in self.next.iter_mut().zip(starts) {
+                let before = next.replace(Start { at, sure: true });
+                // No damage leads to this. The file was written wrongly.
+                if before.is_some_and(|before| before.sure && before.at != at) {
                     return Err(damaged());
                 }
             }
-        } else if self.next.contains(&None)
+        } else if self.next.iter().any(Option::is_none)
             && let Some(index) = &self.database.index
             && let Ok((first, place)) = index.near(number)
             && first == number
         {
-            self.next = [place.games, place.move_index, place.annotations].map(Some);
+            let places = [place.games, place.move_index, place.annotations];
+            let agrees = |(next, at): (&Option<Start>, u64)| next.is_none_or(|next| next.at == at);
+            if self.next.iter().zip(places).all(agrees) {
+                for (next, at) in self.next.iter_mut().zip(places) {
+                    next.get_or_insert(Start { at, sure: false });
+                }
+            }
         }
-        Ok(())
+        Ok(own)
     }
 
     fn read_row(&mut self, place: u64) -> io::Result<Row> {
@@ -316,7 +448,11 @@ impl<'a> Games<'a> {
         let start = header.start(rows)?;
         let mut tags = Vec::new();
         for _ in 0..read_number(rows)? {
-            tags.push((read_number(rows)?, read_number(rows)?));
+            let tag = (read_number(rows)?, read_number(rows)?);
+            // One more than a game can have is enough to refuse it.
+            if tags.len() <= MAX_STORED_GAME_SIZE / mem::size_of::<Tag>() {
+                tags.push(tag);
+            }
         }
         Ok(Row {
             header,
@@ -326,50 +462,104 @@ impl<'a> Games<'a> {
     }
 }
 
-/// The tag names and values whose numbers are certain.
+/// Whether what its blocks hold is surely from this save.
+fn is_proven(stored: &StoredSegment) -> bool {
+    !stored.blocks.unproven
+}
+
+/// The tag names and values whose numbers are known.
 struct Texts {
-    /// The names before the first one that cannot be read. Nothing tells the numbers of the others.
-    names: Vec<Box<str>>,
-    /// The values before the first one that cannot be read, and then the others by their numbers.
-    values: Vec<Box<str>>,
-    later: HashMap<u64, Box<str>>,
+    /// Nothing tells the numbers of the names behind one that cannot be read.
+    names: Prefix,
+    values: Prefix,
+    /// Values that do not surely follow from those, by their numbers, and whether they are sure.
+    later: HashMap<u64, (Box<str>, bool)>,
+}
+
+/// The texts of a part before the first one that cannot be read.
+#[derive(Default)]
+struct Prefix {
+    texts: Vec<Box<str>>,
+    /// How many of them are surely from this save.
+    sure: usize,
+    /// Whether these are all texts of the part.
+    whole: bool,
+}
+
+impl Prefix {
+    fn of(database: &Database, part: usize, task: &PendingWrite) -> io::Result<Self> {
+        let mut prefix = Self::default();
+        let mut sure = true;
+        for stored in &database.state.segments {
+            task.check()?;
+            let (mut texts, end) = own_texts(database, stored, part)?;
+            sure &= is_proven(stored) || stored.segment.lengths[part] == 0;
+            prefix.texts.append(&mut texts);
+            if sure {
+                prefix.sure = prefix.texts.len();
+            }
+            if end.is_err() {
+                return Ok(prefix);
+            }
+        }
+        prefix.whole = true;
+        Ok(prefix)
+    }
+
+    fn get(&self, number: u64) -> Option<(&str, bool)> {
+        let index = usize::try_from(number).ok()?;
+        Some((self.texts.get(index)?, index < self.sure))
+    }
+}
+
+/// The texts that lie in this segment, which has only whole ones.
+fn own_texts(
+    database: &Database,
+    stored: &StoredSegment,
+    part: usize,
+) -> io::Result<(Vec<Box<str>>, io::Result<()>)> {
+    let (segment, start) = (slice::from_ref(stored), stored.before[part]);
+    let reader = PartReader::new(&database.source, segment, part, start)?;
+    Ok(read_texts(reader))
 }
 
 impl Texts {
-    fn of(database: &Database) -> io::Result<Self> {
-        let (names, _) = read_texts(database.reader(NAMES, 0)?);
-        let (values, end) = read_texts(database.reader(VALUES, 0)?);
-        let known = values.len() as u64;
-        let all = database.state.values;
-        if known > all || end.is_ok() && known < all {
+    fn of(database: &Database, task: &PendingWrite) -> io::Result<Self> {
+        let names = Prefix::of(database, NAMES, task)?;
+        let values = Prefix::of(database, VALUES, task)?;
+        let (sure, all) = (values.sure as u64, database.state.values);
+        // No damage leads to this. The file was written wrongly.
+        if sure > all || values.whole && values.sure == values.texts.len() && sure < all {
             return Err(damaged());
         }
         let mut later = HashMap::new();
         // The number of all values is known, so those at the end can be counted from there.
         let mut last = all;
+        let mut proven = true;
         for stored in database.state.segments.iter().rev() {
-            if last == known {
+            if last == sure {
                 break;
             }
-            let (segment, start) = (slice::from_ref(stored), stored.before[VALUES]);
-            let part = PartReader::new(&database.source, segment, VALUES, start)?;
-            let (texts, end) = read_texts(part);
+            task.check()?;
+            let (texts, end) = own_texts(database, stored, VALUES)?;
             let first = last.checked_sub(texts.len() as u64);
-            let Some(first) = first.filter(|first| end.is_ok() && *first >= known) else {
+            let Some(first) = first.filter(|first| end.is_ok() && *first >= sure) else {
                 break;
             };
-            later.extend((first..).zip(texts));
+            proven &= is_proven(stored) || stored.segment.lengths[VALUES] == 0;
+            later.extend((first..).zip(texts.into_iter().map(|text| (text, proven))));
             last = first;
         }
         if let Some(index) = &database.index {
             let mut part = database.reader(VALUES, 0)?;
             let end = last.min(index.covered.values);
-            let mut next = known;
+            let mut next = values.texts.len() as u64;
             while next < end {
+                task.check()?;
                 // An error leaves out the group that holds the next value.
                 let read = index.visit_values(&mut part, next..end, |number, text| {
                     let text = str::from_utf8(text).map_err(|_| damaged())?;
-                    later.insert(number, text.into());
+                    later.insert(number, (text.into(), false));
                     next = number + 1;
                     Ok(())
                 });
@@ -385,29 +575,124 @@ impl Texts {
         })
     }
 
-    fn value(&self, number: u64) -> Option<&str> {
-        let index = usize::try_from(number).ok()?;
-        let value = self.values.get(index).or_else(|| self.later.get(&number))?;
-        Some(value)
+    fn value(&self, number: u64) -> Option<(&str, bool)> {
+        let later = || {
+            let (text, sure) = self.later.get(&number)?;
+            Some((&**text, *sure))
+        };
+        let first = self.values.get(number);
+        first.filter(|(_, sure)| *sure).or_else(later).or(first)
     }
 
-    /// The tags with these numbers that can be read, and what is missing.
-    fn tags(&self, numbers: &[(u64, u64)]) -> (Vec<Tag>, Lacks) {
-        let mut tags = Vec::with_capacity(numbers.len());
+    /// The tags with these numbers that can be read, what is missing, and whether these tags are
+    /// sure. Returns nothing if they are more than a game can have.
+    fn tags(&self, numbers: &[(u64, u64)]) -> Option<(Vec<Tag>, Lacks, bool)> {
+        let texts = |&(name, value): &(u64, u64)| (self.names.get(name), self.value(value));
+        let length = |text: Option<(&str, bool)>| text.map_or(0, |(text, _)| text.len());
+        // Many tags can share one long text, so nothing is copied before this is known.
+        let sizes = numbers.iter().map(texts).map(|(name, value)| {
+            let texts = length(name) + length(value);
+            mem::size_of::<Tag>() + texts
+        });
+        if sizes.sum::<usize>() > MAX_STORED_GAME_SIZE {
+            return None;
+        }
+        let mut tags = Vec::new();
         let mut lacks = Lacks::default();
-        for &(name, value) in numbers {
-            let name = usize::try_from(name)
-                .ok()
-                .and_then(|name| self.names.get(name));
-            match (name, self.value(value)) {
-                (Some(name), Some(value)) => tags.push(Tag {
-                    name: name.to_string(),
+        let mut all_sure = true;
+        for (name, value) in numbers.iter().map(texts) {
+            all_sure &= [name, value].iter().flatten().all(|(_, sure)| *sure);
+            match (name, value) {
+                (Some((name, _)), Some((value, _))) => tags.push(Tag {
+                    name: name.to_owned(),
                     value: value.to_owned(),
                 }),
-                (Some(name), None) => lacks.tags.push(name.to_string()),
+                (Some((name, _)), None) => lacks.tags.push(name.to_owned()),
                 (None, _) => lacks.unnamed_tags += 1,
             }
         }
-        (tags, lacks)
+        Some((tags, lacks, all_sure))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::sync::atomic::Ordering;
+
+    use zobrist_core::game::Outcome;
+
+    use super::*;
+    use crate::StagingDirectory;
+
+    /// A database with an index, and the folder that holds it.
+    fn saved() -> io::Result<(StagingDirectory, Database)> {
+        let folder = StagingDirectory::beside(&env::temp_dir().join("rescue.zobrist"))?;
+        let path = folder.0.join("games.zobrist");
+        let mut writer = DatabaseWriter::create(&path)?;
+        for number in 0..140 {
+            let tag = Tag {
+                name: "White".to_owned(),
+                value: format!("Player {number}"),
+            };
+            let game = GameBuilder::new(vec![tag], ChessPosition::default());
+            writer.push(&game.finish(Outcome::Unknown))?;
+        }
+        writer.finish()?;
+        let database = Database::open(&path).map_err(io::Error::other)?;
+        Ok((folder, database))
+    }
+
+    #[test]
+    fn an_index_that_the_drive_cannot_read_costs_no_game() -> io::Result<()> {
+        let (folder, database) = saved()?;
+        let (start, length) = database.state.indexes[0];
+        let mut without = 0;
+        // The start of the last bytes of the index, which say where the rest lies, is among these.
+        for offset in start..start + length {
+            let source = Source::new(database.source.file.try_clone()?);
+            source.unreadable.store(offset, Ordering::Relaxed);
+            let source = Arc::new(source);
+            let strict = Database::with_state(
+                Arc::clone(&source),
+                database.place,
+                State::clone(&database.state),
+            );
+            if strict.is_ok() {
+                continue;
+            }
+            without += 1;
+            let source = Arc::into_inner(source).ok_or(io::ErrorKind::Other)?;
+            let target = folder.0.join(format!("{offset}.zobrist"));
+            let rescue = rescue(source, &target, &PendingWrite::default())?;
+            assert!(rescue.is_complete() && rescue.games == 140);
+        }
+        assert!(without > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_for_saves_and_texts_can_be_cancelled() -> io::Result<()> {
+        let (_folder, database) = saved()?;
+        let size = database.source.file.metadata()?.len();
+        let task = PendingWrite::default();
+        let search = |range| Place::search(&database.source, range, &task, |place, _| Some(place));
+        let empty = 0..database.place.offset;
+        assert_eq!(search(0..size)?, Some(database.place));
+        assert_eq!(search(empty.clone())?, None);
+        assert!(Texts::of(&database, &task).is_ok());
+        task.abandon();
+        let cancelled = [
+            search(0..size).err(),
+            search(empty).err(),
+            Texts::of(&database, &task).err(),
+        ];
+        for error in cancelled {
+            assert_eq!(
+                error.map(|error| error.kind()),
+                Some(io::ErrorKind::Interrupted)
+            );
+        }
+        Ok(())
     }
 }

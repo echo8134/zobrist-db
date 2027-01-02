@@ -178,7 +178,9 @@ pub use query::{
     PositionComparison, PositionMatches, pgn_eco, pgn_rating,
 };
 pub use reference::ReferenceCount;
-pub use rescue::{IncompleteGame, Lacks, MissingGames, Rescue, RescuedSave, rescue_games};
+pub use rescue::{
+    IncompleteGame, Lacks, MaybeWrongGame, MissingGames, Rescue, RescuedSave, rescue_games,
+};
 pub use search_text::{PlayerSearch, SearchText};
 
 pub use upgrade::upgrade_database;

@@ -26,7 +26,7 @@ pub(super) const ANNOTATED: u8 = 16;
 
 /// Room beyond the limit of the PGN reader. It keeps the part that reached the limit, and a player
 /// can add to such a game before it is stored.
-const MAX_STORED_GAME_SIZE: usize = 2 * MAX_GAME_SIZE;
+pub(super) const MAX_STORED_GAME_SIZE: usize = 2 * MAX_GAME_SIZE;
 
 pub(super) const END_GAME: u8 = 0;
 pub(super) const MAIN_MOVE: u8 = 1;
