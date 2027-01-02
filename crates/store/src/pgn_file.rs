@@ -918,8 +918,9 @@ impl Staged {
     }
 
     /// The check reads the file at the destination, if there is one, and returns whether it may be
-    /// replaced. What another program saves there after that stays as well. Returns why flushing the
-    /// folder failed, if it did. The file is there then, but a power cut could still undo that.
+    /// replaced. What another program saves there after that stays as well, or only what this library
+    /// saves where files cannot be exchanged. Returns why flushing the folder failed, if it did. The
+    /// file is there then, but a power cut could still undo that.
     pub(super) fn publish_if(
         self,
         check: impl FnOnce(&Path, Option<&mut File>) -> io::Result<bool>,

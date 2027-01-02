@@ -1484,6 +1484,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn only_one_save_at_a_time_replaces_a_file() -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+        let root = StagingDirectory::beside(&env::temp_dir().join("alone.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let (now, saves) = (AtomicU64::new(0), AtomicU64::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..3_000 {
+                        // Most tries fail, because another thread holds the lock.
+                        if let Ok(_alone) = replace_alone(&path) {
+                            assert_eq!(now.fetch_add(1, SeqCst), 0);
+                            std::thread::yield_now();
+                            now.fetch_sub(1, SeqCst);
+                            saves.fetch_add(1, SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(saves.into_inner() >= 100);
+        Ok(())
+    }
+
     const WHOLE: ReadKey = |value| Some(value.into());
     const ROUND: ReadKey = |value| Some(format!("round {value}").into());
 
