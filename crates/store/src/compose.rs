@@ -1617,6 +1617,31 @@ mod tests {
         Ok(())
     }
 
+    /// Whoever is refused can try again, and an app has to be able to tell that on every system.
+    #[test]
+    fn what_comes_while_games_go_into_the_same_file_is_told_that_it_is_busy() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("busy.zobrist"))?;
+        let path = root.0.join("games");
+        DatabaseWriter::create(&path)?.finish()?;
+        let task = PendingWrite::default();
+        let append = || append_database_game(&path, &game("theirs")).map(drop);
+        let upgrade = || crate::upgrade_database(&path, &PendingWrite::default());
+
+        let ours = game("ours");
+        let mut running = Addition::to(&path, None, &task)?;
+        assert!(running.replacement.is_none(), "it writes another file");
+        let refused = [append(), upgrade()].map(|refused| refused.unwrap_err().kind());
+        assert_eq!(refused, [io::ErrorKind::WouldBlock; 2]);
+        running.growth.push(&ours)?;
+        let sync_error = running.finish(&task, 1, |added| *added == ours, |_| Ok(()))?;
+        assert!(sync_error.is_none());
+
+        append()?;
+        upgrade()?;
+        assert_eq!(names(&path)?, ["ours", "theirs"]);
+        Ok(())
+    }
+
     /// The other save ends between the two calls that open and lock the file.
     #[test]
     fn a_file_that_another_save_has_replaced_is_not_saved_to() -> io::Result<()> {
