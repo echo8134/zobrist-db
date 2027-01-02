@@ -66,6 +66,7 @@ unsynced-folder/all	operations=18 refusals=40	operations=18 refusals=40
 stopped/create	stops=9 saves-of-others=8	stops=9 saves-of-others=8
 stopped/append	stops=43 saves-of-others=1	stops=43 saves-of-others=1
 stopped/replace	stops=85 saves-of-others=15	stops=85 saves-of-others=15
+stopped/replace-no-exchange	stops=85 saves-of-others=15	stops=85 saves-of-others=15
 stopped/copy	stops=16 saves-of-others=15	stops=16 saves-of-others=14
 stopped/open	stops=14 saves-of-others=14	stops=14 saves-of-others=14
 stopped/open-torn	stops=15 saves-of-others=15	stops=15 saves-of-others=15

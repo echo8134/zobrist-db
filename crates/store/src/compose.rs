@@ -973,6 +973,12 @@ fn publish_replacement(
             return Err(changed_collection());
         }
     }
+    // macOS can exchange two files too. But if anything opens the database at that moment, its name
+    // can go on opening the earlier file, and it can seem to be missing. A rename does neither, and
+    // the lock of the earlier file keeps other saves with this library away until then.
+    if cfg!(target_os = "macos") {
+        return fs::rename(prepared, path);
+    }
     match take_place(staging, prepared, path, original)? {
         Some(true) => Ok(()),
         Some(false) => Err(changed_collection()),
