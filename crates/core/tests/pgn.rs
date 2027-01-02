@@ -907,7 +907,7 @@ fn quotes_a_word_of_another_encoding_up_to_its_last_letter() {
 
 #[test]
 fn tells_which_games_hold_text_that_the_reader_skipped() {
-    let cases: [(&[u8], &[bool]); 14] = [
+    let cases: [(&[u8], &[bool]); 15] = [
         (b"1. e4 White is better e5 *\n\n1. d4 *\n", &[true, false]),
         (
             b"1. d4 *\n\n1. e4 e5\n% a line of a program\n2. Nf3 *\n",
@@ -918,6 +918,7 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
             &[true],
         ),
         (b"[White \"A\"]\n[Round 3]\n\n1. e4 *\n", &[true]),
+        (b"[White \"A\"]\n[\n\n1. e4 *\n", &[true]),
         (b"1. e4 e5 2. Nf3 N *\n", &[true]),
         (b"1. e4 e5 +- *\n", &[true]),
         (b"1. e4 averyveryverylongwordthatisnotamove *\n", &[true]),
@@ -1263,6 +1264,26 @@ fn reads_a_utf8_player_name() {
     let (game, _) = split(&entries[0]).unwrap();
 
     assert_eq!(game.tag("White"), Some("Müller"));
+}
+
+#[test]
+fn a_lone_bracket_has_its_own_range_before_the_next_game() {
+    let source = b"1. e4 *\n\n[ \t\r\n\r\n[White \"New\"]\n\n*";
+    let entries = read(source).unwrap();
+    assert!(
+        matches!(
+            entries.as_slice(),
+            [
+                Entry::Game { number: 1, .. },
+                Entry::StrayText { after_game: 1, range, escaped: false },
+                Entry::Game { number: 2, range: Some(game), problem: None, left_out, .. }
+            ] if *range == (9..10) && *game == (16..source.len() as u64) && left_out.is_empty()
+        ),
+        "{entries:?}"
+    );
+    let (split, result) = read_source(OneByteAtATime(source));
+    result.unwrap();
+    assert_eq!(split, entries);
 }
 
 #[test]

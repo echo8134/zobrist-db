@@ -315,6 +315,36 @@ fn adds_one_game_as_the_last_game_and_gives_its_number() -> io::Result<()> {
 }
 
 #[test]
+fn a_game_added_after_a_lone_bracket_can_be_saved_again() -> io::Result<()> {
+    let path = target("lone-bracket");
+    let new = game(b"[White \"New\"]\n\n*")?;
+    let edited = b"[White \"New\"]\n[Black \"Edited\"]\n\n1. d4 *";
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"[\n", b"\n"),
+        (b"[", b"\n\n"),
+        (b"[ \t\r\n\r\n", b""),
+    ];
+    for &(tail, separator) in cases {
+        let old = [OLD_GAME, b" {keep this comment}\n\n", tail].concat();
+        fs::write(&path, &old)?;
+        let (row, _) = add_pgn_game(&path, &new, None)?;
+        assert_eq!(row, number(2)?);
+        let held = read_pgn_game(&path, row)?;
+        assert_eq!(held.as_ref(), Some(&new));
+        let added = fs::read(&path)?;
+        replace_pgn_game(&path, row, &game(edited)?, held.as_ref(), None)?;
+        assert_eq!(
+            fs::read(&path)?,
+            [old.as_slice(), separator, edited, b"\n"].concat()
+        );
+        replace_pgn_game(&path, row, &new, None, None)?;
+        assert_eq!(fs::read(&path)?, added);
+    }
+    fs::remove_file(path)
+}
+
+#[test]
 fn refuses_to_add_a_game_that_the_end_of_the_file_would_take_in() -> io::Result<()> {
     let path = target("add-one-open");
     let new = game(NEW_GAME)?;
