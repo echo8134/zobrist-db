@@ -393,16 +393,13 @@ impl SaveTarget {
             return publish_without_history(staged);
         };
         let old = File::open(&self.path);
-        if old
-            .as_ref()
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-        {
+        let nothing_to_keep = match &old {
+            // The disk may not have the same bytes or their name yet, so they are saved again.
+            Ok(file) => equal_bytes(file, &staged.file).unwrap_or(false),
+            Err(error) => error.kind() == ErrorKind::NotFound,
+        };
+        if nothing_to_keep {
             return publish_without_history(staged);
-        }
-        if let Ok(file) = &old
-            && equal_bytes(file, &staged.file).unwrap_or(false)
-        {
-            return Ok(None);
         }
         staged.file.sync_all()?;
         let captured = match &folder {
@@ -564,23 +561,25 @@ impl ProtectedChange {
             return Err(self.changed());
         }
         let staged = Staged::beside(&target, Some(&current))?;
+        let mut keeps_current = true;
         if let Self::Restore(number) = self {
             read_state(&folder.state(number), &staged.file)?;
-            if equal_bytes(&current, &staged.file)? {
-                return Ok(target);
-            }
+            // The disk may not have the same bytes or their name yet, so they are saved again.
+            keeps_current = !equal_bytes(&current, &staged.file)?;
         }
-        let capture = folder
-            .capture(&mut current, history.captured_at, &staged.write)
-            .map_err(|reason| {
+        let capture = keeps_current.then(|| {
+            let captured = folder.capture(&mut current, history.captured_at, &staged.write);
+            captured.map_err(|reason| {
                 HistoryFailure {
                     path: folder.path.clone(),
                     reason,
                 }
                 .change_error(self)
-            })?;
+            })
+        });
+        let capture = capture.transpose()?;
         let publication = (|| {
-            if let Self::Delete(number) = self {
+            if let (Self::Delete(number), Some(capture)) = (self, &capture) {
                 // Read from the captured file so the list, range and surviving bytes describe one snapshot.
                 let mut snapshot = open_state(&capture.path)?;
                 read_header(&mut snapshot)?;
@@ -594,7 +593,11 @@ impl ProtectedChange {
             };
             staged.publish_if(check, || self.changed())
         })();
-        if let Some(error) = capture.finish(publication)? {
+        let unsynced = match capture {
+            Some(capture) => capture.finish(publication),
+            None => publication,
+        };
+        if let Some(error) = unsynced? {
             let problem = "The file has changed, but a power cut could still undo it.";
             return Err(io::Error::new(error.kind(), format!("{problem} {error}")));
         }

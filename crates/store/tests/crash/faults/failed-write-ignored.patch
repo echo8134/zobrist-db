@@ -4,12 +4,12 @@ Noticed by: append_small
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -302,7 +302,7 @@ impl Addition {
+@@ -325,7 +325,7 @@ impl Addition {
          task.begin_publication()?;
          remember(&mut written)?;
          self.unpublished.0 = None;
 -        written.publish()?;
 +        written.publish().ok();
-         // Another program can have put another file there, which does not have the new games.
-         if written.file_identity()? != file_identity(&File::open(&self.path)?)? {
-             return Err(changed_collection());
+         check_place(&written, &self.path)?;
+         Ok(written.source.file.sync_data().err())
+     }

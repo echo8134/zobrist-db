@@ -1,15 +1,18 @@
 //! Builds the disks that a crash can leave during the saves of a plan, and looks for lost games.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use zobrist_store::OpenError;
 
 use crate::disk::{Arrived, Disk, Effort, Id, Names, Order, ROOT, find};
-use crate::plan::{self, Content, Files, Plan};
-use crate::trace::{Call, Refusal, Replay, Step, record};
+use crate::plan::{self, Action, Content, DATABASE, Files, LINK, PGN, Plan};
+use crate::refused::save;
+use crate::trace::{Call, KILLED, Refusal, Replay, Step, Stopped, record};
 use crate::{Counts, Directory, Random, Result, Tree, is_full, read_tree, saver, write_tree};
 
 /// Which of the saves of a plan a file agrees with.
@@ -99,6 +102,9 @@ struct Search<'a> {
     seen: BTreeSet<u64>,
     counts: Counts,
     faults: Vec<Fault>,
+    /// The saves are those of a second program. What it finds depends on when the first one was
+    /// killed.
+    follows: bool,
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -122,26 +128,8 @@ pub fn explore(name: &str) -> Result<Counts> {
     let plan = Plan::named(name)?;
     let folder = Directory::new(name)?;
     let root = folder.root();
-    let expected = plan.expected()?;
     let start = plan.start(&root)?;
-    let mut search = Search {
-        depth: Depth::of(name, &expected),
-        names: expected
-            .iter()
-            .flat_map(|files| files.keys().copied())
-            .collect(),
-        plan: &plan,
-        expected,
-        folder: &folder,
-        random: Random::new(1),
-        known: HashMap::new(),
-        settled: HashMap::new(),
-        known_history: HashMap::new(),
-        saved_again: BTreeSet::new(),
-        seen: BTreeSet::new(),
-        counts: Counts::new(),
-        faults: Vec::new(),
-    };
+    let mut search = Search::new(name, &plan, plan.expected()?, &folder);
     let unknown: Vec<_> = (plan.unknown.iter())
         .map(|(call, error)| Refusal {
             call: (*call).to_owned(),
@@ -151,14 +139,14 @@ pub fn explore(name: &str) -> Result<Counts> {
         .collect();
 
     let effort = search.depth.effort;
-    let (calls, reports) = search.run(name, &start, &unknown, effort, None)?;
+    let (calls, reports) = search.run(&start, None, (name, &unknown), effort, None)?;
     if reports.len() != plan.steps.len() || reports.iter().any(|report| report != "done") {
         return Err(format!("the saves ended with {reports:?}").into());
     }
     search.add("calls", calls.iter().filter(|call| call.changes).count());
 
     // The same once more for every call, which the system refuses this time.
-    let mut refusals = BTreeMap::new();
+    let (mut refusals, mut known) = (Vec::new(), BTreeSet::new());
     for call in &calls {
         // What is left out if there are too many: reads first, and syncs last.
         let weight = usize::from(call.changes) + usize::from(call.name.contains("sync"));
@@ -168,23 +156,22 @@ pub fn explore(name: &str) -> Result<Counts> {
                 number: Some(call.number),
                 error,
             };
-            if plan.unknown.is_none_or(|(unknown, _)| unknown != call.name) {
-                refusals.insert(refusal, weight);
+            if plan.unknown.is_none_or(|(unknown, _)| unknown != call.name)
+                && known.insert(refusal.clone())
+            {
+                refusals.push((refusal, weight));
             }
         }
     }
-    let mut refusals: Vec<_> = refusals.into_iter().collect();
-    refusals.sort_by_key(|(_, weight)| *weight);
-    while refusals.len() > search.depth.refusals {
-        let least = refusals[0].1;
-        let among = refusals.partition_point(|(_, weight)| *weight == least);
-        refusals.remove(search.random.below(among));
-        search.add("left-out-refusals", 1);
+    let all = refusals.len();
+    let refusals = chosen(refusals, search.depth.refusals);
+    if refusals.len() < all {
+        search.add("left-out-refusals", all - refusals.len());
     }
-    for (refusal, _) in refusals {
+    for refusal in refusals {
         let all = [unknown.clone(), vec![refusal.clone()]].concat();
         let effort = search.depth.after_refusal;
-        let (calls, reports) = search.run(name, &start, &all, effort, Some(&refusal))?;
+        let (calls, reports) = search.run(&start, None, (name, &all), effort, Some(&refusal))?;
         // Threads that share their work do not always take the same part of it.
         if !calls
             .iter()
@@ -196,6 +183,89 @@ pub fn explore(name: &str) -> Result<Counts> {
         search.add("refusals", 1);
         if reports.len() == plan.steps.len() && reports.iter().all(|report| report == "done") {
             search.add("refusals-without-effect", 1);
+        }
+    }
+    search.finish(name)
+}
+
+/// So many of the refusals: those with the most weight, and if not all with the same weight fit,
+/// then some at even distances, with the first and the last of them.
+fn chosen(mut refusals: Vec<(Refusal, usize)>, most: usize) -> Vec<Refusal> {
+    refusals.sort_by_key(|(_, weight)| Reverse(*weight));
+    let most = most.min(refusals.len());
+    let Some((_, least)) = refusals.get(most) else {
+        return refusals.into_iter().map(|(refusal, _)| refusal).collect();
+    };
+    let start = refusals.partition_point(|(_, weight)| weight > least);
+    let end = refusals.partition_point(|(_, weight)| weight >= least);
+    let (wanted, among) = (most - start, end - start);
+    let even = (0..wanted).map(|number| start + number * (among - 1) / (wanted - 1).max(1));
+    let places = (0..start).chain(even);
+    places.map(|place| refusals[place].0.clone()).collect()
+}
+
+/// Stands among the calls where the second program starts.
+const HALTED: &str = "halted";
+
+/// A program that was killed before one of its calls, or stands still after it.
+struct Halted<'a> {
+    name: &'a str,
+    call: &'a Call,
+    stopped: bool,
+}
+
+/// Halts a program at each of its calls. Then another one saves, and after that the power fails.
+/// What the other one has reported has to be there, and also all that it found.
+pub fn interrupt(name: &str) -> Result<Counts> {
+    let (_, pair) = name.split_once('/').ok_or("no plan")?;
+    let following = format!("following/{pair}");
+    let [first, second] = [Plan::named(name)?, Plan::named(&following)?];
+    let folder = Directory::new(name)?;
+    symlink(folder.root().join(DATABASE), folder.beside(LINK))?;
+    let start = first.start(&folder.root())?;
+    let mut expected = [first.expected()?, second.expected()?].concat();
+    // The same if the first save is not there. Then the second one can need a file that is missing.
+    let mut files = expected[0].clone();
+    let link = second.prepare.last();
+    let link = link.filter(|last| matches!(last, Action::Link(..)));
+    if !files.is_empty() {
+        for action in link.into_iter().chain(&second.steps) {
+            if action.expect(&mut files).is_ok() {
+                expected.push(files.clone());
+            }
+        }
+    }
+    let (calls, _) = save(name, &folder, &start, &[])?;
+    let mut search = Search::new(name, &second, expected, &folder);
+    search.follows = true;
+    if !is_full() {
+        search.depth.next_saves = [20, 400];
+    }
+    let effort = search.depth.effort;
+    let next = calls.iter().skip(1).map(Some).chain([None]);
+    for (call, next) in calls.iter().zip(next) {
+        // A program can give a lock back shortly before it syncs.
+        let syncs = next.is_some_and(|next| next.name.contains("sync"));
+        // One that stands still keeps its locks. Others wait five seconds for that of a history, so
+        // without the full run such a one stands still only once the file has its new name.
+        let named = |name: &&str| call.text.ends_with(&format!("> {name}"));
+        let stands = is_full() || !name.contains("/pgn-") || search.names.iter().any(named);
+        let stands = stands && (call.changes || syncs);
+        for stopped in [false, true] {
+            if !(if stopped { stands } else { call.changes }) {
+                continue;
+            }
+            let halted = Halted {
+                name,
+                call,
+                stopped,
+            };
+            let (_, reports) =
+                search.run(&start, Some(&halted), (&following, &[]), effort, None)?;
+            search.add(
+                if stopped { "saves-of-others" } else { "saves" },
+                usize::from(reports.iter().any(|report| report == "done")),
+            );
         }
     }
     search.finish(name)
@@ -219,38 +289,128 @@ fn errors(call: &Call) -> &'static [&'static str] {
     }
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
+    fn new(name: &str, plan: &'a Plan, expected: Vec<Files>, folder: &'a Directory) -> Self {
+        Self {
+            depth: Depth::of(name, &expected),
+            names: expected
+                .iter()
+                .flat_map(|files| files.keys().copied())
+                .collect(),
+            plan,
+            expected,
+            folder,
+            random: Random::new(1),
+            known: HashMap::new(),
+            settled: HashMap::new(),
+            known_history: HashMap::new(),
+            saved_again: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            counts: Counts::new(),
+            faults: Vec::new(),
+            follows: false,
+        }
+    }
+
     fn add(&mut self, what: &'static str, count: usize) {
         *self.counts.entry(what).or_default() += count as u64;
     }
 
-    /// Records the saves and tries every crash, or only those from the refused call on. Returns
-    /// the calls and what the program said about each save.
+    /// Runs the program that is halted, up to there. Returns it if it stands still.
+    fn halt<'l>(
+        &mut self,
+        halted: &Halted<'_>,
+        log: &'l Path,
+        replay: &mut Replay<'_>,
+        calls: &mut Vec<Call>,
+    ) -> Result<Option<Stopped<'l>>> {
+        let Halted {
+            name,
+            call,
+            stopped,
+        } = halted;
+        let report = self.folder.beside("report");
+        let command = saver(name, &self.folder.root(), &report)?;
+        let standing = if *stopped {
+            Stopped::after(log, &call.name, call.number, &command)?
+        } else {
+            let killed = Refusal {
+                call: call.name.clone(),
+                number: Some(call.number),
+                error: KILLED,
+            };
+            record(log, &[killed], &command)?;
+            None
+        };
+        let mut started = false;
+        replay.run(log, |_, step| {
+            match step {
+                Step::Report(text) if text == "start" => started = true,
+                Step::Report(text) => {
+                    return Err(format!("{name} went on and says {text}").into());
+                }
+                Step::Call(call) if started => calls.push(call),
+                Step::Call(_) => {}
+            }
+            Ok(())
+        })?;
+        compare(&replay.disk, &read_tree(&self.folder.root())?)
+            .map_err(|error| format!("{name}, halted at {}: {error}", call.text))?;
+        fs::write(&report, "")?;
+        // The signal that stops a program ends some calls before they have done anything.
+        let ended = (calls.iter()).any(|own| own.name == call.name && own.number == call.number);
+        let (how, halts) = match (stopped, ended) {
+            (false, _) => ("is killed before", "kills"),
+            (true, true) => ("stands still after", "stops"),
+            (true, false) => ("stands still in", "stops-in-a-call"),
+        };
+        self.add(halts, 1);
+        calls.push(Call {
+            name: HALTED.to_owned(),
+            changes: true,
+            text: format!("-- the program {how} {}. Another one saves:", call.text),
+            ..Call::default()
+        });
+        Ok(standing)
+    }
+
+    /// Records the saves and tries every crash, or only those from the refused call on. Another
+    /// program can have been halted before. Returns the calls and what the last program said about
+    /// each save.
     fn run(
         &mut self,
-        name: &str,
         start: &Tree,
-        refusals: &[Refusal],
+        halted: Option<&Halted<'_>>,
+        (name, refusals): (&str, &[Refusal]),
         effort: Effort,
         from: Option<&Refusal>,
     ) -> Result<(Vec<Call>, Vec<String>)> {
         let root = self.folder.root();
         let (log, report) = (self.folder.beside("log"), self.folder.beside("report"));
+        let [root_name, report_name] = [&root, &report].map(|path| path.display().to_string());
+        let mut replay = Replay::new(&root_name, &report_name, start)?;
+        let mut calls: Vec<Call> = Vec::new();
         write_tree(&root, start)?;
         fs::write(&report, "")?;
+        let first_log = self.folder.beside("first-log");
+        let standing = match halted {
+            Some(halted) => self.halt(halted, &first_log, &mut replay, &mut calls)?,
+            None => None,
+        };
         record(&log, refusals, &saver(name, &root, &report)?)?;
         let real = read_tree(&root)?;
         // Without the earlier state of a PGN file the library saves as well, but it says so.
         let warned = fs::read_to_string(&report)?;
         let warned = warned.contains("warned\n") || warned.contains("Could not keep");
+        if let Some(standing) = standing {
+            standing.go_on()?;
+        }
 
-        let [root_name, report_name] = [&root, &report].map(|path| path.display().to_string());
-        let mut replay = Replay::new(&root_name, &report_name, start)?;
-        let mut calls: Vec<Call> = Vec::new();
         let mut reports: Vec<String> = Vec::new();
         let mut started = false;
         self.settled.clear();
-        let mut looks = from.is_none();
+        // The second program promises nothing before its first report.
+        let mut looks = from.is_none() && (halted.is_none() || is_full());
         let mut last = Vec::new();
         replay.run(&log, |disk, step| {
             let said = matches!(step, Step::Report(_));
@@ -262,7 +422,11 @@ impl Search<'_> {
                 Step::Report(text) => {
                     // A game in another file than the one that the player named is lost as well.
                     if text == "done" || text == "warned" {
-                        self.check_folder(disk, &calls, refusals);
+                        looks |= halted.is_some();
+                        // A program that was halted has its own folder there.
+                        if halted.is_none() {
+                            self.check_folder(disk, &calls, refusals);
+                        }
                     }
                     reports.push(text);
                 }
@@ -285,17 +449,7 @@ impl Search<'_> {
             }
             Ok(())
         })?;
-        // A call that the recording missed or misread would show here.
-        let modelled = tree_of(&replay.disk, &replay.disk.names, |id| {
-            replay.disk.files[id].live.clone()
-        });
-        if modelled != real {
-            let differ = |path: &&String| modelled.get(*path) != real.get(*path);
-            let paths: Vec<_> = modelled.keys().chain(real.keys()).filter(differ).collect();
-            return Err(
-                format!("the model of the disk differs from the real one in {paths:?}").into(),
-            );
-        }
+        compare(&replay.disk, &real)?;
         Ok((calls, reports))
     }
 
@@ -313,18 +467,26 @@ impl Search<'_> {
         }
     }
 
-    /// Tries the disks that a crash right now can leave.
-    fn crash(
-        &mut self,
-        disk: &Disk,
-        calls: &[Call],
-        reports: &[String],
-        warned: bool,
-        refusals: &[Refusal],
-        effort: Effort,
-    ) -> Result<()> {
+    /// The saves that the files can agree with after a crash right now.
+    fn allowed(&mut self, disk: &Disk, reports: &[String]) -> Result<BTreeSet<usize>> {
         // A save that could not be synced is there, but nobody has promised it.
         let promised = |report: &String| report == "done" || report == "warned";
+        if self.follows {
+            let mut allowed = (0..self.expected.len()).collect();
+            if reports.iter().any(promised) {
+                // That is for the file that it has saved into, not for one with another name.
+                for name in [DATABASE, PGN] {
+                    if !self.names.contains(name) {
+                        continue;
+                    }
+                    let file = disk.find(name).map(|id| disk.files[id].live.as_slice());
+                    if let (_, Verdict::Fits(steps)) = self.verdict(name, file)? {
+                        allowed = &allowed & &steps;
+                    }
+                }
+            }
+            return Ok(allowed);
+        }
         let least = (reports.iter().rposition(promised)).map_or(0, |last| last + 1);
         let ended = |report: &&String| promised(report) || report.starts_with("unsynced ");
         let most = reports.iter().take_while(ended).count() + 1;
@@ -339,25 +501,46 @@ impl Search<'_> {
             }
             allowed.insert(self.expected.len() - 1);
         }
+        Ok(allowed)
+    }
+
+    /// Tries the disks that a crash right now can leave.
+    fn crash(
+        &mut self,
+        disk: &Disk,
+        calls: &[Call],
+        reports: &[String],
+        warned: bool,
+        refusals: &[Refusal],
+        effort: Effort,
+    ) -> Result<()> {
+        let allowed = self.allowed(disk, reports)?;
         let mut tried = BTreeSet::new();
         for (names, order) in disk.crashes(effort, &mut self.random) {
-            let mut whole = Vec::new();
-            let mut others = Vec::new();
             // Where only the names of other files differ, the player's files can hold the same.
             let files: Vec<_> = self.names.iter().map(|name| find(&names, name)).collect();
-            let again = !tried.insert((files, order));
-            for name in self.names.clone() {
-                let id = find(&names, name);
-                let arrivals = id.map(|id| disk.arrivals(id, effort, &mut self.random));
-                let mut arrivals = arrivals.unwrap_or_default();
-                if again {
-                    arrivals.truncate(1);
-                }
-                let mut arrivals = arrivals.into_iter();
-                whole.push(self.look(disk, name, id.zip(arrivals.next()))?);
-                let place = whole.len() - 1;
-                for arrived in arrivals {
-                    others.push((place, self.look(disk, name, id.zip(Some(arrived)))?));
+            let again = !tried.insert((files.clone(), order));
+            let (mut whole, mut others) = (Vec::new(), BTreeMap::<_, Vec<_>>::new());
+            let mut arrivals = BTreeMap::new();
+            for (place, name) in self.names.clone().into_iter().enumerate() {
+                let Some(id) = files[place] else {
+                    whole.push(self.look(disk, name, None)?);
+                    continue;
+                };
+                // Two names can lead to one file, and then they always show the same bytes.
+                let arrivals = arrivals.entry(id).or_insert_with(|| {
+                    let mut arrivals = disk.arrivals(id, effort, &mut self.random);
+                    arrivals.truncate(if again { 1 } else { usize::MAX });
+                    arrivals
+                });
+                for (number, arrived) in arrivals.iter().enumerate() {
+                    let file = self.look(disk, name, Some((id, arrived.clone())))?;
+                    if number == 0 {
+                        whole.push(file);
+                    } else {
+                        let together = others.entry((id, number)).or_default();
+                        together.push((place, file));
+                    }
                 }
             }
             self.judge(
@@ -369,8 +552,10 @@ impl Search<'_> {
                 warned,
                 (calls, refusals),
             )?;
-            for (place, other) in others {
-                let usual = std::mem::replace(&mut whole[place], other);
+            for mut others in others.into_values() {
+                for (place, other) in &mut others {
+                    std::mem::swap(&mut whole[*place], other);
+                }
                 self.judge(
                     disk,
                     &names,
@@ -380,7 +565,9 @@ impl Search<'_> {
                     warned,
                     (calls, refusals),
                 )?;
-                whole[place] = usual;
+                for (place, usual) in others {
+                    whole[place] = usual;
+                }
             }
         }
         Ok(())
@@ -416,18 +603,10 @@ impl Search<'_> {
         }
         let bytes = disk.bytes(id, &arrived);
         let whole = bytes.len() == disk.files[id].live.len();
-        let hash = hash(&bytes);
+        let (hash, verdict) = self.verdict(name, Some(&bytes))?;
         if let Some(version) = settled {
             self.settled.insert((id, version), hash);
         }
-        let verdict = if let Some(verdict) = self.known.get(&(name, hash)) {
-            verdict.clone()
-        } else {
-            let verdict = read_file(&self.expected, name, &bytes, &self.folder.beside("look"))?;
-            self.add("files", 1);
-            self.known.insert((name, hash), verdict.clone());
-            verdict
-        };
         Ok(Crashed {
             name,
             file: Some((id, arrived)),
@@ -435,6 +614,21 @@ impl Search<'_> {
             verdict,
             hash,
         })
+    }
+
+    /// What these bytes of a file agree with, and their hash.
+    fn verdict(&mut self, name: &'static str, bytes: Option<&[u8]>) -> Result<(u64, Verdict)> {
+        let Some(bytes) = bytes else {
+            return Ok((0, Verdict::missing(&self.expected, name)));
+        };
+        let hash = hash(bytes);
+        if let Some(verdict) = self.known.get(&(name, hash)) {
+            return Ok((hash, verdict.clone()));
+        }
+        let verdict = read_file(&self.expected, name, bytes, &self.folder.beside("look"))?;
+        self.add("files", 1);
+        self.known.insert((name, hash), verdict.clone());
+        Ok((hash, verdict))
     }
 
     #[expect(clippy::too_many_arguments, reason = "all of it describes one crash")]
@@ -574,7 +768,7 @@ impl Search<'_> {
             .collect();
         let by_number = |call: &&Call| {
             let mut refusals = refusals.iter().filter(|refusal| refusal.number.is_some());
-            call.refused && refusals.any(|refusal| refusal.call == call.name)
+            call.refused && refusals.any(|refusal| refusal.call == call.name) || call.name == HALTED
         };
         let first = last.iter().position(by_number).unwrap_or(last.len());
         let last = &last[first.min(last.len().saturating_sub(12))..];
@@ -620,6 +814,18 @@ impl Search<'_> {
         }
         Ok(self.counts)
     }
+}
+
+/// Shows a call that the recording missed or misread, and one without a result that has changed
+/// something.
+fn compare(disk: &Disk, real: &Tree) -> Result<()> {
+    let modelled = tree_of(disk, &disk.names, |id| disk.files[id].live.clone());
+    if modelled == *real {
+        return Ok(());
+    }
+    let differ = |path: &&String| modelled.get(*path) != real.get(*path);
+    let paths: Vec<_> = modelled.keys().chain(real.keys()).filter(differ).collect();
+    Err(format!("the model of the disk differs from the real one in {paths:?}").into())
 }
 
 /// The files that these names lead to.

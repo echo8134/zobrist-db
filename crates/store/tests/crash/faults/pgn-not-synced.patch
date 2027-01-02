@@ -4,9 +4,9 @@ Noticed by: pgn_add_small pgn_replace_small
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -404,7 +404,6 @@ impl SaveTarget {
-         {
-             return Ok(None);
+@@ -401,7 +401,6 @@ impl SaveTarget {
+         if nothing_to_keep {
+             return publish_without_history(staged);
          }
 -        staged.file.sync_all()?;
          let captured = match &folder {

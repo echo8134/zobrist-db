@@ -23,6 +23,8 @@ pub const DATABASE: &str = "games.zobrist";
 pub const COPY: &str = "copy.zobrist";
 const OTHER: &str = "other.zobrist";
 pub const PGN: &str = "club.pgn";
+/// A symbolic link to the database, in the folder above that of the player.
+pub const LINK: &str = "link.zobrist";
 /// Where the history of PGN files lies.
 const DATA: &str = "data";
 
@@ -55,6 +57,8 @@ pub enum Action {
     /// Also creates the database.
     Batch(&'static str, Vec<Game>),
     CopyGames(&'static str, Vec<Game>),
+    /// The same through the symbolic link.
+    CopyThroughLink(Vec<Game>),
     /// The number counts from zero.
     Replace(&'static str, usize, Game),
     Compose(Vec<&'static str>, &'static str),
@@ -79,6 +83,8 @@ pub enum Action {
     PgnDelete(&'static str, usize),
     /// Goes back to the last version with other games.
     PgnRestore(&'static str),
+    /// Goes back to the first version that is kept, also if the file holds it already.
+    PgnRestoreFirst(&'static str),
 }
 
 /// What the library has said about a save.
@@ -128,11 +134,12 @@ impl Action {
             match files.entry(name).or_insert(Content::Pgn(vec![], vec![])) {
                 Content::Database(games) => change(games),
                 Content::Pgn(games, earlier) => {
-                    // A new file has no earlier state.
-                    if !games.is_empty() || !earlier.is_empty() {
-                        earlier.push(games.clone());
-                    }
+                    let before = games.clone();
                     change(games);
+                    // A new file has no earlier state, and one that stays as it is gets no other.
+                    if *games != before && (!before.is_empty() || !earlier.is_empty()) {
+                        earlier.push(before);
+                    }
                 }
                 Content::Earlier(..) => return Err("needs an upgrade".into()),
             }
@@ -142,10 +149,17 @@ impl Action {
             Self::Append(name, game) | Self::PgnAdd(name, game) => {
                 change(name, &|games| games.push(game.clone()))?;
             }
-            Self::Batch(name, new)
-            | Self::CopyGames(name, new)
-            | Self::PgnAddMany(name, new)
-            | Self::PgnBatch(name, new) => {
+            // A database does not take a game twice.
+            Self::Batch(name, new) | Self::CopyGames(name, new) => {
+                change(name, &|games| {
+                    let held = games.clone();
+                    games.extend(new.iter().filter(|game| !held.contains(game)).cloned());
+                })?;
+            }
+            Self::CopyThroughLink(new) => {
+                Self::CopyGames(DATABASE, new.clone()).expect(files)?;
+            }
+            Self::PgnAddMany(name, new) | Self::PgnBatch(name, new) => {
                 change(name, &|games| games.extend_from_slice(new))?;
             }
             Self::Replace(name, number, game) | Self::PgnReplace(name, number, game) => {
@@ -163,6 +177,15 @@ impl Action {
                 let other = earlier.iter().rev().find(|other| *other != games);
                 let other = other.ok_or("no earlier state")?.clone();
                 earlier.push(std::mem::replace(games, other));
+            }
+            Self::PgnRestoreFirst(name) => {
+                let Some(Content::Pgn(games, earlier)) = files.get_mut(name) else {
+                    return Err("no such file".into());
+                };
+                let first = earlier.first().ok_or("no earlier state")?.clone();
+                if *games != first {
+                    earlier.push(std::mem::replace(games, first));
+                }
             }
             Self::Create(name, games) => {
                 files.insert(name, Content::Database(games.clone()));
@@ -226,12 +249,15 @@ impl Action {
                 let path = root.join(name);
                 let database = path.exists().then(|| id(&path)).transpose()?;
                 let report = batch(games)?.add_new_to_database(&path, database, KEY, |_| Ok(()))?;
-                if report.added != games.len() as u64 {
-                    return Err("not all games were added".into());
+                if report.added + report.skipped != games.len() as u64 {
+                    return Err("a game was left out".into());
                 }
             }
             Self::CopyGames(name, games) => {
                 copy_games(games, &root.join(name), &task)?;
+            }
+            Self::CopyThroughLink(games) => {
+                copy_games(games, &root.with_file_name(LINK), &task)?;
             }
             Self::Replace(name, number, game) => {
                 let path = root.join(name);
@@ -317,6 +343,11 @@ impl Action {
                     }
                 }
                 return Err("no state with other games".into());
+            }
+            Self::PgnRestoreFirst(name) => {
+                let path = root.join(name);
+                let stamp = prepare_pgn_restore(&path, &data, 1)?;
+                restore_pgn_state(&path, history, 1, &stamp)?;
             }
         }
         Ok(Saved::Done)
@@ -442,6 +473,9 @@ impl Plan {
     /// The plan with this name. What follows the slash is the size or the kind.
     pub fn named(name: &str) -> Result<Self> {
         let (operation, size) = name.split_once('/').ok_or("no size")?;
+        if operation == "interrupted" || operation == "following" {
+            return Self::of_two(size, operation == "following");
+        }
         let games = |count: u64, noise| -> Result<Vec<Game>> {
             (0..count).map(|number| game(number, 0, noise)).collect()
         };
@@ -530,6 +564,92 @@ impl Plan {
             steps,
             instead,
             unknown,
+        })
+    }
+
+    /// A save that gives a file its name, or the one that follows if a program was killed during the
+    /// first. That one relies on a name that nobody may have synced.
+    fn of_two(name: &str, following: bool) -> Result<Self> {
+        let [one, two, three] = [game(1001, 1, 40)?, game(1002, 1, 40)?, game(1003, 1, 40)?];
+        let some = vec![one.clone(), two];
+        let many: Vec<_> = (0..6)
+            .map(|number| game(number, 0, 0))
+            .collect::<Result<_>>()?;
+        let mut prepare = match name {
+            "create" => vec![],
+            "upgrade" => vec![earlier("5", vec![])?],
+            _ if name.starts_with("pgn-") => vec![Action::PgnAddMany(PGN, many.clone())],
+            "rewritten-again" => vec![Action::Create(DATABASE, vec![])],
+            _ => vec![Action::Create(DATABASE, many.clone())],
+        };
+        let append = Action::Append(DATABASE, three.clone());
+        let (first, second) = match name {
+            "create" => (Action::Create(DATABASE, many), append),
+            "upgrade" => (Action::Upgrade(DATABASE), append),
+            "replace" => (Action::Replace(DATABASE, 1, one), append),
+            // A file with two names is not changed in place.
+            "import" | "import-again" | "copy-games-again" => {
+                prepare.push(Action::Link(DATABASE, OTHER));
+                match name {
+                    "import" => (Action::Batch(DATABASE, some), append),
+                    "import-again" => (
+                        Action::Batch(DATABASE, some.clone()),
+                        Action::Batch(DATABASE, some),
+                    ),
+                    _ => (
+                        Action::CopyGames(DATABASE, some.clone()),
+                        Action::CopyGames(DATABASE, some),
+                    ),
+                }
+            }
+            "linked" => (
+                Action::Replace(DATABASE, 1, one),
+                Action::CopyThroughLink(vec![three]),
+            ),
+            "added-again" | "second-name-again" => (
+                Action::CopyGames(DATABASE, some.clone()),
+                Action::CopyGames(DATABASE, some),
+            ),
+            // The sixth of these games still goes into the file. What the earlier saves left there
+            // is then so much that the next save writes a new file.
+            "rewritten-again" => {
+                for number in 0..5 {
+                    prepare.push(Action::Append(DATABASE, game(number, 0, 300_000)?));
+                }
+                let last = vec![game(5, 0, 300_000)?];
+                (
+                    Action::CopyGames(DATABASE, last.clone()),
+                    Action::CopyGames(DATABASE, last),
+                )
+            }
+            "pgn-add" => (
+                Action::PgnAdd(PGN, one),
+                Action::PgnAdd(PGN, game(1004, 1, 40)?),
+            ),
+            "pgn-replace-again" => (
+                Action::PgnReplace(PGN, 2, one.clone()),
+                Action::PgnReplace(PGN, 2, one),
+            ),
+            "pgn-restore-again" => {
+                prepare.push(Action::PgnDelete(PGN, 1));
+                (Action::PgnRestoreFirst(PGN), Action::PgnRestoreFirst(PGN))
+            }
+            _ => return Err("no such plan".into()),
+        };
+        let step = if following {
+            prepare.push(first);
+            if name == "second-name-again" {
+                prepare.push(Action::Link(DATABASE, OTHER));
+            }
+            second
+        } else {
+            first
+        };
+        Ok(Self {
+            prepare,
+            steps: vec![step],
+            instead: None,
+            unknown: None,
         })
     }
 

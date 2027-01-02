@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::Result;
 use crate::disk::{Disk, Id, ROOT};
+use crate::plan::{DATABASE, LINK};
 
 /// The calls that change files, read them or say which file another call means. One that is missing
 /// here shows when the disk of the model differs from the real folder in the end.
@@ -29,15 +30,27 @@ pub struct Refusal {
     pub error: &'static str,
 }
 
-/// Runs a command and writes its calls to the log.
-pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()> {
+/// Instead of an error: the program ends before the call.
+pub const KILLED: &str = "EIO:signal=SIGKILL";
+
+/// Writes the calls of a program to the log.
+fn strace(log: &Path, signal: &str) -> Command {
     let mut strace = Command::new("strace");
     strace
-        .args(["-f", "-qq", "-xx", "-a", "1", "--seccomp-bpf"])
-        .args(["-s", "67108864"])
-        .args(["-e", "signal=none", "-e", "raw=read,readv,pread64"])
+        .args(["-f", "-qq", "-xx", "-a", "1", "-s", "67108864"])
+        .args(["-e", signal, "-e", "raw=read,readv,pread64"])
         .args(["-e", &format!("trace={CALLS}"), "-o"])
         .arg(log);
+    strace
+}
+
+/// Runs a command and writes its calls to the log.
+pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()> {
+    let mut strace = strace(log, "signal=none");
+    // That is faster, but then strace does not send the signal that kills a program.
+    if !refusals.iter().any(|refusal| refusal.error == KILLED) {
+        strace.arg("--seccomp-bpf");
+    }
     for Refusal {
         call,
         number,
@@ -74,11 +87,8 @@ impl<'a> Stopped<'a> {
         fs::write(log, "")?;
         let stop = format!("inject={call}:signal=SIGSTOP:when={number}");
         // With `--seccomp-bpf` strace does not send the signal.
-        let mut strace = Command::new("strace");
-        strace
-            .args(["-f", "-qq", "-s", "0", "-e", "signal=SIGSTOP"])
-            .args(["-e", &format!("trace={call}"), "-e", &stop, "-o"])
-            .arg(log);
+        let mut strace = strace(log, "signal=SIGSTOP");
+        strace.args(["-e", &stop]);
         let strace = wrap(strace, command).stdout(Stdio::null()).spawn()?;
         let mut stopped = Self { log, strace };
         while stopped.stops()?.is_empty() {
@@ -132,7 +142,7 @@ fn wrap(mut strace: Command, command: &Command) -> Command {
 }
 
 /// A call that had something to do with the folder.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Call {
     pub name: String,
     /// Which call of this name it is in its thread, counted from one.
@@ -159,6 +169,8 @@ pub struct Replay<'a> {
     opened: Vec<Opened>,
     reports: Vec<i64>,
     counts: HashMap<(String, String), u64>,
+    /// From the start of the first program on, a crash can undo what is not synced.
+    started: bool,
 }
 
 /// What a line of the log meant.
@@ -182,15 +194,20 @@ impl<'a> Replay<'a> {
             opened: Vec::new(),
             reports: Vec::new(),
             counts: HashMap::new(),
+            started: false,
         })
     }
 
-    /// Repeats all calls of the log and lets `each` look at the disk after every one of them.
+    /// Repeats all calls of a program and lets `each` look at the disk after every one of them.
     pub fn run(
         &mut self,
         log: &Path,
         mut each: impl FnMut(&Disk, Step) -> Result<()>,
     ) -> Result<()> {
+        // An earlier program has ended, and its files are closed.
+        self.descriptors.clear();
+        self.reports.clear();
+        self.counts.clear();
         let mut unfinished = HashMap::new();
         for line in BufReader::new(File::open(log)?).split(b'\n') {
             let line = String::from_utf8(line?)?;
@@ -218,7 +235,8 @@ impl<'a> Replay<'a> {
                     let start: String = line.chars().take(300).collect();
                     format!("{error} in {start}").into()
                 })?;
-            if matches!(&step, Some(Step::Report(text)) if text == "start") {
+            if !self.started && matches!(&step, Some(Step::Report(text)) if text == "start") {
+                self.started = true;
                 self.disk.settle();
             }
             if let Some(step) = step {
@@ -237,10 +255,16 @@ impl<'a> Replay<'a> {
         let number = self.counts.entry((thread.to_owned(), name.to_owned()));
         let number = number.and_modify(|count| *count += 1).or_insert(1);
         let number = *number;
+        if result.starts_with('?') {
+            // The program was killed before this call, or a signal has ended the call early and the
+            // system repeats it later. Should it have changed something after all, then the real
+            // folder differs from that of the model. A sync without a result promises nothing.
+            return Ok(None);
+        }
         let refused = result.ends_with("(INJECTED)");
         let value = result.split(' ').next().unwrap_or_default();
         let arguments = split(arguments);
-        let done = if value == "?" { -1 } else { integer(value)? };
+        let done = integer(value)?;
         let Some((changes, text)) = self.apply(name, &arguments, done)? else {
             return Ok(None);
         };
@@ -319,10 +343,10 @@ impl<'a> Replay<'a> {
                 Some((changes, format!("{path}{new}")))
             }
             "close" => {
-                self.descriptors.remove(&descriptor(0)?);
                 let closed = descriptor(0)?;
                 self.reports.retain(|report| *report != closed);
-                None
+                let opened = self.descriptors.remove(&closed);
+                opened.map(|opened| (false, self.name_of(self.opened[opened].file)))
             }
             "dup" | "dup2" | "dup3" | "fcntl" => {
                 if name == "fcntl" && !argument(1)?.starts_with("F_DUPFD") || !ok {
@@ -499,6 +523,9 @@ impl<'a> Replay<'a> {
         let path = String::from_utf8(string(path)?)?;
         if path == self.report {
             return Ok(Place::Report);
+        }
+        if Path::new(&path) == Path::new(self.root).with_file_name(LINK) {
+            return Ok(Place::Inside(DATABASE.to_owned()));
         }
         if path.starts_with('/') {
             return Ok(match path.strip_prefix(self.root) {

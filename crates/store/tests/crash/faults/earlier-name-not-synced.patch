@@ -1,0 +1,15 @@
+A save trusts the name that an earlier one gave the file. The library did this until January 2027.
+Noticed by: interrupted_create interrupted_upgrade interrupted_replace interrupted_import interrupted_import_again interrupted_copy_games_again interrupted_linked
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -256,7 +256,7 @@ impl Addition {
+             match Folder::of(path) {
+                 // Only somebody who may open the folder can make up for that.
+                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+-                folder => folder?.sync()?,
++                folder => drop(folder?),
+             }
+             // A save that writes a new file does this when it makes its own folder.
+             StagingDirectory::sweep(path);
