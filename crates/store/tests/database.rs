@@ -28,7 +28,7 @@ use zobrist_store::{
 };
 #[cfg(target_os = "linux")]
 use zobrist_store::{
-    PgnHistory, pgn_states, prepare_pgn_restore, replace_pgn_game, restore_pgn_state,
+    PgnHistory, pgn_states, prepare_pgn_restore, publish_new, replace_pgn_game, restore_pgn_state,
 };
 
 #[path = "shared/positions.rs"]
@@ -3474,6 +3474,38 @@ fn a_pgn_file_is_saved_without_links_locks_and_a_rename_that_keeps_files() {
         assert_eq!(saved.matches("1. e4").count(), games);
     }
     assert_eq!(directory.0.read_dir().unwrap().count(), 1);
+}
+
+/// Some shared folders know neither hard links nor a rename that keeps an existing file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pgn_file_is_exported_without_links_and_a_rename_that_keeps_files() {
+    let directory = Directory::new("plain-export").unwrap();
+    let source = directory.0.join("games");
+    store(&source, &[small_game(1).unwrap(), small_game(2).unwrap()]).unwrap();
+    let export = |path: &Path| {
+        let mut database = Database::open(&source).map_err(io::Error::other)?;
+        export_pgn(&mut database, path, &PendingWrite::default())
+    };
+    let usual = directory.0.join("usual.pgn");
+    export(&usual).unwrap();
+    let calls = [
+        NO_HARD_LINKS,
+        (libc::SYS_renameat2, libc::EINVAL),
+        (libc::SYS_flock, libc::EOPNOTSUPP),
+    ];
+    for (name, calls) in [("locks.pgn", &calls[..2]), ("no-locks.pgn", &calls)] {
+        let path = directory.0.join(name);
+        let exported = refusing(calls, || {
+            let refused = publish_new(&source, &path).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+            export(&path)
+        });
+        assert_eq!(exported.unwrap().games, 2, "{name}");
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&usual).unwrap());
+    }
+    // Neither a lock nor an unfinished file is left.
+    assert_eq!(directory.0.read_dir().unwrap().count(), 4);
 }
 
 #[test]
