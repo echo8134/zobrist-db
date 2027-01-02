@@ -232,7 +232,9 @@ fn a_step_that_takes_everything_back_leaves_a_refused_start_position() {
     for seed in 1..=400 {
         let edit = Edit::InOneStep;
         let told = tell(SOURCES[1], &others, &[Step { edit, seed }], Kind::Usual);
-        let seen = told.unwrap_or_else(|difference| panic!("seed {seed}\n{difference}"));
+        let difference = told.as_ref().err().cloned().unwrap_or_default();
+        assert!(difference.is_empty(), "seed {seed}\n{difference}");
+        let seen = told.unwrap_or_default();
         let key = ("InOneStep".to_owned(), "taken-back".to_owned());
         taken_back += seen.get(&key).copied().unwrap_or_default();
     }
