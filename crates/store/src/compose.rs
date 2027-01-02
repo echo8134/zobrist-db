@@ -344,6 +344,10 @@ impl Addition {
     }
 }
 
+/// What Windows says when another program has the file open and that does not allow this.
+#[cfg(windows)]
+const SHARING_VIOLATION: i32 = 32;
+
 /// Opens the collection for writing, and tells whether its file can be changed in place. No other
 /// save can change or replace it while the file is open. Returns nothing if Windows has readers that
 /// prevent this, or if the file there has another name. Then [`open_to_replace`] can open it.
@@ -354,7 +358,6 @@ fn open_alone(path: &Path) -> io::Result<Option<(Locked, bool)>> {
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         const READ_AND_DELETE: u32 = 1 | 4;
-        const SHARING_VIOLATION: i32 = 32;
         // A lock would stop the readers. Denying write access stops only other appends.
         match options.share_mode(READ_AND_DELETE).open(path) {
             Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
@@ -392,6 +395,7 @@ fn keep_alone(path: &Path, file: File) -> io::Result<(Locked, bool)> {
 }
 
 /// Opens a collection that a new file will replace. Returns also what it looks like now.
+/// Fails with [`io::ErrorKind::WouldBlock`] while another save changes it in place.
 pub(super) fn open_to_replace(path: &Path) -> io::Result<(Locked, fs::Metadata)> {
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -407,7 +411,14 @@ pub(super) fn open_to_replace(path: &Path) -> io::Result<(Locked, fs::Metadata)>
         const READ_AND_DELETE: u32 = 1 | 4;
         options.share_mode(READ_AND_DELETE);
     }
-    let source = Locked(options.open(path)?);
+    let opened = options.open(path);
+    // Readers do not stop this. Another save that writes into the file does.
+    #[cfg(windows)]
+    let opened = opened.map_err(|error| match error.raw_os_error() {
+        Some(SHARING_VIOLATION) => io::ErrorKind::WouldBlock.into(),
+        _ => error,
+    });
+    let source = Locked(opened?);
     #[cfg(unix)]
     source.try_lock()?;
     let original = source.metadata()?;
@@ -1181,8 +1192,6 @@ fn in_the_way(lock: &Path) -> io::Error {
 pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceLock> {
     #[cfg(windows)]
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    #[cfg(windows)]
-    const SHARING_VIOLATION: i32 = 32;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let name = name.to_string_lossy();
     // The longest names leave no room for more. Files whose names begin alike can share a lock.
