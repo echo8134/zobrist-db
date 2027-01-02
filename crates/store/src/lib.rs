@@ -343,7 +343,7 @@ pub struct StateName {
 impl Database {
     /// Opens a database.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        Self::from_file(File::open(path).map_err(OpenError::Read)?)
+        Self::from_file(look_twice(|| File::open(path)).map_err(OpenError::Read)?)
     }
 
     /// Opens the database in a file that the caller has opened or locked.
@@ -408,7 +408,7 @@ impl Database {
 
     /// The newest state of the file at this path. This reads only the header and the end of the file.
     pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
-        let source = Source::new(File::open(path).map_err(OpenError::Read)?);
+        let source = Source::new(look_twice(|| File::open(path)).map_err(OpenError::Read)?);
         Ok(StateName {
             file: compose::file_identity(&source.file)?,
             place: Place::newest(&source, VERSION)?,
@@ -562,6 +562,17 @@ fn remaining_games(
     })
 }
 
+/// Looks for a file of the player, and once more if it is not there. While a save exchanges two
+/// files, macOS can miss both names for an instant.
+fn look_twice<T>(look: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    match look() {
+        Err(error) if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::NotFound => {
+            look()
+        }
+        found => found,
+    }
+}
+
 fn read_bytes<const N: usize>(source: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
     source.read_exact(&mut bytes)?;
@@ -675,15 +686,17 @@ impl StagingDirectory {
         Ok(())
     }
 
-    /// Makes macOS look up both names again after two files were exchanged. If something opens the
-    /// target during the exchange, macOS can otherwise go on opening the earlier file there until
-    /// that one is renamed or removed. If this program is stopped before that, the next save does it
-    /// with [`Self::sweep`].
-    #[cfg(target_os = "macos")]
-    fn forget_name(&self, exchanged: &Path) {
-        let aside = self.0.join("exchanged");
-        if fs::rename(exchanged, &aside).is_ok() {
-            fs::rename(aside, exchanged).ok();
+    /// Gives a file that has just come back from an exchange another name in the folder. If
+    /// something opens the target during the exchange, macOS can otherwise go on opening this file
+    /// there until it is renamed or removed. If this program is stopped before that, the next save
+    /// does it with [`Self::sweep`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn rename_exchanged(&self, file: &mut PathBuf) {
+        let [first, second] = ["exchanged", "exchanged-again"].map(|name| self.0.join(name));
+        let other = if *file == first { second } else { first };
+        // Without the new name, the file is still safe where it is.
+        if cfg!(target_os = "macos") && fs::rename(&file, &other).is_ok() {
+            *file = other;
         }
     }
 
