@@ -1,0 +1,38 @@
+name: trial
+on:
+  push:
+    branches: ['trial/mac-two-versions']
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache: false
+          rustflags: ""
+      - name: Repeat one test with two versions in turns
+        shell: bash
+        run: |
+          git worktree add -q --detach "$RUNNER_TEMP/with" e88d591
+          git worktree add -q --detach "$RUNNER_TEMP/without" 01e0885
+          for v in with without; do ( cd "$RUNNER_TEMP/$v" && cargo test -q --locked -p zobrist-store --test crash --no-run ) & done; wait
+          mkdir logs; logs=$PWD/logs; end=$((SECONDS + 300))
+          for lane in 1 2 3; do
+            ( round=0; order=(with without); (( lane % 2 )) || order=(without with)
+              while (( SECONDS < end )); do round=$((round + 1))
+                for v in "${order[@]}"; do cd "$RUNNER_TEMP/$v"
+                  cargo test -q --locked -p zobrist-store --test crash -- several_database > "$logs/$v-$lane-$round.log" 2>&1 && mv "$logs/$v-$lane-$round.log" "$logs/$v-$lane-$round.ok"
+                done; done ) &
+          done; wait; cd "$logs"
+          for v in with without; do echo "COUNT $v rounds $(ls | grep -c "^$v-") failed $(ls | grep -c "^$v-.*log$")"
+            cat $v-*.log 2>/dev/null | grep -a 'Error:' | sed 's/[0-9][0-9]* games/N games/; s/only [0-9]*/only N/' | cut -c1-130 | sort | uniq -c | sed "s/^/KIND $v /"; done
