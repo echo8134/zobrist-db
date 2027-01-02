@@ -4,11 +4,15 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use zobrist_core::game::Game;
 use zobrist_store::{DatabaseWriter, PgnHistory, add_pgn_game, append_database_game, pgn_states};
 
-use crate::plan::{COPY, Content, DATA, DATABASE, PGN, Plan, game, read_database, read_pgn};
+use crate::plan::{
+    COPY, Content, DATA, DATABASE, PGN, Plan, SAME_KEY, game, read_database, read_pgn,
+};
 use crate::refused::save;
 use crate::trace::{Refusal, Stopped};
 use crate::{Counts, Directory, Result, fault, saver, write_tree};
@@ -150,47 +154,158 @@ pub fn save_other_histories(name: &str) -> Result<Counts> {
 
     let data = root.join(DATA);
     let new = game(9000, 1, 40)?;
+    let begin = || -> Result<Stopped<'_>> {
+        write_tree(&root, &start)?;
+        fs::write(&report, "")?;
+        let command = saver(plan_name, &root, &report)?;
+        Ok(Stopped::after_any(&log, &stops, &command)?.ok_or("no stop")?)
+    };
+    let mut alone = begin()?;
+    let mut last = 1;
+    while alone.go_on_to(last + 1)? {
+        last += 1;
+    }
     let mut counts = Counts::new();
-    // The program itself decides how often it stops.
-    for second in 1.. {
+    for second in 1..=last {
         for first in 1..=second {
-            write_tree(&root, &start)?;
-            fs::write(&report, "")?;
-            let command = saver(plan_name, &root, &report)?;
-            let mut stopped = Stopped::after_any(&log, &stops, &command)?.ok_or("no stop")?;
+            let moments = [first, second];
+            let mut stopped = begin()?;
             let mut promised = Vec::new();
-            let mut ended = false;
-            for stop in 1..=second {
-                if stop > 1 && !stopped.go_on_to(stop)? {
-                    ended = true;
-                    break;
+            for (moment, other) in moments.into_iter().zip(OTHERS) {
+                if !stopped.go_on_to(moment)? {
+                    return Err(format!("no stop {moment} of {moments:?}").into());
                 }
-                let moments = [first, second].into_iter().zip(OTHERS);
-                for (_, other) in moments.filter(|(moment, _)| *moment == stop) {
-                    // The program can also end here for good.
-                    check_promised(&data, &root, &promised, [first, second])?;
-                    let history = PgnHistory {
-                        root: &data,
-                        captured_at: 1_798_800_000,
-                    };
-                    let (_, warning) = add_pgn_game(&root.join(other), &new, Some(history))?;
-                    if warning.is_none() {
-                        promised.push((other, 1));
-                        *counts.entry("saves-of-others").or_default() += 1;
-                    }
+                // The program can also end here for good.
+                check_promised(&data, &root, &promised, moments)?;
+                if save_with_history(&data, &root.join(other), &new)? {
+                    promised.push((other, 1));
+                    *counts.entry("saves-of-others").or_default() += 1;
                 }
             }
             stopped.go_on()?;
-            if ended {
-                return Ok(counts);
-            }
             let reports = fs::read_to_string(&report)?;
             promised.push((PGN, reports.lines().filter(|line| *line == "done").count()));
-            check_promised(&data, &root, &promised, [first, second])?;
+            check_promised(&data, &root, &promised, moments)?;
             *counts.entry("stops").or_default() += 1;
         }
     }
     Ok(counts)
+}
+
+/// Adds a game. Returns whether the library says that it has kept the earlier state.
+fn save_with_history(data: &Path, path: &Path, game: &Game) -> Result<bool> {
+    let history = PgnHistory {
+        root: data,
+        captured_at: 1_798_800_001,
+    };
+    Ok(add_pgn_game(path, game, Some(history))?.1.is_none())
+}
+
+/// The system cannot sync the name of the folder that a file has for its history, and has no state
+/// yet. The folder of another file with the same key comes after it. The program stops after each of
+/// its next calls. It ends there for good, or goes on while the other file is saved. The other file
+/// has to keep its one folder with all states.
+pub fn save_with_the_same_key(name: &str) -> Result<Counts> {
+    /// How many calls after the failed sync the program stops.
+    const AFTER: usize = 24;
+    let plan_name = "pgn-same-key/small";
+    let plan = Plan::named(plan_name)?;
+    let folder = Directory::new(name)?;
+    let (root, log, report) = (folder.root(), folder.beside("log"), folder.beside("report"));
+    let start = plan.start(&root)?;
+    let above = format!("fsync {DATA}/pgn-history");
+    let (calls, _) = save(plan_name, &folder, &start, &[])?;
+    let sync = calls.iter().find(|call| call.text == above);
+    let sync = sync.ok_or_else(|| fault("the name of the folder is not synced"))?;
+    let refusal = Refusal {
+        call: sync.name.clone(),
+        number: Some(sync.number),
+        error: "EIO",
+    };
+    let (calls, _) = save(plan_name, &folder, &start, &[refusal])?;
+    let refused = calls.iter().position(|call| call.text.starts_with(&above));
+    let refused = refused.ok_or("the sync was not refused")?;
+    let (data, other) = (root.join(DATA), root.join(SAME_KEY[1]));
+    let new = game(9000, 1, 40)?;
+    let mut counts = Counts::new();
+    for call in calls.iter().skip(refused).take(AFTER) {
+        // A call cannot be refused once and only stop the program at another time.
+        if call.name == sync.name && call.number != sync.number {
+            continue;
+        }
+        let refusal = format!("{}:error=EIO", sync.name);
+        let stop = format!("{}:signal=SIGSTOP:when={}", call.name, call.number);
+        let stops = if call.name == sync.name {
+            vec![format!("{refusal}:signal=SIGSTOP:when={}", sync.number)]
+        } else {
+            vec![format!("{refusal}:when={}", sync.number), stop]
+        };
+        for ends in [true, false] {
+            write_tree(&root, &start)?;
+            fs::write(&report, "")?;
+            let command = saver(plan_name, &root, &report)?;
+            let stopped = Stopped::after_any(&log, &stops, &command)?;
+            let stopped = stopped.ok_or_else(|| format!("no stop after {}", call.text))?;
+            let what = format!("stopped after {}, ends there: {ends}", call.text);
+            if ends {
+                drop(stopped);
+                check_one_folder(&data, &other, 1, &what)?;
+                if !save_with_history(&data, &other, &new)? {
+                    return Err(fault(format!("{what}: the other file gets a warning")));
+                }
+            } else {
+                thread::scope(|scope| -> Result<()> {
+                    let save = scope.spawn(|| {
+                        save_with_history(&data, &other, &new).map_err(|error| error.to_string())
+                    });
+                    // It can wait for the program, which has to go on then.
+                    let start = Instant::now();
+                    while !save.is_finished() && start.elapsed() < Duration::from_millis(300) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    stopped.go_on()?;
+                    let saved = save.join().map_err(|_| "the other save panics")?;
+                    if saved != Ok(true) {
+                        return Err(fault(format!("{what}: the other save says {saved:?}")));
+                    }
+                    Ok(())
+                })?;
+                if fs::read_to_string(&report)? != "start\nwarned\n" {
+                    return Err(fault(format!("{what}: no warning")));
+                }
+            }
+            check_one_folder(&data, &other, 2, &what)?;
+            // The next save of the first file works again.
+            if !save_with_history(&data, &root.join(SAME_KEY[0]), &new)? {
+                return Err(fault(format!("{what}: the next save gets a warning")));
+            }
+            check_one_folder(&data, &root.join(SAME_KEY[0]), 1, &what)?;
+            check_one_folder(&data, &other, 2, &what)?;
+            *counts.entry("stops").or_default() += 1;
+        }
+    }
+    Ok(counts)
+}
+
+/// Fails if a file has not exactly one folder, or if the library does not find that many states.
+fn check_one_folder(data: &Path, path: &Path, states: usize, what: &str) -> Result<()> {
+    let mut folders = 0;
+    for entry in fs::read_dir(data.join("pgn-history"))? {
+        let entry = entry?;
+        // What a program leaves behind when it is stopped has such a name.
+        if !entry.file_name().as_encoded_bytes().starts_with(b".") {
+            let owner = fs::read(entry.path().join("owner"))?;
+            folders += usize::from(owner == path.as_os_str().as_encoded_bytes());
+        }
+    }
+    let found = pgn_states(path, data)?.len();
+    if (folders, found) != (1, states) {
+        let name = path.file_name().unwrap_or_default().display();
+        return Err(fault(format!(
+            "{what}: {name} has {folders} folders and {found} states instead of {states}"
+        )));
+    }
+    Ok(())
 }
 
 /// Fails if the library does not find as many earlier states of these files as it has promised.

@@ -395,6 +395,10 @@ tests! {
         unsynced_folder_others "unsynced-folder/others"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::save_with_the_same_key {
+        unsynced_folder_same_key "unsynced-folder/same-key"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::stop_at_each_call {
         stopped_create "stopped/create"
         stopped_append "stopped/append"

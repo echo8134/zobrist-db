@@ -23,6 +23,8 @@ pub const DATABASE: &str = "games.zobrist";
 pub const COPY: &str = "copy.zobrist";
 const OTHER: &str = "other.zobrist";
 pub const PGN: &str = "club.pgn";
+/// Two PGN files whose history folders have the same key. That holds in every folder.
+pub const SAME_KEY: [&str; 2] = ["587fd3befe5c6ffa.pgn", "e2f3679cc5968d27.pgn"];
 /// A symbolic link to the database, in the folder above that of the player.
 pub const LINK: &str = "link.zobrist";
 /// Where the history of PGN files lies.
@@ -707,6 +709,15 @@ fn pgn_plan(
             ];
             let adds = some.into_iter().map(|game| Action::PgnAdd(PGN, game));
             adds.collect()
+        }
+        // The first file has a folder without a state, and the second one has one with a state.
+        "pgn-same-key" => {
+            prepare = vec![
+                Action::PgnAdd(SAME_KEY[0], first.clone()),
+                Action::PgnAdd(SAME_KEY[1], first),
+                Action::PgnAdd(SAME_KEY[1], second.clone()),
+            ];
+            vec![Action::PgnAdd(SAME_KEY[0], second)]
         }
         "pgn-add-many" => vec![Action::PgnAddMany(PGN, some)],
         "pgn-batch" => vec![Action::PgnBatch(PGN, some)],

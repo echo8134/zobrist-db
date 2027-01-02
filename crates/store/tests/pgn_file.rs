@@ -1095,6 +1095,46 @@ fn keeps_distinct_owners_when_two_path_keys_collide() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+/// A power cut can take the folder of the first file, or only what is in it.
+#[test]
+fn a_missing_history_folder_hides_no_other_with_the_same_key() -> io::Result<()> {
+    for empty in [false, true] {
+        let root = target(&format!("gap-before-history-{empty}"));
+        fs::create_dir(&root)?;
+        let first = root.join("587fd3befe5c6ffa.pgn");
+        let second = root.join("e2f3679cc5968d27.pgn");
+        fs::write(&second, OLD_GAME)?;
+        let new = game(NEW_GAME)?;
+        add_pgn_game(&first, &new, Some(history(&root)))?;
+        add_pgn_game(&second, &new, Some(history(&root)))?;
+        let folders = || -> io::Result<Vec<PathBuf>> {
+            let folders = fs::read_dir(root.join("pgn-history"))?;
+            let mut folders: Vec<_> = folders
+                .map(|entry| Ok(entry?.path()))
+                .collect::<io::Result<_>>()?;
+            folders.sort();
+            Ok(folders)
+        };
+        let before = folders()?;
+        assert_eq!(before.len(), 2);
+        fs::remove_dir_all(&before[0])?;
+        if empty {
+            fs::create_dir(&before[0])?;
+        }
+
+        assert_eq!(pgn_states(&second, &root)?.len(), 1);
+        assert_eq!(pgn_states(&first, &root)?.len(), 0);
+        add_pgn_game(&second, &new, Some(history(&root)))?;
+        assert_eq!(pgn_states(&second, &root)?.len(), 2);
+        assert!(!before[0].join("owner").exists());
+        add_pgn_game(&first, &new, Some(history(&root)))?;
+        assert_eq!(pgn_states(&first, &root)?.len(), 1);
+        assert_eq!(folders()?, before);
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
 /// The save waits for the lock of a folder that another program then puts a new one in place of. It
 /// must not write into the new one, whose lock somebody else holds.
 #[cfg(unix)]

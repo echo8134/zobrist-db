@@ -110,13 +110,10 @@ impl<'a> Stopped<'a> {
     /// Lets the program go on until it stands still for this time, counted from one. False if it
     /// has ended before.
     pub fn go_on_to(&mut self, stop: usize) -> Result<bool> {
-        let mut last = (0, Instant::now());
+        let start = Instant::now();
         loop {
             let ended = self.strace.try_wait()?.is_some();
             let log = fs::read_to_string(self.log)?;
-            if log.len() != last.0 {
-                last = (log.len(), Instant::now());
-            }
             let stops = stops(&log);
             if stops.len() >= stop {
                 return Ok(true);
@@ -124,14 +121,15 @@ impl<'a> Stopped<'a> {
             if ended {
                 return Ok(false);
             }
-            // A signal that comes while strace still deals with the stop can be without effect.
-            let quiet = last.1.elapsed() > Duration::from_millis(50);
+            // Once for each stop: a second signal could take back the next stop before it begins.
             if let Some(thread) = stops.last()
-                && (stops.len() > self.woken || quiet)
+                && stops.len() > self.woken
             {
                 self.woken = stops.len();
-                last.1 = Instant::now();
                 signal("CONT", thread)?;
+            }
+            if start.elapsed() > Duration::from_secs(120) {
+                return Err("the program stands still for good".into());
             }
             thread::sleep(Duration::from_micros(500));
         }
