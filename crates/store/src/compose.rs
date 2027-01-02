@@ -1170,7 +1170,9 @@ fn is_left_by_a_save(lock: &Path) -> io::Result<bool> {
 
 /// Explains why nothing was saved. The player may delete only what a save can have left.
 fn in_the_way(lock: &Path) -> io::Error {
-    let advice = match is_left_by_a_save(lock) {
+    let seen = is_left_by_a_save(lock);
+    eprintln!("LOOK {seen:?}");
+    let advice = match seen {
         // The other save has removed it since the first look. The next one can already have put a
         // file in the place of the folder.
         Err(error)
