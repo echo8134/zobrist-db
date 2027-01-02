@@ -72,6 +72,17 @@
 //! the last 16 bytes then. If the checksum of that state does not fit, the file is damaged. Every
 //! append first writes and syncs the whole header.
 //!
+//! A byte can also change on the disk. If it is one of the last 32 bytes, a whole header can look
+//! torn. So a header that names a sound state right before the 32 bytes is never torn, and readers
+//! take what it names. If it is one of the bytes 12 to 27, the header names no sound state any
+//! more. Readers see this if the last 16 bytes of the file name the state right before the 32
+//! bytes and the header differs from them in one byte only. They take the last 16 bytes then.
+//! [`Database::verify`] reports both as damage, and the next append leaves both whole again.
+//!
+//! A file that has lost its last saves ends with the 32 bytes of an earlier save. Its header
+//! differs from them in more than one byte. So it stays damaged, and no reader shows the earlier
+//! state.
+//!
 //! ## Segments
 //!
 //! A segment holds five parts without padding. They are cut into blocks of 16 KiB, and the file
@@ -208,7 +219,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use index_file::{Covered, PositionIndex};
-use storage::{PartReader, Place, Save, Source, State};
+use storage::{HeaderIs, PartReader, Place, Save, Source, State};
 use zobrist_core::game::Game;
 
 const MAGIC: &[u8; 8] = b"ZOBRIST\0";
@@ -423,7 +434,8 @@ impl Database {
         })
     }
 
-    /// The newest state of the file at this path. This reads only the header and the end of the file.
+    /// The newest state of the file at this path. This reads only the header and the end of the
+    /// file, and a state only if those two name different ones.
     pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
         let source = Source::new(File::open(path).map_err(OpenError::Read)?);
         Ok(StateName {
@@ -447,10 +459,45 @@ impl Database {
     /// Reads every block of games and the records of all saves, and compares their checksums with
     /// the stored ones. If only the record of an earlier save is damaged, all games can still be
     /// read. A new file, such as a backup, then goes without that record and those before it.
+    ///
+    /// The header and the end of the file have to name the newest state as a finished save leaves
+    /// them, or as a crash does. If only they are damaged, all games can still be read too, and
+    /// the next save that adds a game writes them again.
     pub fn verify(&self) -> Result<(), OpenError> {
+        self.verify_saves()?;
+        self.verify_places()
+    }
+
+    /// The part of [`Self::verify`] that a save needs before it writes the header again.
+    fn verify_saves(&self) -> Result<(), OpenError> {
         self.verify_games()?;
         for save in self.past_saves(VERSION) {
             save?;
+        }
+        Ok(())
+    }
+
+    /// Whether the header still names the newest state, and whether the places behind the state
+    /// that this database shows are those of its save.
+    fn verify_places(&self) -> Result<(), OpenError> {
+        let (newest, header) = Place::found(&self.source, VERSION)?;
+        // A later save can have added a state since this one was opened.
+        if header == HeaderIs::Changed || newest != self.place && !newest.is_sound(&self.source)? {
+            return Err(OpenError::Damaged);
+        }
+        let size = self.source.file.metadata()?.len();
+        let end = self.place.end();
+        // The first files of this version have no places behind their states. More than the places
+        // is what a later save has written, whether it finished or not.
+        if size == end || size > end + storage::PLACES {
+            return Ok(());
+        }
+        // If a part of the two places is missing, they cannot be read, which is damage as well.
+        let earlier = Place::at(&self.source, end)?;
+        let own = Place::at(&self.source, end + storage::PLACE)?;
+        // A new file has zeros where no state came before.
+        if own != self.place || earlier != Place::default() && !earlier.is_sound(&self.source)? {
+            return Err(OpenError::Damaged);
         }
         Ok(())
     }

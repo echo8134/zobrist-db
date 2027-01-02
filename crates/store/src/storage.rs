@@ -109,6 +109,17 @@ impl Source {
     }
 }
 
+/// What the header of a file is to its newest state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeaderIs {
+    /// It names that state, or no state that a reader could take.
+    Whole,
+    /// A crash left it with only a part of the new place. The end of the file has all of it.
+    Torn,
+    /// One of its bytes has changed on the disk. The end of the file still names the state.
+    Changed,
+}
+
 /// Where a state lies in the file, as the header names it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Place {
@@ -121,33 +132,64 @@ impl Place {
     /// The place of the newest state in a collection with this format version. If the file is
     /// damaged, no state lies there.
     pub(super) fn newest(source: &Source, version: u32) -> Result<Self, OpenError> {
+        Ok(Self::found(source, version)?.0)
+    }
+
+    /// The place of the newest state, and what the header is to it.
+    pub(super) fn found(source: &Source, version: u32) -> Result<(Self, HeaderIs), OpenError> {
         let named = Self::named(source, version)?;
-        match named.torn(source) {
-            Err(OpenError::Damaged) => Ok(named),
-            newest => newest,
+        match named.at_end(source) {
+            Err(OpenError::Damaged) => Ok((named, HeaderIs::Whole)),
+            found => found,
         }
     }
 
-    /// The place of the newest state if a crash interrupted the write that lets this header name
-    /// it. Each byte then belongs to that place or still to the one before it, and the file ends
-    /// with both. Such a mix can even name an older state, so nobody may read what lies there.
+    /// The place of the newest state if this header does not lead to it, but the end of the file
+    /// does. Otherwise the header decides, and this is `Damaged`.
     ///
-    /// Behind a save that did not finish, the end of the file can look almost the same. The place
-    /// before is not whole then, so it names no state.
-    fn torn(self, source: &Source) -> Result<Self, OpenError> {
+    /// The end of the file counts only if its last place names a state right before the two
+    /// places, as a save leaves it, and the header is neither of them. If the header names a sound
+    /// state there itself, one of the places has changed on the disk, and the header is right.
+    ///
+    /// A crash can interrupt the write that lets the header name the new state. Each byte then
+    /// belongs to its place or still to the one before it. Such a mix can even name an older
+    /// state, so nobody may read what lies there. Behind a save that did not finish, the end of
+    /// the file can look almost the same. The place before is not whole then, so it names no state.
+    ///
+    /// A byte of the header can also change on the disk. All its other bytes are then still those
+    /// of the last place. A file that has lost its last saves ends with the places of an earlier
+    /// one. They differ from the header in more than one byte, so that file stays damaged, and
+    /// nobody gets an older state without a word.
+    fn at_end(self, source: &Source) -> Result<(Self, HeaderIs), OpenError> {
         let size = source.file.metadata()?.len();
         let end = size.checked_sub(PLACES).ok_or(OpenError::Damaged)?;
         let [earlier, newest] = [Self::at(source, end)?, Self::at(source, end + PLACE)?];
-        let places = newest.bytes().into_iter().zip(earlier.bytes());
-        let mut bytes = self.bytes().into_iter().zip(places);
+        let ends_there =
+            |place: Self| place.offset.checked_add(u64::from(place.length)) == Some(end);
         if [earlier, newest].contains(&self)
-            || newest.offset.checked_add(u64::from(newest.length)) != Some(end)
-            || bytes.any(|(byte, (new, old))| byte != new && byte != old)
+            || !ends_there(newest)
+            || ends_there(self) && self.is_sound(source)?
         {
             return Err(OpenError::Damaged);
         }
-        earlier.read(source)?;
-        Ok(newest)
+        let places = newest.bytes().into_iter().zip(earlier.bytes());
+        let mut bytes = self.bytes().into_iter().zip(places);
+        if bytes.all(|(byte, (new, old))| byte == new || byte == old) && earlier.is_sound(source)? {
+            return Ok((newest, HeaderIs::Torn));
+        }
+        let bytes = self.bytes().into_iter().zip(newest.bytes());
+        if bytes.filter(|(byte, new)| byte != new).count() == 1 {
+            return Ok((newest, HeaderIs::Changed));
+        }
+        Err(OpenError::Damaged)
+    }
+
+    /// Whether the state that was saved here is still there.
+    pub(super) fn is_sound(self, source: &Source) -> Result<bool, OpenError> {
+        match self.read(source) {
+            Err(OpenError::Damaged) => Ok(false),
+            read => read.map(|_| true),
+        }
     }
 
     /// The place of a state with these bytes.
@@ -182,7 +224,7 @@ impl Place {
         Self::at(source, NEWEST)
     }
 
-    fn at(source: &Source, offset: u64) -> Result<Self, OpenError> {
+    pub(super) fn at(source: &Source, offset: u64) -> Result<Self, OpenError> {
         let mut place = [0; 16];
         source.read(&mut place, offset)?;
         let mut place = place.as_slice();

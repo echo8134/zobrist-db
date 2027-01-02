@@ -510,8 +510,24 @@ class Trial:
         block = struct.unpack_from("<Q", data, state + 68)[0]
         require(data[block:block+2] == b"\0\0", "tiny block is not raw")
         old = invoke([self.probe, "dump", db], stdout=sp.PIPE)
+        games = invoke([self.probe, "export", db], stdout=sp.PIPE)
         copy = self.path / "copy.zobrist"
+
+        def changed_place(offset, name):
+            # The other place still names the state. The games stay, and the whole check reports it.
+            bad = bytearray(data)
+            bad[offset] ^= 1
+            copy.write_bytes(bad)
+            compare(invoke([self.probe, "verify-only", copy], stdout=sp.PIPE),
+                    b"damaged\n", f"verify changed {name}")
+            compare(invoke([self.probe, "export", copy], stdout=sp.PIPE), games,
+                    f"games behind a changed {name}")
+            self.faults += 1
+
         for offset in (data.index(b"North", block, state), state + 36, 24):
+            if offset == 24 and self.copies:
+                changed_place(offset, "header")
+                continue
             bad = bytearray(data)
             bad[offset] ^= 1
             copy.write_bytes(bad)
@@ -520,6 +536,9 @@ class Trial:
                         b"damaged\n", "verify last block")
             compare(invoke([self.probe, "damaged", copy], stdout=sp.PIPE), b"damaged\n", "bad checksum")
             self.faults += 1
+        if self.copies:
+            changed_place(len(data) - 17, "earlier recovery record")
+            changed_place(len(data) - 1, "recovery record")
 
         copy.write_bytes(data)
         append = HERE / "append.pgn"
@@ -578,7 +597,7 @@ class Trial:
         copy.write_bytes(data + b"unfinished append")
         compare(invoke([self.probe, "dump", copy], stdout=sp.PIPE), old, "interrupted append")
         self.faults += 1
-        self.io_faults = 5 + writes + 2 * syncs + int(self.copies)
+        self.io_faults = 5 + writes + 2 * syncs + 3 * int(self.copies)
         require(self.faults == self.io_faults, "missing fault control")
 
 

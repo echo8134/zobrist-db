@@ -270,7 +270,7 @@ impl Addition {
             let mut named = [0; 16];
             earlier.source.read(&mut named, NEWEST)?;
             if source.1.len() != end || named != earlier.place.bytes() {
-                earlier.verify().map_err(OpenError::into_io)?;
+                earlier.verify_saves().map_err(OpenError::into_io)?;
             }
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
