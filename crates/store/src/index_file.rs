@@ -1033,11 +1033,46 @@ impl PositionIndex {
 
     /// Reads one of the tag values of the indexed games.
     pub(super) fn value(&self, reader: &mut PartReader<'_>, number: u64) -> io::Result<String> {
-        let piece = self
-            .pieces
-            .partition_point(|piece| piece.covered.values <= number);
-        let piece = self.pieces.get(piece).ok_or_else(damaged)?;
-        piece.value(reader, number)
+        let mut value = Vec::new();
+        let end = number.checked_add(1).ok_or_else(damaged)?;
+        self.visit_values(reader, number..end, |_, text| {
+            value.extend_from_slice(text);
+            Ok(())
+        })?;
+        String::from_utf8(value).map_err(|_| damaged())
+    }
+
+    /// Looks up consecutive values like separate calls to `value`, reading each group once.
+    pub(super) fn visit_values(
+        &self,
+        reader: &mut PartReader<'_>,
+        mut numbers: Range<u64>,
+        mut visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while !numbers.is_empty() {
+            let piece = self
+                .pieces
+                .partition_point(|piece| piece.covered.values <= numbers.start);
+            let piece = self.pieces.get(piece).ok_or_else(damaged)?;
+            let block = (numbers.start - piece.before.values) / VALUE_STRIDE;
+            let bytes = piece.value_block(reader, block)?;
+            let mut rest = bytes.as_slice();
+            let first = piece.before.values + block * VALUE_STRIDE;
+            let end = first
+                .saturating_add(VALUE_STRIDE)
+                .min(piece.covered.values)
+                .min(numbers.end);
+            for number in first..end {
+                let length = usize::try_from(read_number(&mut rest)?).map_err(|_| damaged())?;
+                let (value, later) = rest.split_at_checked(length).ok_or_else(damaged)?;
+                if number >= numbers.start {
+                    visit(number, value)?;
+                }
+                rest = later;
+            }
+            numbers.start = end;
+        }
+        Ok(())
     }
 }
 
@@ -1328,9 +1363,7 @@ impl IndexPiece {
         )
     }
 
-    fn value(&self, reader: &mut PartReader<'_>, number: u64) -> io::Result<String> {
-        let number = number - self.before.values;
-        let block = number / VALUE_STRIDE;
+    fn value_block(&self, reader: &mut PartReader<'_>, block: u64) -> io::Result<Vec<u8>> {
         let start = self.value_offset(block)?;
         let end = if (block + 1) * VALUE_STRIDE < self.values() {
             self.value_offset(block + 1)?
@@ -1339,15 +1372,7 @@ impl IndexPiece {
         };
         let length = end.checked_sub(start).ok_or_else(damaged)?;
         reader.seek(start)?;
-        let bytes = reader.read_vec(length)?;
-        let mut rest = bytes.as_slice();
-        let mut value = rest;
-        for _ in 0..=number % VALUE_STRIDE {
-            let length = read_number(&mut rest)?;
-            let length = usize::try_from(length).map_err(|_| damaged())?;
-            (value, rest) = rest.split_at_checked(length).ok_or_else(damaged)?;
-        }
-        String::from_utf8(value.to_vec()).map_err(|_| damaged())
+        reader.read_vec(length)
     }
 
     /// The number of tag values that this index covers.
