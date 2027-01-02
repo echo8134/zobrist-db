@@ -607,6 +607,8 @@ impl Plan {
             "torn" => prepare.push(Action::Tear(DATABASE)),
             "no-exchange" => unknown.push(refuse("renameat2", "EINVAL")),
             "no-links" => unknown.push(refuse("linkat", "EPERM")),
+            // Nothing there gives a file a name that is free only.
+            "plain" => unknown.extend([refuse("renameat2", "EINVAL"), refuse("linkat", "EPERM")]),
             _ => {}
         }
         Ok(Self {

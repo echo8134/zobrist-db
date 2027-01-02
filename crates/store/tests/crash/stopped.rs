@@ -30,6 +30,7 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
         "copy" => ("copy/small".to_owned(), COPY),
         "replace-no-exchange" => ("replace/no-exchange".to_owned(), DATABASE),
         "pgn-no-exchange" => ("pgn-add/no-exchange".to_owned(), PGN),
+        "export-plain" => ("export/plain".to_owned(), PGN),
         _ if operation.starts_with("pgn-") => (format!("{operation}/small"), PGN),
         _ => (format!("{operation}/small"), DATABASE),
     };
@@ -48,10 +49,14 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
         PGN if operation != "pgn-no-exchange" => &[save_too, save_without_library],
         _ => &[save_too],
     };
-    for (call, save_other) in calls
-        .iter()
-        .flat_map(|call| others.iter().map(move |save| (call, save)))
-    {
+    let is_rename = |call: &Call| call.name == "rename" && call.text.ends_with(" -> club.pgn");
+    for (call, save_other) in calls.iter().enumerate().flat_map(|(index, call)| {
+        // Where nothing gives a file a name that is free only, a rename follows right after the last
+        // look. What a program without this library saves in between is overwritten.
+        let is_last_look = calls.get(index + 1).is_some_and(is_rename);
+        let others = if is_last_look { &others[..1] } else { others };
+        others.iter().map(move |save| (call, save))
+    }) {
         // A lock ends when its file is closed, so a close counts.
         if call.refused || ["lseek", "fcntl", "dup"].contains(&call.name.as_str()) {
             continue;

@@ -29,6 +29,7 @@ upgrade/4	crashes=370 states=2 refusals=1 next-saves=19	crashes=11000 states=27 
 upgrade/5	crashes=610 states=9 refusals=8 next-saves=110	crashes=2900 states=15 refusals=36 next-saves=480
 upgrade/index	crashes=470 states=2 refusals=1 next-saves=27	crashes=82000 states=27 refusals=300 next-saves=8900
 export/small	crashes=380 states=1 refusals=6 next-saves=45	crashes=1000 states=1 refusals=18 next-saves=140
+export/plain	crashes=310 states=1 refusals=6 next-saves=40	crashes=900 states=1 refusals=18 next-saves=110
 pgn-create/small	crashes=7600 states=4 refusals=12 next-saves=610	crashes=53000 states=4 refusals=70 next-saves=5900
 pgn-create/no-links	crashes=7100 states=4 refusals=12 next-saves=590	crashes=49000 states=4 refusals=70 next-saves=5400
 pgn-add/small	crashes=8400 states=4 refusals=12 next-saves=740	crashes=77000 states=4 refusals=83 next-saves=8800
@@ -78,6 +79,7 @@ stopped/pgn-add	stops=344 saves-of-others=318 refused-saves=222	stops=344 saves-
 stopped/pgn-no-exchange	stops=170 saves-of-others=140	stops=170 saves-of-others=140
 stopped/pgn-replace	stops=356 saves-of-others=330 refused-saves=230	stops=356 saves-of-others=330 refused-saves=230
 stopped/pgn-delete	stops=394 saves-of-others=368 refused-saves=280	stops=394 saves-of-others=368 refused-saves=280
+stopped/export-plain	stops=75 saves-of-others=68 refused-saves=45	stops=75 saves-of-others=68 refused-saves=45
 stopped/last-moment	stops=26	stops=26
 stopped/pgn-no-locks	stops=130 saves-of-others=107 refused-others=22	stops=130 saves-of-others=107 refused-others=22
 stopped/pgn-locks-for-first	stops=164 saves-of-others=128 refused-others=35	stops=164 saves-of-others=128 refused-others=35

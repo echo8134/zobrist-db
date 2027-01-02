@@ -8,8 +8,8 @@ use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
 use crate::compose::replace_alone;
-use crate::pgn_file::has_locks;
-use crate::{Database, Folder, Locked, PendingWrite, PgnGameRow, publish_new};
+use crate::pgn_file::{has_locks, publish_new_alone};
+use crate::{Database, Folder, Locked, PendingWrite, PgnGameRow};
 
 /// Totals of a PGN that was written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,7 +90,9 @@ impl<W: Write> PgnExport<W> {
 }
 
 /// Writes all games of a collection to a new PGN file. A file that has the name already is kept,
-/// and a damaged collection or a stopped export leaves none.
+/// and a damaged collection or a stopped export leaves none. On a drive that has neither hard links
+/// nor a rename that keeps an existing file, one that a program without this library makes at the
+/// last moment is overwritten.
 pub fn export_pgn(
     database: &mut Database,
     target: &Path,
@@ -116,7 +118,7 @@ pub fn export_pgn(
     let file = Locked(output.into_inner()?);
     file.sync_all()?;
     // A game that is being saved into a new file of this name must not overwrite the export.
-    let _alone = match replace_alone(&target, has_locks(&file)?) {
+    let alone = match replace_alone(&target, has_locks(&file)?) {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             let problem = "Another program is saving a file with this name. Try again.";
             return Err(io::Error::other(problem));
@@ -125,7 +127,7 @@ pub fn export_pgn(
     };
     drop(file);
     task.begin_publication()?;
-    publish_new(&directory.file(&target)?, &target)?;
+    publish_new_alone(&directory.file(&target)?, &target, &alone)?;
     let synced = Folder::of(&target).and_then(|folder| folder.sync());
     synced.map_err(|error| {
         let problem = "The PGN file is complete, but a power cut could still undo it.";

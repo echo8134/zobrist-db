@@ -378,6 +378,7 @@ tests! {
         upgrade_5 "upgrade/5"
         upgrade_index "upgrade/index"
         export_small "export/small"
+        export_plain "export/plain"
         pgn_create_small "pgn-create/small"
         pgn_create_no_links "pgn-create/no-links"
         pgn_add_small "pgn-add/small"
@@ -448,6 +449,7 @@ tests! {
         stopped_pgn_no_exchange "stopped/pgn-no-exchange"
         stopped_pgn_replace "stopped/pgn-replace"
         stopped_pgn_delete "stopped/pgn-delete"
+        stopped_export_plain "stopped/export-plain"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::save_at_the_last_moment {

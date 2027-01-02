@@ -11,7 +11,7 @@ use zobrist_core::pgn::{self, Entry, LeftOut, Problem, Reason};
 
 use std::sync::Arc;
 
-use crate::compose::{is_unchanged, replace_alone, take_place};
+use crate::compose::{ReplaceLock, is_unchanged, replace_alone, take_place};
 use crate::pgn_history::{PgnHistory, SaveTarget};
 use crate::{Folder, Locked, PendingWrite, StagingDirectory, publish_new};
 
@@ -996,12 +996,9 @@ impl Staged {
         let published = if let Some(original) = &original {
             take_place(&self.directory, &self.path, &self.destination, original)?
         } else {
-            match publish_new(&self.path, &self.destination) {
+            match publish_new_alone(&self.path, &self.destination, &alone) {
                 Ok(()) => Some(true),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some(false),
-                // Some drives have neither hard links nor a rename that keeps an existing file. Any
-                // other error does not say so, and a rename could then overwrite a new file.
-                Err(error) if is_unsupported(&error) && !self.destination.try_exists()? => None,
                 Err(error) => return Err(error),
             }
         };
@@ -1060,6 +1057,26 @@ pub(crate) fn has_locks(file: &File) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(false),
         Err(error) => Err(unlockable(&error)),
         Ok(()) => Ok(true),
+    }
+}
+
+/// As [`publish_new`], but also for a drive that has neither hard links nor a rename that keeps an
+/// existing file. The lock keeps every other save with this library away. What a program without it
+/// puts there after the last look is overwritten on such a drive.
+pub(crate) fn publish_new_alone(
+    prepared: &Path,
+    target: &Path,
+    _alone: &ReplaceLock,
+) -> io::Result<()> {
+    match publish_new(prepared, target) {
+        // Any other error does not say that the drive has neither. A rename could then overwrite a
+        // new file for nothing.
+        Err(error) if is_unsupported(&error) => match target.symlink_metadata() {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::rename(prepared, target),
+            Err(error) => Err(error),
+        },
+        published => published,
     }
 }
 
