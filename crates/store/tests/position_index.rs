@@ -11,15 +11,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{array, env, fs, io, process, slice, thread};
 
 use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Move, Outcome, Tag};
+use zobrist_core::pgn::{Entry, read_games};
 use zobrist_core::rules::{
-    Board, CastlingRules, ChessMove, ChessPosition, Color, Coordinates, Piece, WrittenMove,
+    Board, CastlingRules, ChessMove, ChessPosition, Color, Coordinates, Piece, Square, WrittenMove,
     WrittenPosition,
 };
 use zobrist_store::{
-    AnnotationKind, AnnotationQuery, Condition, Database, DatabaseMove, DatabaseWriter, GameColumn,
-    GameQuery, MaterialQuery, Name, NameColumn, NameKind, NameQuery, NameRow, OpenError,
-    PgnGameRow, PlacementQuery, PositionComparison, PositionQuery, RatedPlayers, ReferenceCount,
-    SideMaterial, append_database_game, replace_database_game,
+    AnnotationKind, AnnotationQuery, BishopSquares, Condition, Database, DatabaseMove,
+    DatabaseWriter, GameColumn, GameOrder, GameQuery, MaterialQuery, Name, NameColumn, NameKind,
+    NameQuery, NameRow, OpenError, PgnGameRow, PlacementQuery, PositionComparison, PositionQuery,
+    RatedPlayers, ReferenceCount, SideMaterial, append_database_game, replace_database_game,
 };
 
 #[path = "shared/indexes.rs"]
@@ -262,6 +263,21 @@ fn assert_answer(
     }
 }
 
+/// Asks for a position on several pages, with a move and in some years.
+fn assert_answers(database: &Database, target: &ChessPosition, games: &[Occurrence]) {
+    assert_answer(database, target, games, None, 1, None);
+    if games.len() > 1 {
+        let san = games[0].next.as_ref().map(|(_, san)| san.as_str());
+        let pages = games.len().div_ceil(100);
+        assert_answer(database, target, games, None, pages, None);
+        assert_answer(database, target, games, None, pages + 1, None);
+        assert_answer(database, target, games, san, 1, None);
+        assert_answer(database, target, games, san, 1, Some(&(1990..=2003)));
+        assert_answer(database, target, games, None, 1, Some(&(2003..=u16::MAX)));
+        assert_answer(database, target, games, None, 2, Some(&(0..=1998)));
+    }
+}
+
 #[test]
 fn every_position_of_every_game_gets_the_answer_of_a_replay() {
     let directory = Directory::new("replay").unwrap();
@@ -273,17 +289,7 @@ fn every_position_of_every_game_gets_the_answer_of_a_replay() {
     let occurrences = occurrences(&games);
     assert!(occurrences.values().any(|games| games.len() > 100));
     for (target, games) in &occurrences {
-        assert_answer(&database, target, games, None, 1, None);
-        if games.len() > 1 {
-            let san = games[0].next.as_ref().map(|(_, san)| san.as_str());
-            let pages = games.len().div_ceil(100);
-            assert_answer(&database, target, games, None, pages, None);
-            assert_answer(&database, target, games, None, pages + 1, None);
-            assert_answer(&database, target, games, san, 1, None);
-            assert_answer(&database, target, games, san, 1, Some(&(1990..=2003)));
-            assert_answer(&database, target, games, None, 1, Some(&(2003..=u16::MAX)));
-            assert_answer(&database, target, games, None, 2, Some(&(0..=1998)));
-        }
+        assert_answers(&database, target, games);
     }
     for absent in ["e4 e5 Nf3 Nf6 Nc3 Bb4 a3 a5 h4", "h4 h5 Rh3"] {
         assert_answer(&database, &after(absent).unwrap(), &[], None, 1, None);
@@ -604,6 +610,142 @@ fn a_line_gets_the_same_evidence_with_and_without_an_index() {
     assert!(games_with("a4", 1) < games_with("a4", usize::MAX));
     for (count, san) in counts.iter().zip(["a4", "Nf3", "Na3"]) {
         assert_eq!(count.played, games_with(san, usize::MAX), "{san}");
+    }
+}
+
+/// 440 games. In some, only the `FEN` tag says where they start.
+fn games_with_start_tags() -> Result<Vec<Game>> {
+    const KINDS: [(&str, &str); 12] = [
+        ("", "1. e4 e5 2. Ke2 Ke7"),
+        ("", "1. e4 e5 2. Ke2 Ke7 3. Ke1"),
+        ("", "1. e4 e5 2. Ke2 Ke7"),
+        ("", "1. e4 e5"),
+        ("", "1. e3 e5"),
+        ("", ""),
+        // Both kings have moved, so nobody can castle. The games above share the position.
+        (
+            "rnbq1bnr/ppppkppp/8/4p3/4P3/8/PPPPKPPP/RNBQ1BNR w KQkq - 2 3",
+            "",
+        ),
+        // No pawn has just passed e3. This is the position after 1. e3.
+        (
+            "rnbqkbnr/pppppppp/8/8/8/4P3/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+            "",
+        ),
+        // The usual start, but for the en passant square.
+        (
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq e6 0 1",
+            "",
+        ),
+        ("nowhere", ""),
+        ("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", ""),
+        ("", "1. Nf3 Nf6 2. Ng1 Ng8"),
+    ];
+    let texts = (0..440).map(|index| {
+        let (fen, moves) = KINDS[index % 12];
+        let fen = match fen {
+            "" => String::new(),
+            fen => format!("[FEN \"{fen}\"]\n"),
+        };
+        let year = 1998 + index % 9;
+        let result = ["*", "1-0", "0-1", "1/2-1/2"][index % 7 % 4];
+        format!(
+            "[White \"Ada\"]\n[Black \"Ben\"]\n[Round \"{index}\"]\n[Date \"{year}\"]\n\
+             {fen}\n{moves} {result}\n\n"
+        )
+    });
+    let mut games = Vec::new();
+    read_games(texts.collect::<String>().as_bytes(), |entry| {
+        if let Entry::Game { game, .. } = entry {
+            games.push(*game);
+        }
+    })?;
+    Ok(games)
+}
+
+/// An earlier version wrote the fixture from the same games. Its reader refused the tags with
+/// impossible castling rights or an impossible en passant square and gave these games the usual
+/// start. The fixture has an index of the first 300 games and one of the next 130.
+#[test]
+fn a_game_whose_start_an_earlier_version_refused_is_found_where_its_tag_says() {
+    let directory = Directory::new("refused-starts").unwrap();
+    let paths = ["earlier", "rewritten", "now"].map(|name| directory.0.join(name));
+    let [earlier, rewritten, now] = &paths;
+    let games = games_with_start_tags().unwrap();
+    let fixture = include_bytes!("fixtures/refused-starts.zobrist");
+    fs::write(earlier, fixture).unwrap();
+    assert_eq!(indexes(fixture).len(), 2);
+    // Each change writes the indexes again, but leaves the other games as they are.
+    fs::write(rewritten, fixture).unwrap();
+    for [before, after] in [[0, 1], [1, 0]].map(|places| places.map(|place| &games[place])) {
+        let id = Database::open(rewritten).unwrap().id();
+        replace_database_game(rewritten, id, NonZeroU64::MIN, after, before).unwrap();
+    }
+    store(now, &games).unwrap();
+    let mut databases = [
+        Database::open(earlier).unwrap(),
+        without_index(earlier).unwrap(),
+        Database::open(now).unwrap(),
+        without_index(now).unwrap(),
+        Database::open(rewritten).unwrap(),
+    ];
+
+    let collections = Collections::new(&[games.clone(), games.clone()]);
+    for (target, found) in &occurrences(&games) {
+        let next = found.iter().find_map(|game| legal(game.next.as_ref()?.0));
+        let played = next.unwrap_or_else(|| target.legal_moves()[0]);
+        // No game goes on after it repeats a position.
+        let count = |counts: &dyn Fn(Option<ChessMove>) -> bool| {
+            let nexts = found.iter().map(|game| legal(game.next.as_ref()?.0));
+            nexts.filter(|next| counts(*next)).count()
+        };
+        let evidence = ReferenceCount {
+            reached: count(&|_| true),
+            continued: count(&|next| next.is_some()),
+            played: count(&|next| next == Some(played)),
+        };
+        for database in &databases {
+            assert_answers(database, target, found);
+            let line = [(target.clone(), played)];
+            assert_eq!(database.reference_counts(&line).unwrap(), [evidence]);
+        }
+
+        let query = PositionQuery {
+            target: target.clone(),
+            order: GameOrder {
+                column: GameColumn::Number,
+                descending: true,
+            },
+            ..PositionQuery::default()
+        };
+        let mut expected = collections.answer(&query, |_| true);
+        expected.rows.reverse();
+        expected.rows.truncate(100);
+        for sources in [&databases[..2], &databases[1..3], &databases[3..]] {
+            let found = Database::position_games(sources, &query, NonZeroUsize::MIN).unwrap();
+            assert_eq!(format!("{found:?}"), format!("{expected:?}"), "{target:?}");
+        }
+    }
+
+    let kings_moved = after("e4 e5 Ke2 Ke7").unwrap();
+    let placement = Condition::Placement(PlacementQuery {
+        pieces: *kings_moved.board(),
+        exact: true,
+        reversed: false,
+    });
+    let reached = &occurrences(&games)[&kings_moved];
+    let reached: Vec<_> = reached.iter().map(|game| game.row.number).collect();
+    let prepared = databases[3].preparation("Ada", &[]).unwrap();
+    for database in &mut databases {
+        for (number, game) in (1..).zip(&games) {
+            let number = NonZeroU64::new(number).unwrap();
+            assert_eq!(database.game(number).unwrap().as_ref(), Some(game));
+        }
+        assert_eq!(
+            listed(database, slice::from_ref(&placement)).unwrap(),
+            reached
+        );
+        assert_eq!(database.preparation("Ada", &[]).unwrap(), prepared);
     }
 }
 
@@ -1757,12 +1899,13 @@ fn annotated_games_are_found_with_and_without_an_index() {
 
 /// Asks among the games of some years, then among all and among the few again, with and without an
 /// index.
+/// Returns the fewest games that one of its searches had to find.
 fn assert_finds_among_few_and_all(
     path: &Path,
     games: &[Game],
     condition: &Condition,
     expected: &[bool],
-) -> Result<()> {
+) -> Result<usize> {
     let years = 1998..=2003;
     let is_known = |game: &Game| {
         let year = game.tag("Date").and_then(|date| date.get(..4));
@@ -1770,6 +1913,7 @@ fn assert_finds_among_few_and_all(
     };
     let of_these_years: Vec<_> = games.iter().map(is_known).collect();
     assert!((200..500).contains(&of_these_years.iter().filter(|known| **known).count()));
+    let mut fewest = usize::MAX;
     for mut database in [Database::open(path)?, without_index(path)?] {
         for few in [true, false, true] {
             let years = few.then(|| Condition::Years(years.clone()));
@@ -1777,10 +1921,11 @@ fn assert_finds_among_few_and_all(
             let matching = (1..).zip(expected).zip(&of_these_years);
             let matching = matching.filter(|((_, matches), known)| **matches && (!few || **known));
             let matching: Vec<_> = matching.map(|((number, _), _)| number).collect();
+            fewest = fewest.min(matching.len());
             assert_eq!(listed(&mut database, &conditions)?, matching);
         }
     }
-    Ok(())
+    Ok(fewest)
 }
 
 #[test]
@@ -1832,6 +1977,76 @@ fn games_with_a_material_are_found_with_and_without_an_index() {
         assert_finds_among_few_and_all(&path, &games, &material, &expected).unwrap();
     }
     assert!((50..1350).contains(&matches), "{matches}");
+}
+
+#[test]
+fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
+    let directory = Directory::new("bishops").unwrap();
+    let path = directory.0.join("games");
+    // Random games seldom come down to one bishop each. These do, or only nearly.
+    let certain = [
+        "4kb2/8/8/8/8/8/8/4KB2 w - - 0 1",
+        "2b1k3/8/8/8/8/8/8/4KB2 w - - 0 1",
+        "4kb2/8/8/8/8/8/8/2B1KB2 w - - 0 1",
+        "2b1k3/8/8/8/8/8/8/2B1KB2 w - - 0 1",
+        "4k3/8/8/8/8/8/8/4KB2 w - - 0 1",
+    ];
+    let certain = |date: Option<&str>| {
+        certain.map(|fen| {
+            let start = position(fen, CastlingRules::Standard).unwrap();
+            let tags = date.map(|date| tag("Date", date)).into_iter().collect();
+            let mut game = GameBuilder::new(tags, start);
+            game.play("Ke2".parse().unwrap()).unwrap();
+            game.finish(Outcome::Unknown)
+        })
+    };
+    // They come first, so that the index holds them, and again at the end, where it does not.
+    // Each time once from a year that the search for a few years takes and once without a date.
+    let mut games = Vec::new();
+    games.extend(certain(Some("1998.05.17")));
+    games.extend(certain(None));
+    games.extend(varied_games(700).unwrap());
+    games.extend(certain(Some("2003.11.02")));
+    games.extend(certain(None));
+    grow(&path, &games, 650).unwrap();
+    let any = || SideMaterial {
+        queens: 0..=9,
+        rooks: 0..=9,
+        bishops: 0..=9,
+        knights: 0..=9,
+        pawns: 0..=9,
+    };
+    // Like a1, a square is dark if its file and its rank are both even or both odd.
+    let is_dark = |square: Square| (square.file() + square.rank()).is_multiple_of(2);
+    for squares in [BishopSquares::Same, BishopSquares::Opposite] {
+        let expected = games.iter().map(|game| {
+            let start = game.start_position().clone();
+            let after = game.steps().map(|step| step.position_after());
+            std::iter::once(start).chain(after).any(|position| {
+                let bishops = |side| position.board().pieces(side, Piece::Bishop);
+                let [white, black] = [bishops(Color::White), bishops(Color::Black)];
+                let (Some(first), Some(second)) = (white.first(), black.first()) else {
+                    return false;
+                };
+                let differ = is_dark(first) != is_dark(second);
+                white.count() == 1
+                    && black.count() == 1
+                    && differ == (squares == BishopSquares::Opposite)
+            })
+        });
+        let expected: Vec<bool> = expected.collect();
+        let matches = expected.iter().filter(|matches| **matches).count();
+        assert!((6..100).contains(&matches), "{squares:?}: {matches}");
+        let material = Condition::Material(MaterialQuery {
+            white: any(),
+            black: any(),
+            bishops: Some(squares),
+            reversed: false,
+            positions: NonZeroUsize::MIN,
+        });
+        let fewest = assert_finds_among_few_and_all(&path, &games, &material, &expected).unwrap();
+        assert!(fewest >= 2, "{squares:?}: {fewest}");
+    }
 }
 
 #[test]

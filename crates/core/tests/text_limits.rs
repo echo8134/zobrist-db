@@ -384,7 +384,7 @@ fn a_byte_order_mark_begins_the_next_file_wherever_the_first_one_ends() {
 }
 
 #[test]
-fn what_is_written_is_read_again_unchanged() {
+fn only_tag_line_breaks_change_when_written() {
     let spaces = [
         " ", "\t", "\n", "\r", "\u{a0}", "\u{85}", "\u{2003}", "\u{3000}",
     ];
@@ -405,15 +405,16 @@ fn what_is_written_is_read_again_unchanged() {
                 let blank = |letter: Option<char>| letter.is_some_and(char::is_whitespace);
                 let trimmed = blank(text.chars().next()) || blank(text.chars().last());
                 for (tag, comment, is_refused) in [
-                    (text.as_str(), "", has_mark || text.contains('\n')),
+                    (text.as_str(), "", has_mark),
                     ("", text.as_str(), has_mark || trimmed),
                 ] {
-                    let game = game(tag, comment);
-                    let pgn = written(&game);
+                    let original = game(tag, comment);
+                    let pgn = written(&original);
                     assert_eq!(pgn.is_none(), is_refused, "{tag:?} {comment:?}");
                     if let Some(pgn) = pgn {
                         let again = read_single_game(pgn.as_bytes());
-                        assert_eq!(again.as_ref(), Some(&game), "{tag:?} {comment:?}");
+                        let expected = game(&tag.replace("\r\n", " ").replace('\n', " "), comment);
+                        assert_eq!(again, Some(expected), "{tag:?} {comment:?}");
                     }
                     refused.insert((tag.is_empty(), is_refused));
                 }

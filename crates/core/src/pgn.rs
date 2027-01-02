@@ -16,7 +16,7 @@ use std::str;
 
 use crate::game::{
     AnnotationSymbol, Game, GameBuilder, MAX_GAME_SIZE, MAX_VARIATION_DEPTH, MainLine, MoveError,
-    Outcome, Steps, Tag, VariationError,
+    Node, Outcome, Steps, Tag, VariationError,
 };
 
 use crate::comment::{LITERAL, movetext, without_marker};
@@ -70,8 +70,9 @@ pub fn read_export_record(source: &[u8], each: impl FnMut(Entry)) -> io::Result<
     read_entries(source, each, Input::Export, usize::MAX)
 }
 
-/// The most plies, counting every variation, that one saved analysis may hold.
-const MAX_ANALYSIS_PLIES: usize = 50_000;
+/// Every ply, including one in a variation, costs at least a node. Stop building even
+/// malformed analyses at that many moves without excluding a game that fits in memory.
+const MAX_ANALYSIS_PLIES: usize = MAX_GAME_SIZE / size_of::<Node>();
 
 /// Whether [`read_single_game`] accepts the source.
 #[must_use]
@@ -79,8 +80,7 @@ pub fn is_single_game(source: &[u8]) -> bool {
     read_single_game(source).is_some()
 }
 
-/// Reads one analysis. Refuses two games, a partial game, and a game with more than 50,000
-/// plies across its main line and variations, which it stops building at that point.
+/// Reads one analysis. Refuses two games, a partial game, or a game over [`MAX_GAME_SIZE`].
 #[must_use]
 pub fn read_single_game(source: &[u8]) -> Option<Game> {
     read_single_game_within(source, MAX_ANALYSIS_PLIES)
@@ -114,8 +114,9 @@ enum Input {
 }
 
 /// Writes a single game as UTF-8 PGN, including a final newline.
+/// A line break (LF or CRLF) in a stored tag value becomes one space.
 /// The caller separates consecutive games with a blank line. Returns an error if the tags
-/// cannot reproduce the starting position, or the reader cannot retain the tags or comments.
+/// cannot reproduce the starting position, or the reader cannot retain the whole game.
 pub fn write_game(game: &Game, output: impl Write) -> io::Result<()> {
     write_parts(game, output, &mut Unwritable::Refused)
 }
@@ -123,7 +124,7 @@ pub fn write_game(game: &Game, output: impl Write) -> io::Result<()> {
 /// Writes a single game like [`write_game`], but leaves out a tag or a comment that PGN cannot
 /// hold instead of refusing the game. White space that PGN cannot hold is only changed. Returns
 /// the reason why the first tag or comment was left out. Still returns an error if the tags cannot
-/// reproduce the starting position, because the moves would mean something else.
+/// reproduce the starting position or the game exceeds [`MAX_GAME_SIZE`].
 pub fn write_game_partly(game: &Game, output: impl Write) -> io::Result<Option<String>> {
     let mut unwritable = Unwritable::LeftOut(None);
     write_parts(game, output, &mut unwritable)?;
@@ -156,25 +157,34 @@ impl Unwritable {
 }
 
 fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable) -> io::Result<()> {
+    if game.size() > MAX_GAME_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            Reason::GameTooLong.to_string(),
+        ));
+    }
     let actual = game.start_position();
+    // Older readers could keep a line end after a backslash. Check the starting
+    // position against the tags that will actually be written, including the FEN.
+    let mut tags = Cow::Borrowed(game.tags());
+    for (index, tag) in game.tags().iter().enumerate() {
+        if tag.value.contains('\n') {
+            tags.to_mut()[index].value = tag.value.replace("\r\n", " ").replace('\n', " ");
+        }
+    }
     // A game whose FEN tag was refused is stored without moves and with the standard position.
-    // Earlier versions also refused the tags that `start_position` corrects now.
     let refused_fen = has_only_tags(game)
         && actual.written() == WrittenPosition::start()
-        && written_position(game.tags(), &[]).is_none();
+        && start_position(&tags).is_none();
     if !refused_fen {
-        check_start(game.tags(), actual)?;
+        check_start(&tags, actual)?;
     }
 
     let mut first = None;
     let mut written_fen = None;
     let mut fen_left_out = false;
-    for tag in game.tags() {
-        let value = match unwritable {
-            Unwritable::LeftOut(_) => Cow::Owned(tag.value.replace('\n', " ")),
-            Unwritable::Refused => Cow::Borrowed(tag.value.as_str()),
-        };
-        let value = written_tag_value(first, &tag.name, &value);
+    for tag in tags.iter() {
+        let value = written_tag_value(first, &tag.name, &tag.value);
         let is_fen = tag.name == "FEN";
         let Some(value) = unwritable.check(value)? else {
             fen_left_out |= is_fen;
@@ -208,6 +218,15 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
 /// Whether the game has neither a move nor a comment.
 pub(super) fn has_only_tags(game: &Game) -> bool {
     matches!(game.main_line(), MainLine::Empty { comments } if comments.is_empty())
+}
+
+/// Where a game with only tags and the standard position starts if [`start_position`] corrects its
+/// `FEN` tag. Earlier versions refused such a tag and stored the game like that.
+pub(super) fn corrected_start(game: &Game) -> Option<ChessPosition> {
+    let was_refused = has_only_tags(game)
+        && game.start_position().written() == WrittenPosition::start()
+        && written_position(game.tags(), &[]).is_none();
+    was_refused.then(|| start_position(game.tags()))?
 }
 
 /// Lets the `FEN` tag name the start of a game that has more than tags, and returns what it said
@@ -265,12 +284,6 @@ pub(super) fn escaped_tag_value(name: &str, value: &str) -> io::Result<String> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "PGN tag cannot be read back unchanged",
-        ));
-    }
-    if value.contains('\n') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("PGN tag {name} contains a line break"),
         ));
     }
     if written_tag_length(name, value) > SUPPORTED_TAG_LINE_LENGTH {
@@ -687,6 +700,16 @@ impl<F: FnMut(Entry)> Collector<F> {
         }
     }
 
+    // An export is one record, so report the skipped bytes with the game. Its range
+    // must still start at the same byte as when the record is appended to a file.
+    fn leading_fragment(&mut self, input: Input, text: Skipped<'_>) {
+        if matches!(input, Input::File) {
+            self.stray_text(text.range, false);
+        } else {
+            self.skip_text(&text);
+        }
+    }
+
     fn stray_text(&mut self, range: Range<u64>, escaped: bool) {
         (self.each)(Entry::StrayText {
             after_game: self.games,
@@ -729,12 +752,22 @@ impl<F: FnMut(Entry)> Collector<F> {
         if self.unfrozen_builder().is_none() {
             return;
         }
-        if self.comment.len() + bytes.len() > MAX_COMMENT_LENGTH + LITERAL.len() {
+        let mut rest = bytes;
+        // Like `unix_line_ends`, but here, so that a comment with Windows line ends can be as long
+        // as one without them.
+        while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+            self.comment.extend_from_slice(&rest[..end]);
+            while self.comment.ends_with(b"\r") {
+                self.comment.pop();
+            }
+            self.comment.push(b'\n');
+            rest = &rest[end + 1..];
+        }
+        self.comment.extend_from_slice(rest);
+        if self.comment.len() > MAX_COMMENT_LENGTH + LITERAL.len() {
             self.comment.clear();
             self.end_line(Reason::CommentTooLong);
-            return;
         }
-        self.comment.extend_from_slice(bytes);
     }
 
     fn check_end(&self, input: Input) -> io::Result<()> {
