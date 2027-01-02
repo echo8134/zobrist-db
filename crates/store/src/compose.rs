@@ -1202,6 +1202,7 @@ fn in_the_way(lock: &Path) -> io::Error {
         // So has Windows if it denies the look and the folder lists its files. Otherwise the look would
         // have found the name there.
         Err(error) if is_denied_by_windows(&error) && lists_its_files(lock) => {
+            eprintln!("LOOK in the way: the look is denied");
             return io::ErrorKind::WouldBlock.into();
         }
         Ok(true) => {
@@ -1239,7 +1240,9 @@ fn create_lock(new: &fs::OpenOptions, lock: &Path) -> io::Result<File> {
     // Other saves create and delete the lock all the time. Only a name that none of them uses tells
     // for certain whether this user may create files here.
     let own = lock.with_extension(format!("zobrist-{:x}", getrandom::u64()?));
-    new.open(own).and(Err(io::ErrorKind::WouldBlock.into()))
+    let own = new.open(own);
+    eprintln!("LOOK create denied, a file of its own: {:?}", own.as_ref().map(|_| ()).map_err(|error| error.raw_os_error()));
+    own.and(Err(io::ErrorKind::WouldBlock.into()))
 }
 
 /// Opens the file of a lock that is there already.
@@ -1257,7 +1260,11 @@ fn take_over_lock(
         }
     });
     let opened = match opened {
-        Err(error) if is_denied_by_windows(&error) => create_lock(new, lock),
+        Err(error) if is_denied_by_windows(&error) => {
+            let again = create_lock(new, lock);
+            eprintln!("LOOK take over denied, creating it again: {:?}", again.as_ref().map(|_| ()).map_err(|error| error.kind()));
+            again
+        }
         opened => opened,
     };
     opened.map_err(|error| {
