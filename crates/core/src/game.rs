@@ -669,6 +669,17 @@ impl GameBuilder {
         }
     }
 
+    /// Closes the innermost open variation, of which the rest could not be read. Without a move, its
+    /// comments belong to no move of the game and are not kept either.
+    pub(crate) fn end_broken_variation(&mut self) {
+        if let Some(variation) = self.variations.last_mut()
+            && variation.moves.is_none()
+        {
+            variation.waiting_comments.clear();
+        }
+        self.end_variation();
+    }
+
     /// Closes every open variation and returns the game with this result. The `FEN` tag of a game
     /// with a move or a comment names its start position then, even if it said something else.
     #[must_use]

@@ -899,6 +899,13 @@ fn reports_words_that_do_not_look_like_a_move() {
 }
 
 #[test]
+fn quotes_a_word_of_another_encoding_up_to_its_last_letter() {
+    let entries = read(b"1. e4 caf\xe9 e5 ; } caf\xe9\n *\n").unwrap();
+    assert!(matches!(&entries[0], Entry::Game { left_out, .. }
+        if left_out.to_string() == r#"skipped text "café", skipped text "; } café""#));
+}
+
+#[test]
 fn tells_which_games_hold_text_that_the_reader_skipped() {
     let cases: [(&[u8], &[bool]); 14] = [
         (b"1. e4 White is better e5 *\n\n1. d4 *\n", &[true, false]),
@@ -1110,6 +1117,28 @@ fn an_illegal_move_in_a_variation_costs_only_the_rest_of_that_variation() {
             "1. e4 e5 (1... c5 2. Ke5 (2. Nf3 {open) 2. Nf3} ) 2. Nc3) 2. d4 *",
             "1. e4 e5 (1... c5) 2. d4 *\n",
             "illegal move \"Ke5\" at White's move 2",
+        ),
+        // The comments of a line without a legal move belong to no other move.
+        (
+            "1. e4 e5 ({Only here} 1... {Before the move} Ng1 {after}) (1... c5 {Sibling}) \
+             2. Nf3 {Main} *",
+            "1. e4 e5 (1... c5 {Sibling}) 2. Nf3 {Main} *\n",
+            "illegal move \"Ng1\" at Black's move 1",
+        ),
+        (
+            "1. e4 e5 (1... c5 {Kept} ({Nested} 1... Ng1) 2. Nf3) 2. Nc3 *",
+            "1. e4 e5 (1... c5 {Kept} 2. Nf3) 2. Nc3 *\n",
+            "illegal move \"Ng1\" at Black's move 1",
+        ),
+        (
+            "1. e4 e5 (1... c5) ({Behind a sibling} Cf3) 2. Nf3 *",
+            "1. e4 e5 (1... c5) 2. Nf3 *\n",
+            "cannot read move \"Cf3\" at Black's move 1",
+        ),
+        (
+            "1. e4 e5 {Main} ({Never closed} 1... Ng1 2. Nf3 *",
+            "1. e4 e5 {Main} *\n",
+            "illegal move \"Ng1\" at Black's move 1",
         ),
     ] {
         let entries = read(source.as_bytes()).unwrap();
@@ -1807,6 +1836,15 @@ fn keeps_a_backslash_that_escapes_nothing() {
     let entries = read(br#"[Site "C:\games\new"] *"#).unwrap();
     let (game, _) = split(&entries[0]).unwrap();
     assert_eq!(game.tags(), [tag("Site", r"C:\games\new")]);
+}
+
+#[test]
+fn a_tag_ends_with_its_line_also_behind_a_backslash() {
+    for end in ["\n", "\u{feff}"] {
+        let source = format!("[White \"A\\{end}[Black \"B\"]\n\n1. e4 *\n");
+        let written = "[White \"A\\\\\"]\n[Black \"B\"]\n\n1. e4 *\n";
+        assert_written(source.as_bytes(), written).unwrap();
+    }
 }
 
 #[test]

@@ -25,7 +25,7 @@ use crate::rules::{
 
 mod scanner;
 
-use scanner::{Skipped, read_entries};
+use scanner::{QUOTED_BYTES, Skipped, read_entries};
 
 const MARKED_TAG_LINE: &str = "\u{feff}[";
 /// Applies to a tag line in a file and to its written form, which takes up to twice the bytes.
@@ -749,10 +749,13 @@ impl<F: FnMut(Entry)> Collector<F> {
 
     fn finish(&mut self, end: Option<u64>) {
         let range = self.start.take().zip(end).map(|(start, end)| start..end);
-        let builder = match mem::take(&mut self.phase) {
+        let mut builder = match mem::take(&mut self.phase) {
             Phase::Moves(builder) => *builder,
             Phase::Tags(tags, _) => self.start_moves(tags),
         };
+        if self.reading == Reading::EndOfVariation {
+            builder.end_broken_variation();
+        }
         let holds_more_than_words = mem::take(&mut self.holds_more_than_words);
         let marker = self.result.take();
         let half_point = self.half_point.take();
@@ -923,7 +926,11 @@ impl<F: FnMut(Entry)> Collector<F> {
         if let Phase::Moves(builder) = &mut self.phase
             && self.reading != Reading::EndOfGame
         {
-            builder.end_variation();
+            if self.reading == Reading::EndOfVariation {
+                builder.end_broken_variation();
+            } else {
+                builder.end_variation();
+            }
             self.reading = Reading::Moves;
         }
     }
@@ -992,7 +999,7 @@ fn as_meant(written: WrittenMove, position: &ChessPosition) -> WrittenMove {
 fn quoted(bytes: &[u8]) -> String {
     let text = match str::from_utf8(bytes) {
         // The scanner can cut a letter in two.
-        Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => {
+        Err(error) if error.error_len().is_none() && bytes.len() == QUOTED_BYTES => {
             String::from_utf8_lossy(&bytes[..error.valid_up_to()]).into_owned()
         }
         _ => decode_utf8_or_latin1(bytes),

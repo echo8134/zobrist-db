@@ -1,0 +1,34 @@
+name: Bug
+description: The library does something wrong. The fix starts with a failing test.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+      description: Say whether a game can be lost or changed, an answer is wrong, a file does not open, or something is slow.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The exact commands or the test, the input (attach or inline a PGN, or say how to build the file), and the output seen. Only public games.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system and the commit or version of the library.
+  - type: textarea
+    id: failing-test
+    attributes:
+      label: Failing test
+      description: Crate and name of the regression test. The fixing PR fills this in before the fix.

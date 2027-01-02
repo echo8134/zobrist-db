@@ -115,21 +115,22 @@ limits. The weekly run uses this option.
 ## Prove the checker catches faults
 
 GitHub compares each PR that touches the crates, this tool or its workflow
-with its base on main. Changes to the checker or workflow also run the
-planted faults against the PR base. The weekly run uses main. A manual run
-takes two commits and plants faults in the supplied baseline.
+with its base on main. Changes to the checker or workflow also plant the
+faults in the last commit of the PR, because the checker describes that
+library and not an earlier one. The weekly run uses main. A manual run
+takes two commits and plants the faults in the first one.
 
 To repeat the proof locally, choose an empty results directory and run
-the following after fetching the inputs for the base.
+the following after fetching the inputs for your commit.
 
 ```sh
 cd tools/second-checker
 for group in {1..15}
 do
-    python3 -B mutations.py --control "$base" --group "$group" \
+    python3 -B mutations.py --control "$commit" --group "$group" \
         --data "$data" --out "$results" || exit 1
 done
-python3 -B mutations.py --control "$base" --complete --out "$results"
+python3 -B mutations.py --control "$commit" --complete --out "$results"
 ```
 
 Each group runs its checks on the unmodified source first. It then builds
@@ -142,5 +143,5 @@ of the sweep that exercises its boundary.
 
 When the library changes, update any obsolete source fragments in
 `faults.py` to cause the same mistake in the new code. Keep the fault
-number and rerun its group on the new base. The checker never falls back
+number and rerun its group on the new code. The checker never falls back
 to an older library when an edit stops working.

@@ -15,7 +15,7 @@ use crate::codec::{self, Decoder, Location};
 use crate::conditions::GameTest;
 use crate::index_file::{self, Card, Covered, Games, IndexPiece, List, PositionIndex};
 use crate::list_tables::{BLACK, DATE, EVENT, PageSearch, Selection, WHITE};
-use crate::shared_games::SharedGames;
+use crate::shared_games::{SharedGame, SharedGames};
 use crate::{Condition, Database, OpenError, PgnGameRow, pgn_year};
 
 pub(super) const PAGE_SIZE: usize = 100;
@@ -598,23 +598,25 @@ impl Database {
     ) -> Result<PositionComparison, OpenError> {
         let shared = SharedGames::of(sources)?;
         let shared = shared.with_position(sources, target, san)?;
-        // The copies of each game in each collection where its year counts.
+        // Copies can have different years, because only UTCDate may tell them. So each one is
+        // checked before the first copy in a collection is joined with the first in another.
         let shared: Vec<Vec<_>> = shared
             .into_iter()
             .map(|copies| {
-                let copies = copies.chunk_by(|a, b| a.source == b.source);
+                let copies = copies.iter().copied();
                 copies
-                    .filter(|copies| copies[0].in_years(years[copies[0].source]))
+                    .filter(|game| game.in_years(years[game.source]))
                     .collect()
             })
             .collect();
+        let same_source = |a: &SharedGame, b: &SharedGame| a.source == b.source;
         let mut hidden = vec![Vec::new(); sources.len()];
         if source.is_none() {
             for copies in &shared {
                 // A collection can hold a game more than once. Its second copy matches only
                 // the second copy in another collection.
                 let mut shown = 0;
-                for copies in copies {
+                for copies in copies.chunk_by(same_source) {
                     let repeated = copies.iter().take(shown);
                     hidden[copies[0].source].extend(repeated.map(|game| game.number));
                     shown = shown.max(copies.len());
@@ -655,13 +657,13 @@ impl Database {
             }
         }
         for copies in &shared {
-            for shown in copies {
+            for shown in copies.chunk_by(same_source) {
                 for (place, game) in shown.iter().enumerate() {
                     let Some(&row) = on_page.get(&(game.source, game.number)) else {
                         continue;
                     };
                     let others = copies
-                        .iter()
+                        .chunk_by(same_source)
                         .filter(|copies| copies[0].source != game.source)
                         .filter_map(|copies| copies.get(place));
                     rows[row]
