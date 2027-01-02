@@ -683,9 +683,41 @@ fn damage_first_block(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
 #[test]
 fn a_save_after_damage_cannot_leave_an_unreachable_game() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("save-after-damage")?;
+    // At 127 games the append itself has to build the first index.
+    for count in [60, 126, 127] {
+        let path = directory.0.join(count.to_string());
+        store_annotated(&path, count)?;
+        let damaged = damage_first_block(&path)?;
+        let refused = append_database_game(&path, &small_game(2)?).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("damaged"));
+        assert!(fs::read(&path)? == damaged);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_save_after_damage_in_the_unindexed_tail_is_refused() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("damage-past-index")?;
     let path = directory.0.join("games");
-    store_annotated(&path, 60)?;
-    let damaged = damage_first_block(&path)?;
+    let indexed = 10_000;
+    store_annotated(&path, indexed)?;
+    let start = usize::try_from(fs::metadata(&path)?.len())?;
+    let tail = Database::open(&path)?.game(one_based(0))?.unwrap();
+    append_database_game(&path, &tail)?;
+
+    // Only the first block after the indexed games is damaged.
+    let mut damaged = fs::read(&path)?;
+    damaged[start + 12] ^= 1;
+    fs::write(&path, &damaged)?;
+    let mut reader = Database::open(&path)?;
+    reader.verify_index()?;
+    assert_eq!(reader.game(one_based(indexed - 1))?, Some(small_game(1)?));
+    assert!(matches!(
+        reader.game(one_based(indexed)),
+        Err(OpenError::Damaged)
+    ));
+    drop(reader);
     let refused = append_database_game(&path, &small_game(2)?).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     assert!(refused.to_string().contains("damaged"));
