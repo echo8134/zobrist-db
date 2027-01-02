@@ -665,7 +665,7 @@ impl StagingDirectory {
     /// Lets other programs remove the folder from now on only if it holds no other file than these
     /// once this program has stopped. They look for the lock by its name. Without support for locks
     /// there is none, and they leave the folder alone.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep_others(&self, own: [&fs::Metadata; 2]) -> io::Result<()> {
         use std::io::Write as _;
         let lock = self.2.lock().unwrap_or_else(PoisonError::into_inner);
@@ -677,13 +677,13 @@ impl StagingDirectory {
     }
 
     /// Lets other programs remove the folder once this one has stopped.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep_nothing(&self) {
         fs::rename(self.0.join(KEPT_LOCK), self.0.join(LOCK)).ok();
     }
 
     /// Leaves the folder in its place for good.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep(&self) {
         self.1.call_once(|| {
             if let Some(lock) = &*self.2.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -693,7 +693,7 @@ impl StagingDirectory {
     }
 
     /// A line that tells a version of a file from all others in its folder, also after a rename.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn version(file: &fs::Metadata) -> String {
         use std::os::unix::fs::MetadataExt as _;
         let [number, length] = [file.ino(), file.len()];
@@ -701,7 +701,7 @@ impl StagingDirectory {
     }
 
     /// Whether the folder holds only files that its program named with [`Self::keep_others`].
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn holds_only_its_own(path: &Path) -> bool {
         let Ok(own) = fs::read_to_string(path.join(KEPT_LOCK)) else {
             return false;
@@ -717,7 +717,7 @@ impl StagingDirectory {
     }
 
     /// Only the exchange of two files needs such folders.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "linux"))]
     fn holds_only_its_own(_path: &Path) -> bool {
         false
     }
