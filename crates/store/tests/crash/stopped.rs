@@ -248,6 +248,11 @@ pub fn save_with_the_same_key(name: &str) -> Result<Counts> {
             let stopped = Stopped::after_any(&log, &stops, &command)?;
             let stopped = stopped.ok_or_else(|| format!("no stop after {}", call.text))?;
             let what = format!("stopped after {}, ends there: {ends}", call.text);
+            let names = fs::read_dir(data.join("pgn-history"))?;
+            let names = names.map(|entry| Ok(entry?.file_name()));
+            let names: Vec<_> = names.collect::<Result<_>>()?;
+            let is_folder = |name: &&OsString| !name.as_encoded_bytes().starts_with(b".");
+            let both = names.iter().filter(is_folder).count() == 2;
             if ends {
                 drop(stopped);
                 check_one_folder(&data, &other, 1, &what)?;
@@ -255,11 +260,6 @@ pub fn save_with_the_same_key(name: &str) -> Result<Counts> {
                     return Err(fault(format!("{what}: the other file gets a warning")));
                 }
             } else {
-                let names = fs::read_dir(data.join("pgn-history"))?;
-                let names = names.map(|entry| Ok(entry?.file_name()));
-                let names: Vec<_> = names.collect::<Result<_>>()?;
-                let is_folder = |name: &&OsString| !name.as_encoded_bytes().starts_with(b".");
-                let both = names.iter().filter(is_folder).count() == 2;
                 thread::scope(|scope| -> Result<()> {
                     let save = scope.spawn(|| {
                         save_with_history(&data, &other, &new).map_err(|error| error.to_string())
@@ -290,6 +290,10 @@ pub fn save_with_the_same_key(name: &str) -> Result<Counts> {
             }
             check_one_folder(&data, &root.join(SAME_KEY[0]), 1, &what)?;
             check_one_folder(&data, &other, 2, &what)?;
+            // Another program that looked for a free place before would otherwise take a second one.
+            if !both {
+                return Err(fault(format!("{what}: a folder has given up its place")));
+            }
             *counts.entry("stops").or_default() += 1;
         }
     }
