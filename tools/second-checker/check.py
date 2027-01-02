@@ -188,9 +188,16 @@ def records(path):
             yield bytes(game).strip() + b"\n\n"
 
 
+# A full disk, no memory, too many open files or a broken drive says nothing about the library.
+COMPUTER = re.compile(rb"\b(?:os error |code: )(?:5|12|23|24|28|30|122)\b|"
+                      rb"No space left|StorageFull|QuotaExceeded|OutOfMemory")
+
+
 def invoke(cmd, **kwargs):
     result = sp.run(cmd, stderr=sp.PIPE, **kwargs)
     if result.returncode == 101 and b"panicked at" in result.stderr:
+        if COMPUTER.search(result.stderr):
+            raise RuntimeError(f"the computer failed: {cmd}: {result.stderr.decode()[-500:]}")
         raise Difference(f"{Path(cmd[0]).name} {cmd[1]}: {result.stderr.decode()[:1100]}")
     if result.returncode:
         raise RuntimeError(f"{cmd}: {result.returncode} {result.stderr.decode()[:500]}")
