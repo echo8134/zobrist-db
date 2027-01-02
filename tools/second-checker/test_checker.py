@@ -2,10 +2,11 @@
 import json
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 
-from check import Difference, header_copies
+from check import Difference, header_copies, invoke
 from mutations import GROUPS, complete, group_numbers, report
 
 
@@ -33,6 +34,25 @@ class MatrixTest(unittest.TestCase):
                     file.write_text(json.dumps(record | change))
                     with self.assertRaises(RuntimeError):
                         complete(out, "current", "base")
+
+
+class InvokeTest(unittest.TestCase):
+    def test_only_a_panic_about_the_library_is_a_difference(self):
+        def panic(message):
+            said = f"thread 'main' panicked at probe.rs:1:1:\n{message}"
+            return [sys.executable, "-c", f"import sys; sys.stderr.write({said!r}); sys.exit(101)"]
+
+        for message in ("assertion failed: left == right", "byte 28 is wrong",
+                        'Os { code: 11, kind: WouldBlock, message: "Resource temporarily unavailable" }'):
+            with self.subTest(message=message), self.assertRaisesRegex(Difference, "panicked at"):
+                invoke(panic(message))
+        for message in ('Os { code: 28, kind: StorageFull, message: "No space left on device" }',
+                        "could not save: No space left on device (os error 28)",
+                        'Os { code: 24, kind: Uncategorized, message: "Too many open files" }',
+                        'Custom { kind: OutOfMemory, error: "no memory" }',
+                        "x" * 2000 + " Input/output error (os error 5)"):
+            with self.subTest(message=message[-60:]), self.assertRaisesRegex(RuntimeError, "computer"):
+                invoke(panic(message))
 
 
 class LayoutTest(unittest.TestCase):
