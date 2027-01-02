@@ -168,6 +168,7 @@ impl PgnBatch {
     /// Appends the batch after the current destination bytes in one publication.
     /// Returns the added count and any warning from recording history. An empty batch
     /// leaves both the destination and its history untouched.
+    /// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
     pub fn append_to(
         mut self,
         target: &Path,
@@ -214,6 +215,7 @@ impl PgnBatch {
 /// either function discards the staged file and leaves the target as it was.
 /// Refuses an append when the end of the target takes in the added games.
 /// Returns the number of games added and any warning about capturing the previous state.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn add_pgn_games<E: From<io::Error>>(
     target: &Path,
     history: Option<PgnHistory<'_>>,
@@ -271,6 +273,7 @@ pub fn add_pgn_games<E: From<io::Error>>(
 /// Refuses, and leaves the target as it was, when the staged file does not read back with the
 /// game as its last game. A comment or a tag line that is still open at the end of the target
 /// would take the new game in.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn add_pgn_game(
     target: &Path,
     game: &Game,
@@ -343,6 +346,7 @@ fn stage_with_added<E: From<io::Error>>(
 /// Refuses, and leaves the target as it was, when the file has no game with that number, when
 /// the reader gives that game no range, and when the staged file does not read back with the
 /// same number of games and the new game in that place.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn replace_pgn_game(
     target: &Path,
     number: NonZeroU64,
@@ -914,8 +918,8 @@ impl Staged {
         })
     }
 
-    /// Refuses when the destination is no longer the file that this version was made from, so a
-    /// change that another program made in the meantime stays. Returns as [`Self::publish_if`].
+    /// Refuses when the destination is no longer the file that this version was made from. So what
+    /// another program changed before the last check stays. Returns as [`Self::publish_if`].
     pub(super) fn publish(mut self) -> io::Result<Option<io::Error>> {
         let replaces = self.replaces.take();
         let check = |destination: &Path, file: Option<&mut File>| {
@@ -927,9 +931,13 @@ impl Staged {
     }
 
     /// The check reads the file at the destination, if there is one, and returns whether it may be
-    /// replaced. What another program saves there after that stays as well, or only what this library
-    /// saves where files cannot be exchanged. Returns why flushing the folder failed, if it did. The
-    /// file is there then, but a power cut could still undo that.
+    /// replaced. Another save with this library is refused after that until this one ends. What a
+    /// program without it saves there then stays only where files can be exchanged, and is
+    /// overwritten elsewhere. If there was no file at first, one that somebody else has made by then
+    /// stays, except on a drive that has neither hard links nor a rename that keeps it.
+    ///
+    /// Returns why flushing the folder failed, if it did. The file is there then, but a power cut
+    /// could still undo that.
     pub(super) fn publish_if(
         self,
         check: impl FnOnce(&Path, Option<&mut File>) -> io::Result<bool>,

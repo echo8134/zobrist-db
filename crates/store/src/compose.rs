@@ -55,6 +55,7 @@ pub struct StoredGame {
 
 /// Append one game to an existing collection and report publication and durability.
 /// Open databases remain snapshots. Reopen the path to see the new game and indexes.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn append_database_game(path: &Path, game: &Game) -> io::Result<StoredGame> {
     append_game(path, None, game)
 }
@@ -90,6 +91,7 @@ fn append_game(path: &Path, expected: Option<DatabaseId>, game: &Game) -> io::Re
 /// `held` there. Otherwise it refuses with [`PgnWriteConflict::OtherDatabase`] or
 /// [`PgnWriteConflict::GameChanged`]. All other games keep their numbers. Open databases remain
 /// snapshots, as after an append.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn replace_database_game(
     path: &Path,
     database: DatabaseId,
@@ -612,6 +614,7 @@ const TAGS_BETWEEN_CHECKS: u64 = 1024;
 /// Adds games of other collections or files to an existing collection in one write, behind the
 /// games that it has. A game is skipped if the collection already holds it with the same tags,
 /// moves and comments. Without a new game the collection stays as it is.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Result<AddedGames> {
     let mut addition = Addition::to(&std::path::absolute(target)?, None, task)?;
     let mut added = Vec::new();
@@ -698,6 +701,7 @@ impl PgnBatch {
     /// The target must hold the `expected` database, in whatever file, or be absent for a new one.
     /// The owner records the complete collection before its file shows the new games. Without
     /// a new game it records nothing and the collection stays as it is.
+    /// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
     pub fn add_new_to_database(
         mut self,
         target: &Path,
@@ -870,7 +874,8 @@ fn publish_replacement(
 
 /// Puts the prepared file in the place of the original one. What another program has saved there
 /// since the last check goes back to its place, and then this returns `false`. Where two files
-/// cannot be exchanged, it does nothing and returns `None`.
+/// cannot be exchanged, it does nothing and returns `None`. A rename has to follow, and that
+/// overwrites what a program without this library has saved there since the last check.
 #[cfg(target_os = "linux")]
 pub(super) fn take_place(
     staging: &StagingDirectory,
@@ -947,8 +952,9 @@ fn take_place_by(
     })
 }
 
-/// macOS can exchange two files too. But if anything opens the file at that moment, its name can go
-/// on opening the earlier one, and it can seem to be missing. A rename does neither.
+/// Leaves it to the rename. macOS can exchange two files too. But if anything opens the file at that
+/// moment, its name can go on opening the earlier one, and it can seem to be missing. A rename does
+/// neither.
 #[cfg(not(target_os = "linux"))]
 pub(super) fn take_place(
     _staging: &StagingDirectory,
