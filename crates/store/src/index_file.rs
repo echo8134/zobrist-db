@@ -1399,7 +1399,7 @@ impl IndexPiece {
                 return Ok(Games::Common(list));
             }
             Games::Common(list) if missing.is_empty() => return Ok(Games::Common(list)),
-            found => self.numbers(found)?,
+            found @ (Games::Common(_) | Games::Candidates(_)) => self.numbers(found)?,
         };
         games.extend(missing);
         games.sort_unstable();
