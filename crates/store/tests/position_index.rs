@@ -12,14 +12,14 @@ use std::{array, env, fs, io, process, slice, thread};
 
 use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Move, Outcome, Tag};
 use zobrist_core::rules::{
-    Board, CastlingRules, ChessMove, ChessPosition, Color, Coordinates, Piece, WrittenMove,
+    Board, CastlingRules, ChessMove, ChessPosition, Color, Coordinates, Piece, Square, WrittenMove,
     WrittenPosition,
 };
 use zobrist_store::{
-    AnnotationKind, AnnotationQuery, Condition, Database, DatabaseMove, DatabaseWriter, GameColumn,
-    GameQuery, MaterialQuery, Name, NameColumn, NameKind, NameQuery, NameRow, OpenError,
-    PgnGameRow, PlacementQuery, PositionComparison, PositionQuery, RatedPlayers, ReferenceCount,
-    SideMaterial, append_database_game, replace_database_game,
+    AnnotationKind, AnnotationQuery, BishopSquares, Condition, Database, DatabaseMove,
+    DatabaseWriter, GameColumn, GameQuery, MaterialQuery, Name, NameColumn, NameKind, NameQuery,
+    NameRow, OpenError, PgnGameRow, PlacementQuery, PositionComparison, PositionQuery,
+    RatedPlayers, ReferenceCount, SideMaterial, append_database_game, replace_database_game,
 };
 
 #[path = "shared/indexes.rs"]
@@ -1832,6 +1832,68 @@ fn games_with_a_material_are_found_with_and_without_an_index() {
         assert_finds_among_few_and_all(&path, &games, &material, &expected).unwrap();
     }
     assert!((50..1350).contains(&matches), "{matches}");
+}
+
+#[test]
+fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
+    let directory = Directory::new("bishops").unwrap();
+    let path = directory.0.join("games");
+    // Random games seldom come down to one bishop each. These do, or only nearly.
+    let certain = [
+        "4kb2/8/8/8/8/8/8/4KB2 w - - 0 1",
+        "2b1k3/8/8/8/8/8/8/4KB2 w - - 0 1",
+        "4kb2/8/8/8/8/8/8/2B1KB2 w - - 0 1",
+        "2b1k3/8/8/8/8/8/8/2B1KB2 w - - 0 1",
+        "4k3/8/8/8/8/8/8/4KB2 w - - 0 1",
+    ];
+    let certain = certain.map(|fen| {
+        let start = position(fen, CastlingRules::Standard).unwrap();
+        let mut game = GameBuilder::new(Vec::new(), start);
+        game.play("Ke2".parse().unwrap()).unwrap();
+        game.finish(Outcome::Unknown)
+    });
+    // They come first, so that the index holds them, and again at the end, where it does not.
+    let mut games = certain.to_vec();
+    games.extend(varied_games(700).unwrap());
+    games.extend(certain);
+    grow(&path, &games, 650).unwrap();
+    let any = || SideMaterial {
+        queens: 0..=9,
+        rooks: 0..=9,
+        bishops: 0..=9,
+        knights: 0..=9,
+        pawns: 0..=9,
+    };
+    // Like a1, a square is dark if its file and its rank are both even or both odd.
+    let is_dark = |square: Square| (square.file() + square.rank()).is_multiple_of(2);
+    for squares in [BishopSquares::Same, BishopSquares::Opposite] {
+        let expected = games.iter().map(|game| {
+            let start = game.start_position().clone();
+            let after = game.steps().map(|step| step.position_after());
+            std::iter::once(start).chain(after).any(|position| {
+                let bishops = |side| position.board().pieces(side, Piece::Bishop);
+                let [white, black] = [bishops(Color::White), bishops(Color::Black)];
+                let (Some(first), Some(second)) = (white.first(), black.first()) else {
+                    return false;
+                };
+                let differ = is_dark(first) != is_dark(second);
+                white.count() == 1
+                    && black.count() == 1
+                    && differ == (squares == BishopSquares::Opposite)
+            })
+        });
+        let expected: Vec<bool> = expected.collect();
+        let matches = expected.iter().filter(|matches| **matches).count();
+        assert!((4..100).contains(&matches), "{squares:?}: {matches}");
+        let material = Condition::Material(MaterialQuery {
+            white: any(),
+            black: any(),
+            bishops: Some(squares),
+            reversed: false,
+            positions: NonZeroUsize::MIN,
+        });
+        assert_finds_among_few_and_all(&path, &games, &material, &expected).unwrap();
+    }
 }
 
 #[test]
