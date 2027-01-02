@@ -474,7 +474,25 @@ fn a_stored_game_with_a_refused_start_position_can_be_exported_edited_and_saved(
     let path = directory.0.join("games");
     fs::write(&path, include_bytes!("fixtures/refused-fen.zobrist"))?;
     let games = read(&path)?;
-    let start = WrittenPosition::start();
+    let play = |editor: &mut GameEditor| {
+        let [from, to] = ["e2", "e4"].map(|square| square.parse().unwrap());
+        editor.play(from, to, None).unwrap();
+    };
+    for game in &games {
+        let mut editor = GameEditor::new(game.clone());
+        editor.set_move_symbol(Some(MoveSymbol::Good)).unwrap_err();
+        assert_eq!((editor.game(), editor.can_undo()), (game, false));
+        editor.set_comment("good").unwrap();
+        editor.undo();
+        play(&mut editor);
+        // A move that is there already leaves the comment to be redone.
+        let is_known = game.steps().next().is_some();
+        assert_eq!(
+            (editor.can_undo(), editor.can_redo()),
+            (!is_known, is_known)
+        );
+    }
+
     let target = directory.0.join("games.pgn");
     let report = export_pgn(
         &mut Database::open(&path)?,
@@ -482,6 +500,7 @@ fn a_stored_game_with_a_refused_start_position_can_be_exported_edited_and_saved(
         &PendingWrite::default(),
     )?;
     assert_eq!((report.games, report.problems), (3, 0));
+    let start = WrittenPosition::start();
     assert_eq!(
         fs::read_to_string(&target)?,
         format!(
@@ -490,12 +509,10 @@ fn a_stored_game_with_a_refused_start_position_can_be_exported_edited_and_saved(
              [White \"Ada\"]\n[FEN \"nowhere\"]\n\n*\n"
         )
     );
+
     for (place, game) in games.iter().enumerate() {
         let mut editor = GameEditor::new(game.clone());
-        editor.set_move_symbol(Some(MoveSymbol::Good)).unwrap_err();
-        assert_eq!((editor.game(), editor.can_undo()), (game, false));
-        editor.play("e2".parse()?, "e4".parse()?, None).unwrap();
-        assert_eq!(editor.can_undo(), game.steps().next().is_none());
+        play(&mut editor);
         editor.set_comment("good").unwrap();
         replace_database_game(&path, id(&path)?, one_based(place), editor.game(), game)?;
         assert_eq!(read(&path)?[place], *editor.game());
