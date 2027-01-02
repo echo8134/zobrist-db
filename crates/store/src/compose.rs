@@ -902,7 +902,7 @@ fn take_place_by(
     let new = Locked(File::options().read(true).write(true).open(prepared)?);
     new.try_lock().ok();
     let prepared_as = new.metadata()?;
-    let mut placed = identity(&prepared_as);
+    let mut placed = version(&prepared_as);
     // From here on the folder can hold the only copy of what another program saved.
     staging.keep_others([&prepared_as, original])?;
     match exchange() {
@@ -923,11 +923,12 @@ fn take_place_by(
         loop {
             exchange()?;
             let back = fs::symlink_metadata(prepared)?;
-            if identity(&back) == placed {
+            if version(&back) == placed {
                 return Ok(Some(false));
             }
-            // Something newer was saved there in between, so that goes back instead.
-            placed = identity(&taken);
+            // Something newer was saved there in between, or written into the file that was there, so
+            // that goes back instead.
+            placed = version(&taken);
             taken = back;
         }
     })();
@@ -1427,16 +1428,20 @@ mod tests {
         })?;
         assert!(!prepared.exists());
 
-        // A still newer save lands on the new file.
-        let (saved, prepared) = save(&|_| {
-            let newest = root.0.join("newest");
-            fs::write(&newest, "newest").unwrap();
-            fs::rename(newest, &path).unwrap();
-            Ok(())
-        })?;
-        assert_eq!(saved?, Some(false));
-        assert_eq!(fs::read(&path)?, b"newest");
-        assert!(!prepared.exists());
+        // A still newer save takes the place of the new file, or is written into it.
+        for replaces in [true, false] {
+            let (saved, prepared) = save(&|_| {
+                let newest = root.0.join("newest");
+                fs::write(if replaces { &newest } else { &path }, "newest").unwrap();
+                if replaces {
+                    fs::rename(newest, &path).unwrap();
+                }
+                Ok(())
+            })?;
+            assert_eq!(saved?, Some(false));
+            assert_eq!(fs::read(&path)?, b"newest", "replaces: {replaces}");
+            assert!(!prepared.exists());
+        }
         Ok(())
     }
 
