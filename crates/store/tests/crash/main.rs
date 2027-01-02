@@ -430,6 +430,20 @@ tests! {
         stopped_pgn_replace "stopped/pgn-replace"
         stopped_pgn_delete "stopped/pgn-delete"
     }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::stop_without_locks {
+        stopped_pgn_no_locks "stopped/pgn-no-locks"
+        stopped_pgn_locks_for_first "stopped/pgn-locks-for-first"
+        stopped_pgn_locks_for_other "stopped/pgn-locks-for-other"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::kill_without_locks {
+        killed_pgn_no_locks "killed/pgn-no-locks"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::refuse_locks {
+        failed_lock_all "failed-lock/all"
+    }
     #[cfg(unix)]
     killed::kill {
         killed_database "killed/database"

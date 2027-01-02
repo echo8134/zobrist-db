@@ -106,7 +106,7 @@ impl Drop for Running {
 }
 
 /// The file that keeps other saves of this PGN file away.
-fn lock_of(name: &str) -> String {
+pub fn lock_of(name: &str) -> String {
     format!(".{name}.zobrist-lock")
 }
 

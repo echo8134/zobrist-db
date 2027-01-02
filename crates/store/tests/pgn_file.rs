@@ -932,6 +932,44 @@ fn a_file_with_the_longest_name_takes_a_game() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+/// A save keeps others away with a file of this name, and removes it in the end.
+#[test]
+fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() -> io::Result<()> {
+    let root = target("name-of-the-lock");
+    fs::create_dir(&root)?;
+    let (path, lock) = (root.join("two.pgn"), root.join(".two.pgn.zobrist-lock"));
+    fs::write(&path, OLD_GAME)?;
+    let assert_refused = || -> io::Result<()> {
+        let refused = add_pgn_game(&path, &game(NEW_GAME)?, None).unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains(".two.pgn.zobrist-lock"), "{refused}");
+        assert_eq!(fs::read(&path)?, OLD_GAME);
+        Ok(())
+    };
+    fs::write(&lock, "my notes")?;
+    assert_refused()?;
+    assert_eq!(fs::read(&lock)?, b"my notes");
+    fs::remove_file(&lock)?;
+    fs::create_dir(&lock)?;
+    assert_refused()?;
+    fs::remove_dir(&lock)?;
+    #[cfg(unix)]
+    {
+        let empty = root.join("empty");
+        fs::write(&empty, "")?;
+        std::os::unix::fs::symlink(&empty, &lock)?;
+        assert_refused()?;
+        assert_eq!(fs::read_link(&lock)?, empty);
+        fs::remove_file(&lock)?;
+        fs::remove_file(&empty)?;
+    }
+    // A program that was stopped during its save leaves an empty file.
+    fs::write(&lock, "")?;
+    assert_eq!(add_pgn_game(&path, &game(NEW_GAME)?, None)?.0, number(2)?);
+    assert_eq!(fs::read_dir(&root)?.count(), 1);
+    fs::remove_dir_all(root)
+}
+
 #[test]
 fn simultaneous_saves_without_history_keep_every_confirmed_game() -> io::Result<()> {
     let path = target("simultaneous-saves");

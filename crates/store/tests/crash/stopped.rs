@@ -7,10 +7,13 @@ use std::path::Path;
 use zobrist_core::game::Game;
 use zobrist_store::{DatabaseWriter, add_pgn_game, append_database_game};
 
-use crate::plan::{COPY, Content, DATABASE, PGN, Plan, game, read_database, read_pgn};
+use crate::killed::lock_of;
+use crate::plan::{
+    self, COPY, Content, DATA, DATABASE, OTHER_DATA, PGN, Plan, game, read_database, read_pgn,
+};
 use crate::refused::save;
-use crate::trace::Stopped;
-use crate::{Counts, Directory, Result, fault, saver, write_tree};
+use crate::trace::{Call, Refusal, Stopped, record};
+use crate::{Counts, Directory, Result, Tree, fault, saver, write_tree};
 
 pub fn stop_at_each_call(name: &str) -> Result<Counts> {
     let (_, operation) = name.split_once('/').ok_or("no operation")?;
@@ -103,4 +106,282 @@ fn save_too(path: &Path, game: &Game) -> Result<()> {
         writer.finish()?;
     }
     Ok(())
+}
+
+/// Two programs that each add a game to one PGN file, where files cannot be exchanged.
+struct Pair {
+    name: String,
+    folder: Directory,
+    start: Tree,
+    first: Saver,
+    other: Saver,
+}
+
+struct Saver {
+    plan: String,
+    /// What the drive refuses this program.
+    refusals: Vec<Refusal>,
+    calls: Vec<Call>,
+    /// The games before and after its save.
+    games: [Vec<Game>; 2],
+}
+
+impl Pair {
+    /// The size says whether they have histories, in a folder each, and whether the file is new.
+    fn new(name: &str, size: &str, has_locks: [bool; 2]) -> Result<Self> {
+        let folder = Directory::new(name)?;
+        let start = Plan::named(&format!("pgn-one/{size}"))?.start(&folder.root())?;
+        let saver = |plan: String, has_locks: bool| -> Result<Saver> {
+            let planned = Plan::named(&plan)?;
+            let mut refusals = planned.unknown.clone();
+            let (mut calls, _) = save(&plan, &folder, &start, &refusals)?;
+            if !has_locks {
+                // The history lies on the player's own drive, which has locks. They come first.
+                let of_history = calls.iter().filter(|call| {
+                    call.text.contains("data/") && call.text.ends_with("LOCK_EX|LOCK_NB")
+                });
+                refusals.push(Refusal {
+                    call: "flock".to_owned(),
+                    number: Some(of_history.map(|call| call.number).max().unwrap_or_default() + 1),
+                    error: "EOPNOTSUPP",
+                });
+                let (refused, reports) = save(&plan, &folder, &start, &refusals)?;
+                // A history that could not be locked would give a warning.
+                let is_refused = |call: &Call| call.name == "flock" && call.refused;
+                if reports != ["done"] || !refused.iter().any(is_refused) {
+                    return Err(format!("{plan} without locks says {reports:?}").into());
+                }
+                calls = refused;
+            }
+            let games = planned.expected()?.into_iter().map(|files| {
+                let games = files.get(PGN).map_or(&[][..], Content::games);
+                games.to_vec()
+            });
+            let games = games.collect::<Vec<_>>().try_into();
+            Ok(Saver {
+                plan,
+                refusals,
+                calls,
+                games: games.map_err(|_| "more than one save")?,
+            })
+        };
+        let first = saver(format!("pgn-one/{size}"), has_locks[0])?;
+        let other = saver(format!("pgn-other/{size}"), has_locks[1])?;
+        Ok(Self {
+            name: format!("{name} with {size}"),
+            folder,
+            start,
+            first,
+            other,
+        })
+    }
+
+    /// Lets the first program stand still after each of its calls in turn.
+    fn stop(&self, mut then: impl FnMut(&str, Stopped<'_>) -> Result<()>) -> Result<()> {
+        let (root, log) = (self.folder.root(), self.folder.beside("log"));
+        let report = self.folder.beside("report");
+        for call in &self.first.calls {
+            // To stop at a call would undo the refusal of others with its name.
+            let refused = |refusal: &Refusal| refusal.call == call.name;
+            if ["lseek", "fcntl", "dup"].contains(&call.name.as_str())
+                || self.first.refusals.iter().any(refused)
+            {
+                continue;
+            }
+            write_tree(&root, &self.start)?;
+            fs::write(&report, "")?;
+            let command = saver(&self.first.plan, &root, &report)?;
+            let refusals = &self.first.refusals;
+            let stopped = Stopped::after(&log, refusals, &call.name, call.number, &command)?;
+            let stopped = stopped.ok_or_else(|| format!("no stop after {}", call.text))?;
+            then(
+                &format!("{}, stopped after {}", self.name, call.text),
+                stopped,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether the first program has said that its game is saved.
+    fn first_is_done(&self) -> Result<bool> {
+        let reports = fs::read_to_string(self.folder.beside("report"))?;
+        Ok(reports.lines().any(|line| line == "done"))
+    }
+
+    /// Lets the other program save. Returns what it says if its save fails.
+    fn save_too(&self) -> Result<Option<String>> {
+        let report = self.folder.beside("other-report");
+        fs::write(&report, "")?;
+        let command = saver(&self.other.plan, &self.folder.root(), &report)?;
+        record(
+            &self.folder.beside("other-log"),
+            &self.other.refusals,
+            &command,
+        )?;
+        let reports = fs::read_to_string(report)?;
+        match reports.lines().collect::<Vec<_>>()[..] {
+            ["start", "done"] => Ok(None),
+            ["start", said] if said.starts_with("failed ") => Ok(Some(said.to_owned())),
+            _ => Err(format!("the other program says {reports:?}").into()),
+        }
+    }
+
+    /// Fails unless the file holds the games of the start and those that were saved.
+    fn check(&self, first: Option<bool>, other: bool) -> Result<()> {
+        let mut games = match fs::read(self.folder.root().join(PGN)) {
+            Ok(bytes) => read_pgn(&bytes)?,
+            Err(_) => Vec::new(),
+        };
+        let [_, with_other] = &self.other.games;
+        let place = games
+            .iter()
+            .position(|game| Some(game) == with_other.last());
+        if place.is_some() != other {
+            return Err(format!("the other game is there: {}", !other).into());
+        }
+        if let Some(place) = place {
+            games.remove(place);
+        }
+        let [before, after] = &self.first.games;
+        if first != Some(true) && games == *before || first != Some(false) && games == *after {
+            return Ok(());
+        }
+        Err(format!("{} other games", games.len()).into())
+    }
+}
+
+/// Two programs save at once where files cannot be exchanged and one of them or both cannot lock
+/// files either. None of them may say that its game is saved if it is not.
+pub fn stop_without_locks(name: &str) -> Result<Counts> {
+    let has_locks = match name {
+        "stopped/pgn-no-locks" => [false, false],
+        "stopped/pgn-locks-for-first" => [true, false],
+        "stopped/pgn-locks-for-other" => [false, true],
+        _ => return Err("no such drive".into()),
+    };
+    let mut counts = Counts::new();
+    for size in ["history", "no-history", "new"] {
+        let pair = Pair::new(name, size, has_locks)?;
+        pair.stop(|what, stopped| {
+            let refused = pair.save_too()?;
+            stopped.go_on()?;
+            let done = pair.first_is_done()?;
+            let what = format!("{what}. It has saved: {done}, and the other one says {refused:?}");
+            pair.check(Some(done), refused.is_none())
+                .map_err(|problem| fault(format!("{what}: {problem}")))?;
+            let mut left = fs::read_dir(pair.folder.root())?
+                .map(|entry| Ok(entry?.file_name()))
+                .collect::<Result<Vec<_>>>()?;
+            left.retain(|entry| {
+                ![DATA, OTHER_DATA, "tmp", PGN]
+                    .iter()
+                    .any(|own| entry == own)
+            });
+            if !left.is_empty() {
+                return Err(fault(format!("{what}: nobody asked for {left:?}")));
+            }
+            if !done && refused.is_some() {
+                return Err(fault(format!("{what}: nobody has saved")));
+            }
+            *counts.entry("stops").or_default() += 1;
+            let other = if refused.is_none() {
+                "saves-of-others"
+            } else {
+                "refused-others"
+            };
+            *counts.entry(other).or_default() += 1;
+            Ok(())
+        })?;
+    }
+    Ok(counts)
+}
+
+/// The first program is killed where it stands. Without locks nobody can tell that it has ended, so
+/// the other one may have to refuse its save until the player removes what is left.
+pub fn kill_without_locks(name: &str) -> Result<Counts> {
+    let mut counts = Counts::new();
+    for size in ["history", "no-history", "new"] {
+        let pair = Pair::new(name, size, [false, false])?;
+        let lock = pair.folder.root().join(lock_of(PGN));
+        pair.stop(|what, stopped| {
+            stopped.kill()?;
+            let first = pair.first_is_done()?.then_some(true);
+            let wrong = |problem: String| fault(format!("{what} and killed: {problem}"));
+            if lock.try_exists()? {
+                let refused = pair.save_too()?;
+                if !refused
+                    .as_ref()
+                    .is_some_and(|refused| refused.contains(&*lock.to_string_lossy()))
+                {
+                    return Err(wrong(format!("the next save says {refused:?}")));
+                }
+                pair.check(first, false)
+                    .map_err(|problem| wrong(format!("after a refused save, {problem}")))?;
+                fs::remove_dir(&lock)?;
+                *counts.entry("left-locks").or_default() += 1;
+            }
+            if let Some(refused) = pair.save_too()? {
+                return Err(wrong(format!("the next save {refused}")));
+            }
+            pair.check(first, true)
+                .map_err(|problem| wrong(problem.to_string()))?;
+            *counts.entry("kills").or_default() += 1;
+            Ok(())
+        })?;
+    }
+    Ok(counts)
+}
+
+/// A save of a PGN file that cannot be sure to be alone has to say that it has failed, unless the
+/// error means that the drive has no locks at all.
+pub fn refuse_locks(name: &str) -> Result<Counts> {
+    let mut counts = Counts::new();
+    for size in ["history", "no-history", "new"] {
+        let plan_name = format!("pgn-one/{size}");
+        let plan = Plan::named(&plan_name)?;
+        let (folder, before) = (Directory::new(name)?, &plan.expected()?[0]);
+        let start = plan.start(&folder.root())?;
+        let (calls, _) = save(&plan_name, &folder, &start, &plan.unknown)?;
+        let locks = calls.iter().filter(|call| {
+            let names = [PGN.to_owned(), lock_of(PGN)];
+            let ends = names.map(|name| format!("{name} LOCK_EX|LOCK_NB"));
+            call.name == "flock" && ends.iter().any(|end| call.text.ends_with(end))
+        });
+        // A fourth one, during the exchange, only keeps those away that append to a database.
+        let mut refusals: Vec<_> = locks
+            .take(3)
+            .flat_map(|lock| ["EIO", "ENOLCK"].map(|error| (Some(lock.number), error)))
+            .collect();
+        if size != "history" {
+            // All locks at once, and the history would need one too.
+            refusals.extend(["EOPNOTSUPP", "ENOSYS"].map(|error| (None, error)));
+        }
+        for (number, error) in refusals {
+            let refusal = Refusal {
+                call: "flock".to_owned(),
+                number,
+                error,
+            };
+            let refusals = [plan.unknown.clone(), vec![refusal]].concat();
+            let (_, reports) = save(&plan_name, &folder, &start, &refusals)?;
+            let root = folder.root();
+            let right = if number.is_none() {
+                reports == ["done"]
+            } else {
+                reports.len() == 1
+                    && reports[0].starts_with("failed Nothing was saved")
+                    && plan::is_unchanged(&root, before)
+                    && root.join(PGN).try_exists()? == before.contains_key(PGN)
+            };
+            if !right {
+                let number = number.unwrap_or_default();
+                return Err(fault(format!(
+                    "{plan_name}, lock {number} with {error}: the library says {reports:?}"
+                )));
+            }
+            *counts.entry("refusals").or_default() += 1;
+        }
+        *counts.entry("operations").or_default() += 1;
+    }
+    Ok(counts)
 }

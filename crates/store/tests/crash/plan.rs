@@ -27,7 +27,9 @@ pub const PGN: &str = "club.pgn";
 /// A symbolic link to the database, in the folder above that of the player.
 pub const LINK: &str = "link.zobrist";
 /// Where the history of PGN files lies.
-const DATA: &str = "data";
+pub const DATA: &str = "data";
+/// The same for another program.
+pub const OTHER_DATA: &str = "other-data";
 
 /// What a file of the player has to hold.
 #[derive(Clone, PartialEq)]
@@ -78,6 +80,8 @@ pub enum Action {
     /// Gives a file a second name.
     Link(&'static str, &'static str),
     PgnAdd(&'static str, Game),
+    /// By a program that has its history in another folder, or none.
+    PgnAddBy(Option<&'static str>, &'static str, Game),
     PgnAddMany(&'static str, Vec<Game>),
     PgnBatch(&'static str, Vec<Game>),
     PgnReplace(&'static str, usize, Game),
@@ -147,7 +151,7 @@ impl Action {
             Ok(())
         };
         match self {
-            Self::Append(name, game) | Self::PgnAdd(name, game) => {
+            Self::Append(name, game) | Self::PgnAdd(name, game) | Self::PgnAddBy(_, name, game) => {
                 change(name, &|games| games.push(game.clone()))?;
             }
             // A database does not take a game twice.
@@ -308,6 +312,11 @@ impl Action {
                 return Ok(add_pgn_game(&root.join(name), game, Some(history))?
                     .1
                     .into());
+            }
+            Self::PgnAddBy(data, name, game) => {
+                let data = data.map(|data| root.join(data));
+                let history = data.as_deref().map(|root| PgnHistory { root, ..history });
+                return Ok(add_pgn_game(&root.join(name), game, history)?.1.into());
             }
             Self::PgnAddMany(name, games) => {
                 let supply =
@@ -477,6 +486,9 @@ impl Plan {
         if operation == "interrupted" || operation == "following" {
             return Self::of_two(size, operation == "following");
         }
+        if operation == "pgn-one" || operation == "pgn-other" {
+            return Self::of_one(operation == "pgn-one", size);
+        }
         let games = |count: u64, noise| -> Result<Vec<Game>> {
             (0..count).map(|number| game(number, 0, noise)).collect()
         };
@@ -571,6 +583,37 @@ impl Plan {
             steps,
             instead,
             unknown,
+        })
+    }
+
+    /// One program adds a game to a PGN file, or another one does the same, where files cannot be
+    /// exchanged.
+    fn of_one(first: bool, size: &str) -> Result<Self> {
+        let (number, data) = if first {
+            (1000, DATA)
+        } else {
+            (9000, OTHER_DATA)
+        };
+        let prepare = if size == "new" {
+            vec![]
+        } else {
+            let many = (0..6).map(|number| game(number, 0, 0));
+            vec![Action::PgnAddMany(PGN, many.collect::<Result<_>>()?)]
+        };
+        let refuse = |call: &str, error| Refusal {
+            call: call.to_owned(),
+            number: None,
+            error,
+        };
+        Ok(Self {
+            prepare,
+            steps: vec![Action::PgnAddBy(
+                (size == "history").then_some(data),
+                PGN,
+                game(number, 1, 40)?,
+            )],
+            instead: None,
+            unknown: vec![refuse("renameat2", "EINVAL"), refuse("linkat", "EPERM")],
         })
     }
 
