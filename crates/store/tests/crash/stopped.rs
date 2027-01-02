@@ -23,6 +23,7 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
     let (plan_name, file) = match operation {
         "open-torn" => ("open/torn".to_owned(), DATABASE),
         "copy" => ("copy/small".to_owned(), COPY),
+        "replace-no-exchange" => ("replace/no-exchange".to_owned(), DATABASE),
         "pgn-no-exchange" => ("pgn-add/no-exchange".to_owned(), PGN),
         _ if operation.starts_with("pgn-") => (format!("{operation}/small"), PGN),
         _ => (format!("{operation}/small"), DATABASE),
