@@ -1175,7 +1175,8 @@ fn with_few_open_files() -> io::Result<()> {
             send.send((states, saved)).ok();
         });
         let answer = receive.recv_timeout(std::time::Duration::from_secs(10));
-        let (_, saved) = answer.unwrap_or_else(|_| panic!("no answer with {free} free files"));
+        let no_answer = |_| io::Error::other(format!("no answer with {free} free files"));
+        let (_, saved) = answer.map_err(no_answer)?;
         held.clear();
         games += u64::from(saved);
         assert_eq!(list_pgn_games(&file)?.0.len() as u64, games);
