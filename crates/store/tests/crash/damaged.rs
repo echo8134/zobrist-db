@@ -11,7 +11,7 @@ use zobrist_core::game::Game;
 use zobrist_core::rules::ChessPosition;
 use zobrist_store::{
     Condition, Database, GameColumn, GameQuery, Name, NameColumn, NameKind, NameQuery, OpenError,
-    PendingWrite, PositionMatches, append_database_game, upgrade_database,
+    PendingWrite, PgnGameRow, PositionMatches, append_database_game, upgrade_database,
 };
 
 use crate::plan::{self, Content, DATABASE, Files, Plan, game};
@@ -261,6 +261,11 @@ fn check(
             || !found.is_ok_and(|game| game.as_ref() == Some(&extra))
         {
             return Err("cannot open the saved game by its number".into());
+        }
+        let page = NonZeroUsize::new(games.len() / 100 + 1);
+        let list = Database::open(path)?.query(&GameQuery::default(), page)?;
+        if list.rows.last() != Some(&PgnGameRow::new(saved.number, &extra)) {
+            return Err("the list does not show the saved game".into());
         }
         *counts.entry("opened-saves").or_default() += 1;
         match plan::read_database(path) {
