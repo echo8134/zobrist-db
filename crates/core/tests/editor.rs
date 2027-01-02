@@ -1955,6 +1955,29 @@ fn typed_shape_commands_extend_the_shapes_in_order_without_duplicates() -> io::R
 }
 
 #[test]
+fn an_edited_comment_keeps_no_windows_line_ends() -> io::Result<()> {
+    let text = "one\r\ntwo\r\r\nthree\rfour";
+    let expected = "1. e4 {one\ntwo\nthree\rfour} *\n";
+    let place = Place(vec![0]);
+    for edit in 0..3 {
+        let mut editor = open("1. e4 *")?;
+        editor.go_to(place.clone()).unwrap();
+        match edit {
+            0 => editor.set_comment(text),
+            1 => editor.set_move_comment_at(&place, text),
+            _ => editor.mark_novelty(0, text),
+        }
+        .unwrap();
+        let mut bytes = Vec::new();
+        pgn::write_game(editor.game(), &mut bytes)?;
+        let written = String::from_utf8(bytes).unwrap();
+        assert_eq!(written.replace(" $146", ""), expected);
+        assert_eq!(read_games(written.as_bytes())?, [editor.game().clone()]);
+    }
+    Ok(())
+}
+
+#[test]
 fn refuses_shape_and_text_edits_when_the_combined_comment_is_too_long() -> io::Result<()> {
     let text = "x".repeat(1 << 21);
     let mut shapes = Shapes::default();

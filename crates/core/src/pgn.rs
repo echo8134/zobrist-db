@@ -736,12 +736,22 @@ impl<F: FnMut(Entry)> Collector<F> {
         if self.unfrozen_builder().is_none() {
             return;
         }
-        if self.comment.len() + bytes.len() > MAX_COMMENT_LENGTH + LITERAL.len() {
+        let mut rest = bytes;
+        // Like `unix_line_ends`, but here, so that a comment with Windows line ends can be as long
+        // as one without them.
+        while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+            self.comment.extend_from_slice(&rest[..end]);
+            while self.comment.ends_with(b"\r") {
+                self.comment.pop();
+            }
+            self.comment.push(b'\n');
+            rest = &rest[end + 1..];
+        }
+        self.comment.extend_from_slice(rest);
+        if self.comment.len() > MAX_COMMENT_LENGTH + LITERAL.len() {
             self.comment.clear();
             self.end_line(Reason::CommentTooLong);
-            return;
         }
-        self.comment.extend_from_slice(bytes);
     }
 
     fn check_end(&self, input: Input) -> io::Result<()> {
