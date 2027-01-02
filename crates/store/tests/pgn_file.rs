@@ -1379,6 +1379,8 @@ fn a_missing_history_folder_hides_no_other_with_the_same_key() -> io::Result<()>
     for empty in [false, true] {
         let root = target(&format!("gap-before-history-{empty}"));
         fs::create_dir(&root)?;
+        // A file that does not exist yet gets its key from the path as it is given, also below a link.
+        let root = root.canonicalize()?;
         let first = root.join("587fd3befe5c6ffa.pgn");
         let second = root.join("e2f3679cc5968d27.pgn");
         fs::write(&second, OLD_GAME)?;
