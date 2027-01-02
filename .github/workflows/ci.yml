@@ -7,8 +7,10 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its earlier run. Every commit on main keeps its own run,
+# so a merge that breaks main can be told from the one before and the one after.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
