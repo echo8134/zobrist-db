@@ -39,7 +39,12 @@ pub fn refuse_folder_sync(name: &str) -> Result<Counts> {
     for plan_name in plans {
         let plan = Plan::named(plan_name)?;
         let folder = Directory::new(name)?;
-        let start = plan.start(&folder.root())?;
+        let mut start = plan.start(&folder.root())?;
+        // For a new data folder the library also syncs the folder of the files, but that says
+        // nothing about a game. `refuse_history_sync` refuses that one.
+        for (at, _) in DATA.match_indices('/').chain([(DATA.len(), "")]) {
+            start.insert(DATA[..at].to_owned(), None);
+        }
         let unknown = plan.unknown.map(|(call, error)| Refusal {
             call: call.to_owned(),
             number: None,
