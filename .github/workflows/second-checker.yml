@@ -12,11 +12,11 @@ on:
   workflow_dispatch:
     inputs:
       commit:
-        description: Library commit to check
+        description: Library commit to check and to plant faults in
         type: string
         required: true
       baseline:
-        description: Different commit for comparison and planted faults
+        description: Different commit for comparison
         type: string
         required: true
 
@@ -111,7 +111,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
-      CONTROL: ${{ needs.plan.outputs.control }}
+      # The checker describes this library. An earlier one can lack a function or have another limit.
+      CONTROL: ${{ needs.plan.outputs.candidate }}
     strategy:
       fail-fast: false
       max-parallel: 12
@@ -159,7 +160,7 @@ jobs:
           path: ${{ runner.temp }}/results
       - name: Require every fault from this checker and control
         env:
-          CONTROL: ${{ needs.plan.outputs.control }}
+          CONTROL: ${{ needs.plan.outputs.candidate }}
         run: |
           python3 -B tools/second-checker/mutations.py --control "$CONTROL" \
             --complete --out "$RUNNER_TEMP/results" | tee -a "$GITHUB_STEP_SUMMARY"
