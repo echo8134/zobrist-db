@@ -300,7 +300,7 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
 fn agree(text: &[u8], complete: &[Entry], all: &[Entry]) -> bool {
     let (found, listed) = (games(complete), games(all));
     let mut without_pieces = text.to_vec();
-    let mut games_before = Vec::new();
+    let mut fragments = Vec::new();
     for entry in all {
         if let Entry::StrayText {
             after_game,
@@ -308,17 +308,18 @@ fn agree(text: &[u8], complete: &[Entry], all: &[Entry]) -> bool {
             escaped: false,
         } = entry
         {
+            let start_byte = range.start;
             let range = usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap();
             if text[range.clone()].starts_with(b"[") {
                 // A byte order mark in front of it belongs to it.
                 let before = &text[..range.start];
                 let start = before.strip_suffix(b"\xef\xbb\xbf").unwrap_or(before).len();
                 without_pieces[start..range.end].fill(b'\n');
-                games_before.push(*after_game);
+                fragments.push((*after_game, start_byte));
             }
         }
     }
-    if games_before.is_empty() {
+    if fragments.is_empty() {
         return found == listed;
     }
     let mut again = Vec::new();
@@ -331,19 +332,18 @@ fn agree(text: &[u8], complete: &[Entry], all: &[Entry]) -> bool {
             },
             Entry::Game {
                 number,
-                range: reported_range,
                 left_out: reported,
                 ..
             },
         ) = (expected, *found)
-            && games_before.contains(&(number - 1))
+            && let Some((_, start)) = fragments.iter().find(|(after, _)| after + 1 == *number)
         {
-            if reported.is_empty() {
+            if !reported.to_string().starts_with("skipped text \"[") {
                 return false;
             }
             left_out.clone_from(reported);
-            if let (Some(range), Some(reported)) = (range, reported_range) {
-                range.start = reported.start;
+            if let Some(range) = range {
+                range.start = *start;
             }
         }
     }
