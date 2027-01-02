@@ -306,7 +306,7 @@ fn same_games(text: &[u8], all: &[Entry], complete: &[Entry], listed: &[&Entry])
             continue;
         }
         let Entry::Game {
-            range: Some(range),
+            range,
             left_out,
             game,
             number,
@@ -315,17 +315,12 @@ fn same_games(text: &[u8], all: &[Entry], complete: &[Entry], listed: &[&Entry])
         else {
             return false;
         };
-        let Entry::Game {
-            range: Some(other),
-            game: kept,
-            number: n,
-            problem: p,
-            ..
-        } = file
-        else {
-            return false;
-        };
-        if (game, number, problem, range.end) != (kept, n, p, other.end) {
+        let end = |range: &Option<std::ops::Range<u64>>| range.as_ref().map(|r| r.end);
+        if left_out.is_empty()
+            || !matches!(file,
+            Entry::Game { game: kept, number: n, problem: p, range: other, .. }
+                if (game, number, problem, end(range)) == (kept, n, p, end(other)))
+        {
             return false;
         }
         let mut found = false;
@@ -333,19 +328,23 @@ fn same_games(text: &[u8], all: &[Entry], complete: &[Entry], listed: &[&Entry])
             if let Entry::StrayText {
                 range: part,
                 escaped: false,
-                ..
+                after_game,
             } = item
-                && part.start >= range.start
-                && part.end <= other.start
+                && after_game + 1 == *number
             {
                 let [a, b] = [part.start, part.end].map(|i| usize::try_from(i).unwrap());
                 if blanked[a] == b'[' {
-                    found |= part.start == range.start;
-                    blanked[a..b].fill(b' ');
+                    found |= range.as_ref().is_none_or(|r| part.start == r.start);
+                    // Preserve a game boundary even when only a byte order mark
+                    // before the bracket separated the two games.
+                    let start = text[..a]
+                        .strip_suffix(b"\xef\xbb\xbf")
+                        .map_or(a, <[u8]>::len);
+                    blanked[start..b].fill(b'\n');
                 }
             }
         }
-        if !found || left_out.is_empty() {
+        if !found {
             return false;
         }
     }
