@@ -1,0 +1,15 @@
+A database that another program saves into does not open if a crash has torn its header.
+Noticed by: stopped_open_torn
+
+diff --git a/crates/store/src/lib.rs b/crates/store/src/lib.rs
+--- a/crates/store/src/lib.rs
++++ b/crates/store/src/lib.rs
+@@ -354,7 +354,7 @@ impl Database {
+             let opened = Self::at(Arc::clone(&source), place);
+             // An append can replace the place while it is read.
+             let current = match opened {
+-                Err(OpenError::Damaged) => Place::newest(&source, VERSION)?,
++                Err(OpenError::Damaged) => place,
+                 _ => place,
+             };
+             if current == place {

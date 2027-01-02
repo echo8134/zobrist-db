@@ -208,6 +208,12 @@ impl Addition {
         task: &PendingWrite,
         exchange: impl Fn(&Database) -> io::Result<Option<Exchange>>,
     ) -> io::Result<Self> {
+        // The file is written in its own folder, so a link to it stays one.
+        let linked = path
+            .is_symlink()
+            .then(|| crate::pgn_file::resolve_file(path))
+            .transpose()?;
+        let path = linked.as_deref().unwrap_or(path);
         let mut alone = open_alone(path)?;
         if let Some(target) = &alone
             // Another append can have replaced the file before this one could lock it.
@@ -246,6 +252,12 @@ impl Addition {
             }
         };
         let Some(unused) = unused else {
+            // The save that gave this file its name can have ended before the disk knew the name.
+            match Folder::of(path) {
+                // Only somebody who may open the folder can make up for that.
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                folder => folder?.sync()?,
+            }
             // A save that writes a new file does this when it makes its own folder.
             StagingDirectory::sweep(path);
             let end = earlier.end()?;
@@ -272,6 +284,17 @@ impl Addition {
             replacement: Some(replacement),
             unpublished: Unpublished(None),
         })
+    }
+
+    /// Ends without a new game. The save that added the earlier ones can have been stopped before
+    /// the disk had them. In the same file the start has made up for that, and otherwise the new
+    /// file does.
+    fn finish_without_games(self, task: &PendingWrite) -> io::Result<()> {
+        if self.replacement.is_none() {
+            return check_place(&self.earlier, &self.path);
+        }
+        let sync_error = self.finish(task, 0, |_| false, |_| Ok(()))?;
+        sync_error.map_or(Ok(()), Err)
     }
 
     /// Publishes the new games once they and the earlier ones have been read back. A game that
@@ -303,10 +326,7 @@ impl Addition {
         remember(&mut written)?;
         self.unpublished.0 = None;
         written.publish()?;
-        // Another program can have put another file there, which does not have the new games.
-        if written.file_identity()? != file_identity(&File::open(&self.path)?)? {
-            return Err(changed_collection());
-        }
+        check_place(&written, &self.path)?;
         Ok(written.source.file.sync_data().err())
     }
 }
@@ -583,7 +603,7 @@ const TAGS_BETWEEN_CHECKS: u64 = 1024;
 
 /// Adds games of other collections or files to an existing collection in one write, behind the
 /// games that it has. A game is skipped if the collection already holds it with the same tags,
-/// moves and comments. Without a new game the file stays unchanged.
+/// moves and comments. Without a new game the collection stays as it is.
 pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Result<AddedGames> {
     let mut addition = Addition::to(&std::path::absolute(target)?, None, task)?;
     let mut added = Vec::new();
@@ -610,6 +630,7 @@ pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Res
         left_out: 0,
     };
     if added.is_empty() {
+        addition.finish_without_games(task)?;
         return Ok(report);
     }
     let mut added = added.into_iter();
@@ -668,7 +689,7 @@ impl PgnBatch {
     /// key, and left out when it cannot be read completely.
     /// The target must hold the `expected` database, in whatever file, or be absent for a new one.
     /// The owner records the complete collection before its file shows the new games. Without
-    /// a new game nothing is published and the file stays unchanged.
+    /// a new game it records nothing and the collection stays as it is.
     pub fn add_new_to_database(
         mut self,
         target: &Path,
@@ -738,6 +759,9 @@ impl PgnBatch {
         })?;
         report.added = added.len() as u64;
         if added.is_empty() {
+            if let Target::Existing(addition) = target {
+                addition.finish_without_games(&task)?;
+            }
             return Ok(report);
         }
         match target {
@@ -947,6 +971,14 @@ fn replace_alone(path: &Path) -> io::Result<File> {
         })
 }
 
+/// Another program can have put another file at the path, which does not have these games.
+fn check_place(collection: &Database, path: &Path) -> io::Result<()> {
+    if collection.file_identity()? != file_identity(&File::open(path)?)? {
+        return Err(changed_collection());
+    }
+    Ok(())
+}
+
 fn changed_collection() -> io::Error {
     io::Error::other("The database changed while the game was being saved. Please retry.")
 }
@@ -1062,6 +1094,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::{env, process};
     use zobrist_core::game::{GameBuilder, Outcome, Tag};
+    use zobrist_core::pgn::read_single_game;
     use zobrist_core::rules::ChessPosition;
 
     #[test]
@@ -1228,6 +1261,21 @@ mod tests {
         let games = database.games().map_err(io::Error::other)?;
         let games: Result<Vec<_>, _> = games.collect();
         assert_eq!(games.map_err(io::Error::other)?, [game("theirs")]);
+        Ok(())
+    }
+
+    #[test]
+    fn games_in_a_file_that_has_lost_its_place_are_not_skipped() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("place.zobrist"))?;
+        let [path, other] = ["games", "other"].map(|name| root.0.join(name));
+        for path in [&path, &other] {
+            DatabaseWriter::create(path)?.finish()?;
+        }
+        let task = PendingWrite::default();
+        Addition::to(&path, None, &task)?.finish_without_games(&task)?;
+        let addition = Addition::to(&path, None, &task)?;
+        fs::rename(&other, &path)?;
+        assert!(addition.finish_without_games(&task).is_err());
         Ok(())
     }
 
@@ -1593,6 +1641,10 @@ mod tests {
         let whole = root.0.join("whole.zobrist");
         assert_eq!(add(&whole, &GAMES, None)?.added, 5);
         let whole = games(&whole)?;
+        assert_eq!(
+            whole,
+            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap())
+        );
         for first in 1..5 {
             let path = root.0.join(format!("{first}.zobrist"));
             add(&path, &GAMES[..first], None)?;

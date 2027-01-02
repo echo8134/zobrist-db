@@ -1,0 +1,15 @@
+Games that the file holds already are trusted where a save writes a new file. The library did this until January 2027.
+Noticed by: interrupted_rewritten_again interrupted_second_name_again
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -290,7 +290,7 @@ impl Addition {
+     /// the disk had them. In the same file the start has made up for that, and otherwise the new
+     /// file does.
+     fn finish_without_games(self, task: &PendingWrite) -> io::Result<()> {
+-        if self.replacement.is_none() {
++        if self.replacement.is_none() || task.check().is_ok() {
+             return check_place(&self.earlier, &self.path);
+         }
+         let sync_error = self.finish(task, 0, |_| false, |_| Ok(()))?;

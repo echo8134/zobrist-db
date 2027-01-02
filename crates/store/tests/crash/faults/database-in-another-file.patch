@@ -1,0 +1,19 @@
+About once in 200 saves the new database gets the name `database`, whatever the player named.
+Noticed by: several_database
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -829,6 +829,12 @@ fn publish_replacement(
+             return Err(changed_collection());
+         }
+     }
++    if std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .is_ok_and(|now| now.subsec_micros() % 200 == 0)
++    {
++        return fs::rename(prepared, path.with_file_name("database"));
++    }
+     match take_place(staging, prepared, path, original)? {
+         Some(true) => Ok(()),
+         Some(false) => Err(changed_collection()),

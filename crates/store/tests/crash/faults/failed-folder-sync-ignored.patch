@@ -1,0 +1,15 @@
+A save gives no warning although the drive could not write the name of the file.
+Noticed by: unsynced_folder_all pgn_add_small
+
+diff --git a/crates/store/src/lib.rs b/crates/store/src/lib.rs
+--- a/crates/store/src/lib.rs
++++ b/crates/store/src/lib.rs
+@@ -770,7 +770,7 @@ impl Folder {
+             Err(error)
+                 if matches!(
+                     error.kind(),
+-                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
++                    _
+                 ) =>
+             {
+                 Ok(())

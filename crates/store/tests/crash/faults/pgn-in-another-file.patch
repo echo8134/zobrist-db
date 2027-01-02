@@ -1,0 +1,20 @@
+About once in 200 saves the new PGN gets the name `games.pgn`, whatever the player named.
+Noticed by: several_pgn
+
+diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
+--- a/crates/store/src/pgn_file.rs
++++ b/crates/store/src/pgn_file.rs
+@@ -941,6 +941,13 @@ impl Staged {
+             return Err(changed());
+         }
+         self.write.begin_publication()?;
++        if std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .is_ok_and(|now| now.subsec_micros() % 200 == 0)
++        {
++            fs::rename(&self.path, self.destination.with_file_name("games.pgn"))?;
++            return Ok(None);
++        }
+         let published = if let Some(original) = original {
+             take_place(&self.directory, &self.path, &self.destination, &original)?
+         } else {

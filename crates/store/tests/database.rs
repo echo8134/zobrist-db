@@ -19,10 +19,22 @@ use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenPosition};
 use zobrist_store::{
     AddedGames, Condition, Database, DatabaseId, DatabaseMove, DatabaseWriter, GameColumn, GameKey,
     GameQuery, ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite,
-    PgnBatch, PgnExport, PgnExportReport, PgnWriteConflict, PositionMatches, append_database_game,
-    append_database_game_to, back_up_database, compose_collection, copy_games, export_pgn,
-    import_pgn, import_pgn_for_task, replace_database_game, upgrade_database, zip_pgns,
+    PgnBatch, PgnExport, PgnExportReport, PgnWriteConflict, PositionMatches, PositionQuery,
+    append_database_game, append_database_game_to, back_up_database, compose_collection,
+    copy_games, export_pgn, import_pgn, import_pgn_for_task, replace_database_game,
+    upgrade_database, zip_pgns,
 };
+#[cfg(target_os = "linux")]
+use zobrist_store::{
+    PgnHistory, pgn_states, prepare_pgn_restore, replace_pgn_game, restore_pgn_state,
+};
+
+#[path = "shared/positions.rs"]
+mod positions;
+#[path = "shared/rows.rs"]
+mod rows;
+
+use positions::Collections;
 
 struct Directory(PathBuf);
 
@@ -2093,7 +2105,7 @@ fn indexed_position_ignores_en_passant_when_the_capturing_pawn_is_pinned() {
 }
 
 #[test]
-fn indexed_position_pages_match_exhaustive_comparisons_across_sources() {
+fn indexed_position_pages_match_the_games_across_sources() {
     let directory = Directory::new("position-index").unwrap();
     let first = directory.0.join("first");
     let second = directory.0.join("second");
@@ -2136,15 +2148,11 @@ fn indexed_position_pages_match_exhaustive_comparisons_across_sources() {
     games[24] = capture.clone();
     games[121] = castle.clone();
     games[136] = capture.clone();
-    store(&first, &games).unwrap();
-    store(&second, &[capture, castle, promotion]).unwrap();
-    let open = || {
-        [
-            Database::open(&first).unwrap(),
-            Database::open(&second).unwrap(),
-        ]
-    };
-    let sources = open();
+    let collections = [games, vec![capture, castle, promotion]];
+    store(&first, &collections[0]).unwrap();
+    store(&second, &collections[1]).unwrap();
+    let collections = Collections::new(&collections);
+    let sources = [&first, &second].map(|path| Database::open(path).unwrap());
     let page = NonZeroUsize::MIN;
     std::thread::scope(|scope| {
         let mut other = sources[0].clone();
@@ -2157,18 +2165,15 @@ fn indexed_position_pages_match_exhaustive_comparisons_across_sources() {
         assert_eq!(reader.join().unwrap().games.rows[0].number, 21);
     });
     for target in &targets {
-        // A newly opened source collects candidates while exhaustively replaying every game.
-        let exhaustive = Database::compare_position(&open(), target, None, None, page).unwrap();
-        let indexed = Database::compare_position(&sources, target, None, None, page).unwrap();
-        assert_eq!(indexed.moves, exhaustive.moves);
-        assert_eq!(indexed.total, exhaustive.total);
-        assert_eq!(indexed.rows.len(), exhaustive.rows.len());
-        for (found, expected) in indexed.rows.iter().zip(&exhaustive.rows) {
-            assert_eq!(found.row, expected.row);
-            assert_eq!(found.origins, expected.origins);
-            assert_eq!(found.ply, expected.ply);
-            assert_eq!(found.san, expected.san);
-        }
+        let query = PositionQuery {
+            target: target.clone(),
+            ..PositionQuery::default()
+        };
+        let mut expected = collections.answer(&query, |_| true);
+        expected.rows.truncate(100);
+        let found = Database::compare_position(&sources, target, None, None, page).unwrap();
+        assert!(!found.rows.is_empty());
+        assert_eq!(format!("{found:?}"), format!("{expected:?}"));
     }
     let late = Database::compare_position(
         &sources,
@@ -3757,6 +3762,143 @@ fn a_game_is_saved_in_a_folder_that_cannot_be_synced() -> io::Result<()> {
             assert_eq!(read(&path).unwrap().len(), 1);
         }
     }
+    Ok(())
+}
+
+/// An earlier save can have been stopped before the disk knew the name that it gave the file. A
+/// power cut could then undo that save together with all that were reported since.
+#[cfg(target_os = "linux")]
+#[test]
+fn games_are_added_only_once_the_name_of_the_file_is_on_the_disk() -> io::Result<()> {
+    let directory = Directory::new("unsynced-name")?;
+    let path = directory.0.join("games");
+    let text = "[Site \"new\"]\n\n1. e4 1-0\n";
+    let game = pgn::read_single_game(text.as_bytes()).expect("a valid game");
+    store(&path, std::slice::from_ref(&game))?;
+    let before = fs::read(&path)?;
+    let id = Some(Database::open(&path).map_err(io::Error::other)?.id());
+    let add = || append_database_game(&path, &game).map(|_| ());
+    let skip = || {
+        // The game is there already, so the player may delete the download.
+        let mut download = PgnBatch::new()?;
+        download.push(text)?;
+        let key = GameKey(&[("Site", |site| Some(site.into()))]);
+        let added = download.add_new_to_database(&path, id, key, |_| Ok(()))?;
+        assert_eq!((added.added, added.skipped), (0, 1));
+        Ok(())
+    };
+    skip()?;
+    let added = refusing(&[(libc::SYS_fsync, libc::EIO)], add);
+    let skipped = refusing(&[(libc::SYS_fsync, libc::EIO)], skip);
+    for refused in [added, skipped] {
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EIO));
+    }
+    assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+/// The save that added them can have been stopped before the disk had them.
+#[cfg(target_os = "linux")]
+#[test]
+fn games_that_are_there_already_are_on_the_disk_before_they_are_skipped() -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let directory = Directory::new("unsynced-games")?;
+    let path = directory.0.join("games");
+    let text = "[Site \"new\"]\n\n1. e4 1-0\n";
+    let game = pgn::read_single_game(text.as_bytes()).expect("a valid game");
+    store(&path, std::slice::from_ref(&game))?;
+    let id = Some(Database::open(&path).map_err(io::Error::other)?.id());
+    let copy = || copy_games(std::slice::from_ref(&game), &path, &PendingWrite::default());
+    let skip = || {
+        let mut download = PgnBatch::new()?;
+        download.push(text)?;
+        let key = GameKey(&[("Site", |site| Some(site.into()))]);
+        // There is no new game to remember.
+        download.add_new_to_database(&path, id, key, |_| Err(io::ErrorKind::Other.into()))
+    };
+    // Only a new file is written for these, and not the one that holds the games.
+    for (name, add) in [("one", &copy as &(dyn Fn() -> _ + Sync)), ("two", &skip)] {
+        fs::hard_link(&path, directory.0.join(name))?;
+        let refused = refusing(&[(libc::SYS_fsync, libc::EIO)], add);
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EIO));
+        let added = add()?;
+        assert_eq!((added.added, added.skipped), (0, 1));
+        assert_eq!(read(&path).unwrap(), std::slice::from_ref(&game));
+        // The new file has taken the place of the one that the disk may not have.
+        assert_eq!(fs::metadata(&path)?.nlink(), 1);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn games_are_added_through_a_link() -> io::Result<()> {
+    let directory = Directory::new("linked-database")?;
+    let folder = directory.0.join("elsewhere");
+    fs::create_dir(&folder)?;
+    let [path, link] = [folder.join("games"), directory.0.join("link")];
+    store(&path, &[])?;
+    std::os::unix::fs::symlink(&path, &link)?;
+    for (count, moves) in ["1. e4 *\n", "1. d4 *\n"].into_iter().enumerate() {
+        let game = pgn::read_single_game(moves.as_bytes()).expect("a valid game");
+        assert_eq!(
+            copy_games(&[game], &link, &PendingWrite::default())?.added,
+            1
+        );
+        assert_eq!(read(&path).unwrap().len(), count + 1);
+        assert!(link.is_symlink());
+        // The next game needs a new file.
+        fs::hard_link(&path, folder.join(count.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pgn_file_that_has_the_same_bytes_is_saved_again() -> io::Result<()> {
+    let directory = Directory::new("same-pgn")?;
+    let path = directory.0.join("games.pgn");
+    let root = directory.0.join("states");
+    fs::create_dir(&root)?;
+    fs::write(&path, "1. d4 *\n")?;
+    let game = pgn::read_single_game(b"1. e4 *\n").expect("a valid game");
+    let history = || PgnHistory {
+        root: &root,
+        captured_at: 1_767_346_200,
+    };
+    let replace = || replace_pgn_game(&path, NonZeroU64::MIN, &game, None, Some(history()));
+    let restore = || {
+        let stamp = prepare_pgn_restore(&path, &root, 1)?;
+        restore_pgn_state(&path, history(), 1, &stamp)
+    };
+    let fails = [(libc::SYS_fsync, libc::EIO)];
+    replace()?;
+    let states = pgn_states(&path, &root)?.len();
+    assert!(refusing(&fails, replace).is_err());
+    assert_eq!(replace()?, None);
+    assert_eq!(pgn_states(&path, &root)?.len(), states);
+    restore()?;
+    let states = pgn_states(&path, &root)?.len();
+    assert!(refusing(&fails, restore).is_err());
+    restore()?;
+    assert_eq!(pgn_states(&path, &root)?.len(), states);
+    assert_eq!(fs::read(&path)?, b"1. d4 *\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn games_are_added_in_a_folder_that_cannot_be_opened() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = Directory::new("closed-folder")?;
+    let path = directory.0.join("games");
+    let game = pgn::read_single_game(b"1. e4 1-0\n").expect("a valid game");
+    store(&path, std::slice::from_ref(&game))?;
+    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o111))?;
+    let added = append_database_game(&path, &game);
+    fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o755))?;
+    assert!(added?.sync_error.is_none());
+    assert_eq!(read(&path).unwrap().len(), 2);
     Ok(())
 }
 
