@@ -11,7 +11,7 @@ use zobrist_core::shapes::split;
 use crate::comments::without;
 use crate::model::{Content, EVALUATIONS, Model, Node, ROSTER};
 use crate::random::Random;
-use crate::session::{Session, shape_names};
+use crate::session::{Session, same, shape_names};
 use crate::{SOURCES, Step, game};
 
 const COMMENTS: [&str; 20] = [
@@ -197,7 +197,7 @@ pub const EDITS: [(Edit, usize, &str); 32] = [
         "changed NoVariation shifted shifted-far",
     ),
     (Edit::DeleteRest, 2, "changed kept NoSuchPlace"),
-    (Edit::InOneStep, 4, "changed kept refused"),
+    (Edit::InOneStep, 4, "changed kept refused taken-back"),
     (Edit::Undo, 7, "changed false"),
     (Edit::Redo, 5, "changed false"),
     (Edit::Forget, 2, "changed false"),
@@ -572,10 +572,11 @@ impl Session {
         answers(&(), &())
     }
 
-    /// Makes some edits as one. They are compared one by one as well.
+    /// Makes some edits as one. They are compared one by one as well. Now and then the last one
+    /// deletes all moves, so that a step can take back what it did.
     fn make_in_one_step(&mut self, random: &mut Random) -> Result<Answers, String> {
         self.story.push("in one step:".to_owned());
-        let is_refused = random.below(4) == 0;
+        let (is_refused, deletes_all) = (random.below(4) == 0, random.below(3) == 0);
         let end = || if is_refused { Err("refused") } else { Ok(()) };
         let steps: Vec<_> = (0..random.below(4))
             .map(|_| Step::choose(random, false))
@@ -591,15 +592,25 @@ impl Session {
         let editor = self.editor.in_one_step(|editor| {
             mem::swap(editor, &mut inner.editor);
             told = steps.into_iter().try_for_each(|step| inner.take(step));
+            if deletes_all && told.is_ok() {
+                inner.story.push("delete all moves".to_owned());
+                let deleted = inner.editor.delete_rest_at(&Place::default());
+                let model = inner.model.delete_rest(&[]).map(|_| ());
+                told = same("answer", &deleted, &model).and_then(|()| inner.compare());
+            }
             mem::swap(editor, &mut inner.editor);
             end()
         });
         (self.others, self.story, self.tally) = (inner.others, inner.story, inner.tally);
         told?;
+        let was_busy = inner.model.revision > 0;
         let model = self.model.edit(|state| {
             *state = inner.model.now;
             end()
         });
+        if was_busy && deletes_all && model == Ok(false) {
+            self.count("InOneStep", "taken-back");
+        }
         self.story.push("end of the step".to_owned());
         Ok(answers(&editor, &model.map(|_| ())))
     }

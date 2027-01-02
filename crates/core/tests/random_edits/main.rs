@@ -201,6 +201,21 @@ fn the_plain_reader_and_the_library_read_the_same_games() {
     }
 }
 
+/// Long stories hardly ever do this in a game that still has only its tags.
+#[test]
+fn a_step_that_takes_everything_back_leaves_a_refused_start_position() {
+    let others = SOURCES.map(game);
+    let mut taken_back = 0;
+    for seed in 1..=400 {
+        let edit = Edit::InOneStep;
+        let told = tell(SOURCES[1], &others, &[Step { edit, seed }]);
+        let seen = told.unwrap_or_else(|difference| panic!("seed {seed}\n{difference}"));
+        let key = ("InOneStep".to_owned(), "taken-back".to_owned());
+        taken_back += seen.get(&key).copied().unwrap_or_default();
+    }
+    assert!(taken_back >= 20, "only {taken_back} steps did it");
+}
+
 #[test]
 fn random_edits_give_the_same_game_as_a_simple_model() {
     let deep = deep_source();
