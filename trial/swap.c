@@ -14,13 +14,13 @@
 
 static char dir[PATH_MAX], name[PATH_MAX], next[PATH_MAX], aside[PATH_MAX];
 static atomic_int stop;
-static atomic_long opens, missing;
+static atomic_long opens, missing, twice;
 
 static void *reader(void *unused) {
     (void)unused;
     while (!stop) {
         int file = open(name, O_RDONLY);
-        if (file < 0) { if (errno == ENOENT) missing++; }
+        if (file < 0) { if (errno == ENOENT) { missing++; file = open(name, O_RDONLY); if (file < 0) { if (errno == ENOENT) twice++; } else close(file); } }
         else close(file);
         opens++;
     }
@@ -106,8 +106,8 @@ int main(int count, char **words) {
     stop = 1;
     for (int i = 0; i < readers; i++) pthread_join(threads[i], NULL);
     struct statfs drive; statfs(dir, &drive);
-    printf("%-11s readers %d %s: rounds %ld, old file at once %ld, after 20 tries %ld, after 20 ms %ld (right after lstat %ld, folder sync %ld, chmod %ld, old renamed %ld, old removed %ld, never %ld), name missing for writer %ld, for readers %ld of %ld\n",
-        mode, readers, drive.f_fstypename, rounds, stale, later, lasting, healed[0], healed[1], healed[2], healed[3], healed[4], kept, own_missing, (long)missing, (long)opens);
+    printf("%-11s readers %d %s: rounds %ld, old file at once %ld, after 20 tries %ld, after 20 ms %ld (right after lstat %ld, folder sync %ld, chmod %ld, old renamed %ld, old removed %ld, never %ld), name missing for writer %ld, for readers %ld of %ld, also at a second look %ld\n",
+        mode, readers, drive.f_fstypename, rounds, stale, later, lasting, healed[0], healed[1], healed[2], healed[3], healed[4], kept, own_missing, (long)missing, (long)opens, (long)twice);
     unlink(name); rmdir(folder); rmdir(dir);
     return 0;
 }
