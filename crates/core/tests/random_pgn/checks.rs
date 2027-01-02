@@ -29,7 +29,7 @@ pub const KINDS: [&str; 31] = [
     "a problem: FEN",
     "a problem: tag line",
     "a problem: open comment",
-    "a tag cut off behind a backslash",
+    "a tag that ends with a backslash",
     "a tag with a quote",
     "a tag that is not ASCII",
     "a game without moves",
@@ -42,7 +42,7 @@ pub const KINDS: [&str; 31] = [
     "a variation in a variation",
     "a passed turn",
     "a set-up position",
-    "castling by the rules of Chess960",
+    "a start position of Chess960",
     "a text that is one complete game",
     "a text of several complete games",
 ];
@@ -85,24 +85,32 @@ pub fn check(text: &[u8], tally: &mut Tally) -> Result<(), Fault> {
         }
     }
     check_ranges(text, &all)?;
+    check_shared_tags(&all)?;
     let mut count = 0;
     for entry in &all {
-        if let Entry::Game {
-            number,
-            game,
-            problem,
-            ..
-        } = entry
-        {
-            count += 1;
-            if *number != count {
-                return Err(("numbers that do not count up", format!("{all:?}")));
+        match entry {
+            Entry::Game {
+                number,
+                game,
+                problem,
+                ..
+            } => {
+                count += 1;
+                let problem_counts = |problem: &Problem| problem.game_number == count;
+                if *number != count || !problem.as_ref().is_none_or(problem_counts) {
+                    return Err(("numbers that do not count up", format!("{all:?}")));
+                }
+                check_written(game, problem.as_ref().map(|problem| &problem.reason))?;
             }
-            check_written(game, problem.is_none())?;
+            Entry::StrayText { after_game, .. } => {
+                if *after_game != count {
+                    return Err(("text behind another game than counted", format!("{all:?}")));
+                }
+            }
         }
     }
     check_other_readers(text, &all, tally)?;
-    note(text, &all, tally);
+    note(&all, tally);
     Ok(())
 }
 
@@ -134,6 +142,48 @@ fn check_ranges(text: &[u8], all: &[Entry]) -> Result<(), Fault> {
     Ok(())
 }
 
+/// A game has no range only where games share one tag section: a game with only tags whose first
+/// tag name comes again, and the game that this name begins.
+fn check_shared_tags(all: &[Entry]) -> Result<(), Fault> {
+    let first_name = |game: &Game| game.tags().first().map(|tag| tag.name.clone());
+    let gives_up_its_tags = |entry: Option<&Entry>| match entry {
+        Some(Entry::Game {
+            game, range: None, ..
+        }) if matches!(game.main_line(), MainLine::Empty { comments } if comments.is_empty()) => {
+            first_name(game)
+        }
+        _ => None,
+    };
+    for (index, entry) in all.iter().enumerate() {
+        let Entry::Game {
+            game, range: None, ..
+        } = entry
+        else {
+            continue;
+        };
+        let name = first_name(game);
+        let before = index.checked_sub(1).and_then(|before| all.get(before));
+        let follows = name.is_some() && gives_up_its_tags(before) == name;
+        let leads = name.is_some()
+            && gives_up_its_tags(Some(entry)) == name
+            && matches!(all.get(index + 1), Some(Entry::Game { game, range: None, .. })
+                if first_name(game) == name);
+        if !follows && !leads {
+            let details = format!("game {index} of {all:?}");
+            return Err(("a game without a range that shares no tags", details));
+        }
+    }
+    Ok(())
+}
+
+/// The value of the first tag of the first game.
+pub fn first_tag_value(text: &[u8]) -> Option<String> {
+    entries(text).into_iter().find_map(|entry| match entry {
+        Entry::Game { game, .. } => game.tags().first().map(|tag| tag.value.clone()),
+        Entry::StrayText { .. } => None,
+    })
+}
+
 /// Whether the text is only white space and byte order marks, as the reader sees them.
 fn is_blank(mut text: &[u8]) -> bool {
     while let [b' ' | b'\t' | b'\r' | b'\n', rest @ ..] | [0xef, 0xbb, 0xbf, rest @ ..] = text {
@@ -142,7 +192,11 @@ fn is_blank(mut text: &[u8]) -> bool {
     text.is_empty()
 }
 
-fn check_written(game: &Game, is_clean: bool) -> Result<(), Fault> {
+/// Every game that the reader makes from these short texts can be written, also one that it read
+/// with a problem. That is kept here on purpose. It is no promise for every `Game`: `write_game`
+/// may refuse tags that do not give the start position, and tags or comments that the reader
+/// cannot keep.
+fn check_written(game: &Game, before: Option<&Reason>) -> Result<(), Fault> {
     let mut written = Vec::new();
     if let Err(error) = write_game(game, &mut written) {
         let details = format!("{error}\n{game:?}");
@@ -164,8 +218,16 @@ fn check_written(game: &Game, is_clean: bool) -> Result<(), Fault> {
         let details = format!("{}\nbefore: {game:?}\nafter:  {read:?}", lossy(&written));
         return Err(("another game after it is written and read", details));
     }
-    // A FEN tag that gives no position stays in the game, and so does its problem.
-    let stays = |problem: &Problem| !is_clean && problem.reason == Reason::InvalidFen;
+    // A FEN tag that gives no position stays in the game, and so does its problem. No other
+    // problem is left, and none comes up that the first reading did not have.
+    let has_fen = game.tags().iter().any(|tag| tag.name == "FEN");
+    let stays =
+        |problem: &Problem| before.is_some() && has_fen && problem.reason == Reason::InvalidFen;
+    let is_gone = before == Some(&Reason::InvalidFen) && problem.is_none();
+    if is_gone {
+        let details = format!("{}\n{game:?}", lossy(&written));
+        return Err(("the problem of an unreadable FEN tag is gone", details));
+    }
     if !problem.as_ref().is_none_or(stays) || !left_out.is_empty() {
         let details = format!("{problem:?}, left out: {left_out}\n{}", lossy(&written));
         return Err(("written with a problem", details));
@@ -208,7 +270,7 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
     Ok(())
 }
 
-fn note(text: &[u8], all: &[Entry], tally: &mut Tally) {
+fn note(all: &[Entry], tally: &mut Tally) {
     let mut seen = |kind: &'static str, is_seen: bool| {
         if is_seen {
             *tally.entry(kind).or_default() += 1;
@@ -237,7 +299,7 @@ fn note(text: &[u8], all: &[Entry], tally: &mut Tally) {
             seen("a game without a problem", true);
             let lacks_text = !left_out.is_empty();
             seen("a game that lacks text without a problem", lacks_text);
-            note_content(text, game, &mut seen);
+            note_content(game, &mut seen);
             continue;
         };
         let reason = match &problem.reason {
@@ -258,12 +320,12 @@ fn note(text: &[u8], all: &[Entry], tally: &mut Tally) {
     }
 }
 
-fn note_content(text: &[u8], game: &Game, seen: &mut impl FnMut(&'static str, bool)) {
+fn note_content(game: &Game, seen: &mut impl FnMut(&'static str, bool)) {
     for tag in game.tags() {
-        let line = format!("\"{}\n", tag.value);
-        let is_cut_off = text.windows(line.len()).any(|part| part == line.as_bytes());
-        let is_behind_backslash = is_cut_off && tag.value.ends_with('\\');
-        seen("a tag cut off behind a backslash", is_behind_backslash);
+        seen(
+            "a tag that ends with a backslash",
+            tag.value.ends_with('\\'),
+        );
         seen("a tag with a quote", tag.value.contains('"'));
         seen("a tag that is not ASCII", !tag.value.is_ascii());
     }
@@ -274,7 +336,7 @@ fn note_content(text: &[u8], game: &Game, seen: &mut impl FnMut(&'static str, bo
     let start = game.start_position();
     seen("a set-up position", *start != ChessPosition::default());
     let is_chess960 = start.castling_rules() == CastlingRules::Chess960;
-    seen("castling by the rules of Chess960", is_chess960);
+    seen("a start position of Chess960", is_chess960);
     note_line(game.steps(), 0, seen);
 }
 

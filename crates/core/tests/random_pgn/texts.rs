@@ -161,6 +161,7 @@ pub fn text(random: &mut Random) -> Vec<u8> {
             text.truncate(MOST_BYTES);
         }
     }
+    text.truncate(MOST_BYTES);
     text
 }
 

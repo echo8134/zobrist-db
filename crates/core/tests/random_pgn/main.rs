@@ -59,8 +59,9 @@ fn number(name: &str, usual: u64) -> u64 {
 fn games_in_random_texts_are_written_and_read_again_unchanged() {
     let first = number("RANDOM_PGN_SEED", 1);
     let count = number("RANDOM_PGN_TEXTS", TEXTS);
+    assert!(count > 0, "RANDOM_PGN_TEXTS=0 would check nothing");
     let mut tally = Tally::new();
-    for seed in first..first + count {
+    for seed in (0..count).map(|step| first.wrapping_add(step)) {
         let text = texts::text(&mut Random(seed));
         let report = fault(&text, &mut tally).map(|(what, _)| {
             let text = reduced(text, what);
@@ -84,6 +85,25 @@ fn games_in_random_texts_are_written_and_read_again_unchanged() {
         assert!(
             missing.is_empty(),
             "{missing:?} never came up in {tally:#?}"
+        );
+    }
+}
+
+/// The random texts reach these cases only now and then. Here each one is certain.
+#[test]
+fn a_tag_that_is_cut_off_behind_a_backslash_ends_with_its_line() {
+    for (text, value) in [
+        (&b"[\"\\\n\n"[..], "\\"),
+        (b"[White \"A\\\n\n1. e4 *\n", "A\\"),
+        (b"[White \"A\\\r\n\r\n1. e4 *\r\n", "A\\"),
+    ] {
+        let shown = text.escape_ascii();
+        let fault = checks::check(text, &mut Tally::new());
+        assert_eq!(fault, Ok(()), "{shown}");
+        assert_eq!(
+            checks::first_tag_value(text).as_deref(),
+            Some(value),
+            "{shown}"
         );
     }
 }
