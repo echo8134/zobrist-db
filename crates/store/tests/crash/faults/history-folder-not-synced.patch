@@ -4,7 +4,7 @@ Noticed by: unsynced_folder_history
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -275,7 +275,6 @@
+@@ -276,7 +276,6 @@
          // A folder that holds a state has been through this.
          #[cfg(unix)]
          if previous.is_empty() {
