@@ -1625,6 +1625,51 @@ fn many_equal_states_in_a_row_count_as_one() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+/// One changed bit can turn a kept version into the one that the file has now. Its number must not
+/// stand for another version then.
+#[test]
+fn a_damaged_state_never_counts_as_equal() -> io::Result<()> {
+    const NOW: &[u8] = b"[White \"Ada\"]\n\n1. e4 *\n";
+    let root = target("damaged-equal-state");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, b"[White \"Ada\"]\n\n1. d4 *\n")?;
+    let new = game(NEW_GAME)?;
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    let folder = fs::read_dir(root.join("pgn-history"))?
+        .next()
+        .ok_or_else(|| io::Error::other("no history"))??
+        .path();
+    let state = |number: u64| folder.join(format!("{number}.state"));
+    let numbers = || -> io::Result<Vec<u64>> {
+        let states = pgn_states(&file, &root)?;
+        Ok(states.iter().map(|state| state.number).collect())
+    };
+    let mut damaged = fs::read(state(1))?;
+    damaged.truncate(28);
+    damaged.extend(NOW);
+    fs::write(state(1), &damaged)?;
+    fs::write(&file, NOW)?;
+    stop_a_save(&file, &new, history(&root))?;
+    assert_eq!(numbers()?, [2, 1]);
+    assert_eq!(fs::read(state(1))?, damaged);
+    prepare_pgn_restore(&file, &root, 1).unwrap_err();
+
+    // Between equal states it ends the row.
+    for number in [3, 5] {
+        fs::copy(state(2), state(number))?;
+    }
+    fs::write(state(4), &damaged)?;
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    assert_eq!(numbers()?, [5, 4, 3, 2, 1]);
+    assert_eq!(fs::read(state(4))?, damaged);
+    prepare_pgn_restore(&file, &root, 4).unwrap_err();
+    for number in [2, 3, 5] {
+        prepare_pgn_restore(&file, &root, number)?;
+    }
+    fs::remove_dir_all(root)
+}
+
 #[test]
 fn refuses_a_save_and_restore_while_another_handle_holds_the_history_lock() -> io::Result<()> {
     let root = target("held-history-lock");
