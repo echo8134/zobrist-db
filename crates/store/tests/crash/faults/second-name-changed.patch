@@ -4,12 +4,12 @@ Noticed by: two_names_small
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -341,7 +341,7 @@ fn open_alone(path: &Path) -> io::Result<Option<File>> {
-         return Err(io::ErrorKind::PermissionDenied.into());
-     }
-     // The games under a second name of the file must stay as they are.
--    Ok((links == 1).then_some(file))
-+    Ok(Some(file))
+@@ -373,7 +373,7 @@ fn keep_alone(path: &Path, file: File) -> io::Result<(Locked, bool)> {
+     let names = winapi_util::file::information(&file)?.number_of_links();
+     #[cfg(unix)]
+     let names = std::os::unix::fs::MetadataExt::nlink(&found);
+-    Ok((file, names == 1))
++    Ok((file, names > 0))
  }
  
  /// Opens a collection that a new file will replace. Returns also what it looks like now.
