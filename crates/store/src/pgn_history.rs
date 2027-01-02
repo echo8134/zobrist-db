@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use crc32fast::Hasher;
 
+#[cfg(unix)]
+use crate::compose::file_identity;
 use crate::pgn_file::{
     Staged, content_version, list_changed, open, resolve_file, stage_without_game,
 };
@@ -126,45 +128,61 @@ fn state_error(path: &Path) -> io::Error {
 }
 
 impl StateFolder {
+    /// Finds the folder of this file. Files with the same key have numbered folders, and a missing
+    /// one, for example after a power cut, does not hide those after it.
     fn open(root: &Path, destination: &Path, create: bool) -> Result<Option<Self>, HistoryFailure> {
         let parent = root.join("pgn-history");
         let owner = destination.as_os_str().as_encoded_bytes();
         let key = format!("{:08x}", crc32fast::hash(owner));
         let deadline = Instant::now() + Duration::from_secs(5);
-        #[cfg(unix)]
-        let sync = |folder: &Path| File::open(folder)?.sync_all();
-        #[cfg(not(unix))]
-        let sync = |_: &Path| io::Result::Ok(());
-        for collision in 0_u64.. {
-            let name = if collision == 0 {
-                key.clone()
-            } else {
-                format!("{key}-{collision}")
+        let wait = || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(PgnWriteConflict::HistoryLocked.into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            Ok(())
+        };
+        let (mut collision, mut free) = (0, None);
+        loop {
+            let name = |collision| match collision {
+                0 => parent.join(&key),
+                _ => parent.join(format!("{key}-{collision}")),
             };
-            let path = parent.join(name);
+            let path = name(collision);
             let failed = |reason| HistoryFailure {
-                path: path.clone(),
+                path: name(collision),
                 reason,
             };
-            if !path.try_exists().map_err(failed)? {
+            if is_free(&path).map_err(failed)? {
+                let first = free.unwrap_or(collision);
+                if let Some(next) = next_collision(&parent, &key, collision).map_err(failed)? {
+                    (collision, free) = (next, Some(first));
+                    continue;
+                }
                 if !create {
                     return Ok(None);
                 }
                 fs::create_dir_all(&parent).map_err(failed)?;
-                let staging = StagingDirectory::beside(&path).map_err(failed)?;
-                let mut identity = File::create_new(staging.0.join("owner")).map_err(failed)?;
-                identity.write_all(owner).map_err(failed)?;
-                identity.sync_all().map_err(failed)?;
-                drop(identity);
-                sync(&staging.0).map_err(failed)?;
-                // Racing creators publish a whole folder, including the immutable owner.
+                // A file gets a folder in there only after this, so later saves need no such sync.
+                #[cfg(unix)]
+                if let Err(error) = sync_name(&parent) {
+                    // What a failed sync has lost no later one saves, so the next save has to write
+                    // the name again. This does nothing if another file has its folder there.
+                    fs::remove_dir(&parent).ok();
+                    return Err(failed(error));
+                }
+                // Racing creators publish a whole folder, including the immutable owner. All of them
+                // take the first free place, and no place becomes free again while programs run.
+                let path = name(first);
+                let staging = staged_folder(&path, owner).map_err(failed)?;
                 if let Err(error) = fs::rename(&staging.0, &path)
-                    && !path.is_dir()
+                    && is_free(&path).map_err(failed)?
                 {
                     return Err(failed(error));
                 }
-                // Each change syncs what is in this folder, but not the names that lead to it.
-                sync(&parent).and_then(|()| sync(root)).map_err(failed)?;
+                (collision, free) = (first, None);
+                continue;
             }
             let owner_path = path.join("owner");
             let unreadable_owner = |reason| HistoryFailure {
@@ -185,11 +203,22 @@ impl StateFolder {
                     Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Interrupted => {}
                     Err(TryLockError::Error(error)) => return Err(failed(error)),
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(failed(PgnWriteConflict::HistoryLocked.into()));
+                wait().map_err(failed)?;
+            }
+            // While this waited for the lock, another program may have put a new folder there.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let current = match fs::metadata(&owner_path) {
+                    Ok(current) => Some([current.dev(), current.ino()]),
+                    Err(error) if error.kind() == ErrorKind::NotFound => None,
+                    Err(error) => return Err(unreadable_owner(error)),
+                };
+                if current != Some(file_identity(&identity).map_err(unreadable_owner)?) {
+                    drop(identity);
+                    wait().map_err(failed)?;
+                    continue;
                 }
-                std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             let mut stored_owner = Vec::new();
             (&mut *identity)
@@ -202,11 +231,8 @@ impl StateFolder {
                     _owner_lock: identity,
                 }));
             }
+            collision += 1;
         }
-        Err(HistoryFailure {
-            path: parent,
-            reason: io::Error::other("No history folder is available."),
-        })
     }
 
     fn numbers(&self) -> io::Result<Vec<u64>> {
@@ -230,6 +256,30 @@ impl StateFolder {
         self.path.join(format!("{number}.state"))
     }
 
+    /// Waits until the name of this folder is on the disk, before it gets its first state.
+    #[cfg(unix)]
+    fn sync_name(&self) -> io::Result<()> {
+        let synced = sync_name(&self.path);
+        #[cfg(target_os = "linux")]
+        if synced.is_err() {
+            self.write_name_again().ok();
+        }
+        synced
+    }
+
+    /// Lets a new folder take the place of this one, so that the next save syncs a name that was
+    /// written again. It is never missing meanwhile, or another file with the same key could take
+    /// its place. Where this fails, the next save only syncs the name again. So it is on macOS,
+    /// where a name can go on opening the earlier file for a moment after an exchange.
+    #[cfg(target_os = "linux")]
+    fn write_name_again(&self) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let owner = fs::read(self.path.join("owner"))?;
+        let new = staged_folder(&self.path, &owner)?;
+        renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
+        Ok(())
+    }
+
     fn capture(
         &self,
         old: &mut File,
@@ -240,6 +290,11 @@ impl StateFolder {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let previous = self.numbers()?;
+        // A folder that holds a state has been through this.
+        #[cfg(unix)]
+        if previous.is_empty() {
+            self.sync_name()?;
+        }
         let number = previous
             .first()
             .copied()
@@ -279,6 +334,52 @@ impl StateFolder {
         }
         Ok(capture)
     }
+}
+
+/// A new folder with its owner, beside the place where it belongs.
+fn staged_folder(path: &Path, owner: &[u8]) -> io::Result<StagingDirectory> {
+    let staging = StagingDirectory::beside(path)?;
+    let mut identity = File::create_new(staging.0.join("owner"))?;
+    identity.write_all(owner)?;
+    identity.sync_all()?;
+    #[cfg(unix)]
+    File::open(&staging.0)?.sync_all()?;
+    Ok(staging)
+}
+
+/// Whether a new folder can take this place. A power cut can leave an empty one there.
+fn is_free(folder: &Path) -> io::Result<bool> {
+    if folder.join("owner").try_exists()? {
+        return Ok(false);
+    }
+    match fs::read_dir(folder) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// The number of the next folder with this key.
+fn next_collision(parent: &Path, key: &str, after: u64) -> io::Result<Option<u64>> {
+    let entries = match fs::read_dir(parent) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    let mut next = None;
+    for entry in entries {
+        let name = entry?.file_name();
+        let number = name.to_str().and_then(|name| name.strip_prefix(key));
+        let number = number.and_then(|number| number.strip_prefix('-')?.parse::<u32>().ok());
+        let number = number.map(u64::from).filter(|number| *number > after);
+        next = next.into_iter().chain(number).min();
+    }
+    Ok(next)
+}
+
+/// Waits until the name of this folder is on the disk.
+#[cfg(unix)]
+fn sync_name(folder: &Path) -> io::Result<()> {
+    crate::Folder::of(folder)?.sync()
 }
 
 struct Capture {

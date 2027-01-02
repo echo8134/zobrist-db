@@ -1373,6 +1373,143 @@ fn keeps_distinct_owners_when_two_path_keys_collide() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+/// A power cut can take the folder of the first file, or only what is in it.
+#[test]
+fn a_missing_history_folder_hides_no_other_with_the_same_key() -> io::Result<()> {
+    for empty in [false, true] {
+        let root = target(&format!("gap-before-history-{empty}"));
+        fs::create_dir(&root)?;
+        // A file that does not exist yet gets its key from the path as it is given, also below a link.
+        let root = root.canonicalize()?;
+        let first = root.join("587fd3befe5c6ffa.pgn");
+        let second = root.join("e2f3679cc5968d27.pgn");
+        fs::write(&second, OLD_GAME)?;
+        let new = game(NEW_GAME)?;
+        add_pgn_game(&first, &new, Some(history(&root)))?;
+        add_pgn_game(&second, &new, Some(history(&root)))?;
+        let folders = || -> io::Result<Vec<PathBuf>> {
+            let folders = fs::read_dir(root.join("pgn-history"))?;
+            let mut folders: Vec<_> = folders
+                .map(|entry| Ok(entry?.path()))
+                .collect::<io::Result<_>>()?;
+            folders.sort();
+            Ok(folders)
+        };
+        let before = folders()?;
+        assert_eq!(before.len(), 2);
+        fs::remove_dir_all(&before[0])?;
+        if empty {
+            fs::create_dir(&before[0])?;
+        }
+
+        assert_eq!(pgn_states(&second, &root)?.len(), 1);
+        assert_eq!(pgn_states(&first, &root)?.len(), 0);
+        add_pgn_game(&second, &new, Some(history(&root)))?;
+        assert_eq!(pgn_states(&second, &root)?.len(), 2);
+        assert!(!before[0].join("owner").exists());
+        add_pgn_game(&first, &new, Some(history(&root)))?;
+        assert_eq!(pgn_states(&first, &root)?.len(), 1);
+        assert_eq!(folders()?, before);
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+/// A program of its own, which may open only few files.
+#[cfg(unix)]
+#[test]
+fn a_lookup_and_a_save_end_when_no_more_files_can_be_opened() -> io::Result<()> {
+    let output = process::Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+        .arg(env::current_exe()?)
+        .args(["--exact", "with_few_open_files", "--ignored"])
+        .output()?;
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "another test runs it"]
+fn with_few_open_files() -> io::Result<()> {
+    let root = target("few-open-files");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let new = game(NEW_GAME)?;
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    let (mut held, mut games) = (Vec::new(), 2);
+    for free in 0..16 {
+        while let Ok(nothing) = fs::File::open("/dev/null") {
+            held.push(nothing);
+        }
+        held.truncate(held.len().saturating_sub(free));
+        let (send, receive) = std::sync::mpsc::channel();
+        let (path, data, game) = (file.clone(), root.clone(), new.clone());
+        // If it never ends, this program still does.
+        std::thread::spawn(move || {
+            let states = pgn_states(&path, &data).is_ok();
+            let saved = add_pgn_game(&path, &game, Some(history(&data))).is_ok();
+            send.send((states, saved)).ok();
+        });
+        let answer = receive.recv_timeout(std::time::Duration::from_secs(10));
+        let no_answer = |_| io::Error::other(format!("no answer with {free} free files"));
+        let (_, saved) = answer.map_err(no_answer)?;
+        held.clear();
+        games += u64::from(saved);
+        assert_eq!(list_pgn_games(&file)?.0.len() as u64, games);
+    }
+    assert!(games > 2, "no save had enough files");
+    fs::remove_dir_all(root)
+}
+
+/// The save waits for the lock of a folder that another program then puts a new one in place of. It
+/// must not write into the new one, whose lock somebody else holds.
+#[cfg(unix)]
+#[test]
+fn a_save_that_waited_for_an_old_history_folder_leaves_the_new_one_alone() -> io::Result<()> {
+    let root = target("replaced-history-folder");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let (old, new) = (game(OLD_GAME)?, game(NEW_GAME)?);
+    replace_pgn_game(&file, number(1)?, &new, Some(&old), Some(history(&root)))?;
+    let histories = root.join("pgn-history");
+    let folder = fs::read_dir(&histories)?.next().unwrap()?.path();
+    let before = fs::read(&file)?;
+
+    let old_lock = fs::File::open(folder.join("owner"))?;
+    old_lock.lock()?;
+    let (saved, new_lock) = std::thread::scope(|scope| {
+        let save = scope
+            .spawn(|| replace_pgn_game(&file, number(1)?, &old, Some(&new), Some(history(&root))));
+        // If the save has not reached the lock by then, it waits for the new one and is refused too.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let other = histories.join("other");
+        fs::create_dir(&other)?;
+        fs::copy(folder.join("owner"), other.join("owner"))?;
+        let new_lock = fs::File::open(other.join("owner"))?;
+        new_lock.lock()?;
+        fs::rename(&folder, root.join("old"))?;
+        fs::rename(&other, &folder)?;
+        old_lock.unlock()?;
+        io::Result::Ok((save.join().unwrap(), new_lock))
+    })?;
+    let error = saved.unwrap_err();
+    assert_eq!(
+        zobrist_store::PgnWriteConflict::from_io_error(&error),
+        Some(zobrist_store::PgnWriteConflict::HistoryLocked)
+    );
+    assert_eq!(fs::read(&file)?, before);
+    assert_eq!(fs::read_dir(&folder)?.count(), 1, "only the owner");
+    drop(new_lock);
+    replace_pgn_game(&file, number(1)?, &old, Some(&new), Some(history(&root)))?;
+    assert_eq!(pgn_states(&file, &root)?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn refuses_a_save_and_restore_while_another_handle_holds_the_history_lock() -> io::Result<()> {
     let root = target("held-history-lock");
