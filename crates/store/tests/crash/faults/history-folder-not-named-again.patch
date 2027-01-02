@@ -5,11 +5,11 @@ Noticed by: unsynced_folder_history
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -258,7 +258,6 @@
-             use rustix::fs::{CWD, RenameFlags, renameat_with};
-             let owner = fs::read(self.path.join("owner"))?;
-             let new = staged_folder(&self.path, &owner)?;
--            renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
-         }
-         synced
+@@ -276,7 +276,6 @@
+         use rustix::fs::{CWD, RenameFlags, renameat_with};
+         let owner = fs::read(self.path.join("owner"))?;
+         let new = staged_folder(&self.path, &owner)?;
+-        renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
+         Ok(())
      }
+ 

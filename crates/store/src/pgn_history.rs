@@ -256,22 +256,28 @@ impl StateFolder {
         self.path.join(format!("{number}.state"))
     }
 
-    /// Waits until the name of this folder is on the disk, before it gets its first state. If that
-    /// fails, a new folder takes its place, so that the next save syncs a name that was written
-    /// again. It is never missing meanwhile, or another file with the same key could take its place.
-    /// Where two folders cannot be exchanged, the next save only syncs the name again. So it is on
-    /// macOS, where a name can go on opening the earlier file for a moment after an exchange.
+    /// Waits until the name of this folder is on the disk, before it gets its first state.
     #[cfg(unix)]
     fn sync_name(&self) -> io::Result<()> {
         let synced = sync_name(&self.path);
         #[cfg(target_os = "linux")]
         if synced.is_err() {
-            use rustix::fs::{CWD, RenameFlags, renameat_with};
-            let owner = fs::read(self.path.join("owner"))?;
-            let new = staged_folder(&self.path, &owner)?;
-            renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
+            self.write_name_again().ok();
         }
         synced
+    }
+
+    /// Lets a new folder take the place of this one, so that the next save syncs a name that was
+    /// written again. It is never missing meanwhile, or another file with the same key could take
+    /// its place. Where this fails, the next save only syncs the name again. So it is on macOS,
+    /// where a name can go on opening the earlier file for a moment after an exchange.
+    #[cfg(target_os = "linux")]
+    fn write_name_again(&self) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let owner = fs::read(self.path.join("owner"))?;
+        let new = staged_folder(&self.path, &owner)?;
+        renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
+        Ok(())
     }
 
     fn capture(

@@ -5,7 +5,7 @@ Noticed by: unsynced_folder_history
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -161,7 +161,6 @@
+@@ -169,7 +169,6 @@
                  if let Err(error) = sync_name(&parent) {
                      // What a failed sync has lost no later one saves, so the next save has to write
                      // the name again. This does nothing if another file has its folder there.
