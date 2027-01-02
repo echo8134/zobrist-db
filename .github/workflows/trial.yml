@@ -1,0 +1,42 @@
+name: trial
+on:
+  push:
+    branches: ['trial/row-mac-pgn']
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache: false
+          rustflags: ""
+      - name: Repeat the tests with several programs
+        shell: bash
+        run: |
+          cargo test --locked -p zobrist-store --test crash --no-run
+          end=$((SECONDS + 1080)) least=1200
+          for lane in 1 2 3; do
+            ( round=0; while (( SECONDS < end )); do round=$((round + 1)); log="lane$lane-$round.log"
+                if cargo test -q --locked -p zobrist-store --test crash -- several_ > "$log" 2>&1 &&
+                  grep -aq "test result: ok. [23] passed; 0 failed" "$log"; then
+                  rm "$log"
+                fi
+                echo "$round" > "rounds$lane"
+              done ) &
+          done; wait
+          failed=$(find . -maxdepth 1 -name 'lane*.log' | wc -l | tr -d ' ')
+          all=$(( $(cat rounds1) + $(cat rounds2) + $(cat rounds3) ))
+          for log in lane*.log; do
+            if [ -e "$log" ]; then echo "::group::FAILED $log"; cat "$log"; echo "::endgroup::"; fi
+          done
+          echo "RESULT: $failed of $all rounds failed, at least $least were asked for"
+          (( failed == 0 && all >= least )) || { echo "VERDICT: failed"; exit 1; }
+          echo "VERDICT: passed"

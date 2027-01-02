@@ -80,8 +80,16 @@ impl Running {
         fs::write(report, "")?;
         let mut command = saver(&format!("killed {task}"), root, report)?;
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        let running = Self(command.spawn()?);
+        let mut running = Self(command.spawn()?);
         while !fs::read_to_string(report)?.starts_with("start\n") {
+            // It can also have started and ended since the report was read. Then the kill fails.
+            if let Some(status) = running.0.try_wait()?
+                && fs::read_to_string(report)?.is_empty()
+            {
+                return Err(
+                    format!("the program ended before its first save with {status}").into(),
+                );
+            }
             thread::sleep(Duration::from_micros(200));
         }
         Ok(running)
@@ -170,6 +178,10 @@ pub fn kill(name: &str) -> Result<Counts> {
                 ))
             };
             killed.map_err(|error| context(format!("{error}, {text}")))?;
+            // The kill can come before a program that gave up has ended by itself.
+            if let Some(failure) = text.lines().find(|line| !["start", "done"].contains(line)) {
+                return Err(context(failure.to_owned()));
+            }
             let done = step + text.lines().filter(|line| *line == "done").count() as u64;
             let games = read(&root, file).map_err(|error| context(error.to_string()))?;
             let fits = |steps| -> Result<bool> {
@@ -206,6 +218,64 @@ const VERSIONS: [u64; 2] = [1, 2];
 
 fn own_game(writer: u64, number: u64, version: u64) -> Result<Game> {
     game(writer * 100_000 + number, version, 30)
+}
+
+/// Only for the trial: which file opens under the name, which one the folder lists there, and which
+/// games are in every file, also in the leftovers. Then the same a moment later.
+fn look(root: &Path, name: &str) -> String {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    let id = |path: &Path| match fs::File::open(path).and_then(|file| file.metadata()) {
+        Ok(file) => format!("file {} with {} bytes", file.ino(), file.len()),
+        Err(error) => format!("no file ({error})"),
+    };
+    let held = |path: &Path| {
+        let games = if name == PGN {
+            fs::read(path)
+                .map_err(Into::into)
+                .and_then(|bytes| plan::read_pgn(&bytes))
+        } else {
+            plan::read_database(path).map_err(Into::into)
+        };
+        let games = match games {
+            Ok(games) => games,
+            Err(error) => return format!("unreadable: {error}"),
+        };
+        let called = |game: &Game| {
+            for writer in [1, 2, 3, 9] {
+                for number in 0..40 {
+                    for version in VERSIONS {
+                        if own_game(writer, number, version).is_ok_and(|own| own == *game) {
+                            return format!("{writer}/{number}/{version}");
+                        }
+                    }
+                }
+            }
+            "start".to_owned()
+        };
+        games.iter().map(called).collect::<Vec<_>>().join(" ")
+    };
+    let mut text = Vec::new();
+    for moment in ["now", "after 300 ms"] {
+        let path = root.join(name);
+        text.push(format!("{moment} the name opens {}", id(&path)));
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let (path, listed) = (entry.path(), entry.ino());
+                if path.is_dir() {
+                    if !path.ends_with("tmp") && !path.ends_with("data") {
+                        folders.push(path);
+                    }
+                    continue;
+                }
+                let short = path.strip_prefix(root).unwrap_or(&path).display();
+                let (id, held) = (id(&path), held(&path));
+                text.push(format!("{short} is listed as {listed}, opens {id}: {held}"));
+            }
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    text.join(" | ").replace('\n', " ")
 }
 
 /// Adds games and replaces each of them once, while others do the same in this file. After every
@@ -250,7 +320,9 @@ fn save_beside_others(kind: &str, writer: u64, from: u64, root: &Path) -> Result
             let found = read(root, name)?;
             let at = usize::try_from(place.get() - 1)?;
             if found.get(at) != Some(&new) {
-                return report(&format!("missing {number} {version}"));
+                let place = at + 1;
+                report(&format!("missing {number} {version} at {place}"))?;
+                return report(&format!("look {}", look(root, name)));
             }
             if let Err(error) = check_folder(root, name) {
                 return report(&format!("stray {error}"));
@@ -285,17 +357,28 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
             let task = format!("both-{kind} {writer} 0");
             running.insert(writer, Running::start(&task, &root, &reports)?);
         }
-        for (_, program) in running {
+        let fail =
+            |problem: String| fault(format!("{name}: {problem}. LOOK {}", look(&root, file)));
+        for (writer, program) in running {
             let end = Instant::now() + Duration::from_micros(random.below(25_000) as u64);
             while Instant::now() < end {
                 // Meanwhile the player opens the database.
                 if file == DATABASE {
                     Database::open(&root.join(file))
-                        .map_err(|error| fault(format!("{name}: opened during a save: {error}")))?;
+                        .map_err(|error| fail(format!("opened during a save: {error}")))?;
                     *counts.entry("openings").or_default() += 1;
                 } else {
                     thread::sleep(Duration::from_micros(100));
                 }
+            }
+            // One that misses its game looks around first.
+            let said = folder.beside(&format!("report-{writer}"));
+            for _ in 0..500 {
+                let said = fs::read_to_string(&said)?;
+                if !said.contains("\nmissing ") || said.contains("\nlook ") {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
             }
             program.kill().map_err(|error| {
                 let all: Vec<_> = (1..=writers)
@@ -316,35 +399,45 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
         let games = if start.is_empty() && !root.join(file).try_exists()? {
             Vec::new()
         } else {
-            read(&root, file).map_err(|error| fault(format!("{name}: {error}")))?
+            read(&root, file).map_err(|error| fail(error.to_string()))?
         };
         if games.get(..start.len()) != Some(&start[..]) {
-            return Err(fault(format!("{name}: the first games have changed")));
+            return Err(fail("the first games have changed".to_owned()));
         }
-        check_folder(&root, file).map_err(|error| fault(format!("{name}: {error}")))?;
+        check_folder(&root, file).map_err(|error| fail(error.to_string()))?;
         let mut others = games[start.len()..].to_vec();
         for writer in 1..=writers {
             let text = fs::read_to_string(folder.beside(&format!("report-{writer}")))?;
             take_games_of(writer, &text, &mut others, &mut counts)
-                .map_err(|problem| fault(format!("{name}: {problem}. {text}")))?;
+                .map_err(|problem| fail(format!("{problem}. {text}")))?;
         }
         if !others.is_empty() {
-            return Err(fault(format!(
-                "{name}: {} games that nobody saved so",
-                others.len()
-            )));
+            return Err(fail(format!("{} games that nobody saved so", others.len())));
         }
         // The next save works and removes what the killed programs left.
         let extra = own_game(9, 0, 1)?;
         let path = root.join(file);
         if file == PGN {
-            add_pgn_game(&path, &extra, None)?;
+            add_pgn_game(&path, &extra, None).map_err(|error| fail(error.to_string()))?;
         } else {
-            append_database_game(&path, &extra)?;
+            append_database_game(&path, &extra).map_err(|error| fail(error.to_string()))?;
         }
-        if read(&root, file)? != [games, vec![extra]].concat() {
+        let after = read(&root, file).map_err(|error| fail(error.to_string()))?;
+        if after != [games.clone(), vec![extra.clone()]].concat() {
+            let gone = games.iter().filter(|game| !after.contains(game)).count();
+            let more = after
+                .iter()
+                .filter(|game| !games.contains(game) && **game != extra)
+                .count();
+            thread::sleep(Duration::from_millis(200));
+            let again = read(&root, file)?;
             return Err(fault(format!(
-                "{name}: the next save has changed other games"
+                "{name}: the next save has changed other games: DIFF {} before, {} after, {gone} of the earlier ones gone, {more} more that were not seen before, own game there {}, read again {} with own game {}",
+                games.len(),
+                after.len(),
+                after.contains(&extra),
+                again.len(),
+                again.contains(&extra)
             )));
         }
         if root.join(lock_of(file)).try_exists()? {
@@ -355,7 +448,8 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
 }
 
 /// Takes the games out that this program has saved. Each has to be there once as it was reported, or
-/// as the program was saving it when it ended.
+/// as the program was saving it when it ended. What the program itself found wrong after a save
+/// counts even if the file is right by now.
 fn take_games_of(
     writer: u64,
     text: &str,
@@ -375,7 +469,8 @@ fn take_games_of(
                 told.entry(number.parse()?).or_default()[1] = version.parse()?;
             }
             ["refused", ..] => *counts.entry("refused-saves").or_default() += 1,
-            _ => {}
+            ["start"] => {}
+            _ => return Err(format!("program {writer} reported: {line}").into()),
         }
     }
     for (number, versions) in told {
