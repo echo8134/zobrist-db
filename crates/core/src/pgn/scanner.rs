@@ -567,25 +567,25 @@ impl<R: Read> Scanner<R> {
     }
 
     fn comment(&mut self) -> io::Result<Token<'_>> {
-        let bytes = self.peek(MARKED_TAG_LINE.len())?;
-        if bytes.is_empty() {
-            self.in_comment = false;
-            return Ok(Token::UnclosedComment(self.last_non_space));
+        let length = self.length_until(|byte| byte == b'}')?;
+        if length > 0 {
+            return Ok(Token::Comment(self.take(length), false));
         }
-        if bytes.starts_with(MARKED_TAG_LINE.as_bytes()) {
-            self.take(BOM.len());
-            return Ok(Token::CommentBreak);
+        match self.peek(1)? {
+            [] => {
+                self.in_comment = false;
+                Ok(Token::UnclosedComment(self.last_non_space))
+            }
+            [b'}', ..] => {
+                self.take(1);
+                self.in_comment = false;
+                Ok(Token::Comment(&[], true))
+            }
+            _ => {
+                self.take(BOM.len());
+                Ok(Token::CommentBreak)
+            }
         }
-        let length = bytes
-            .iter()
-            .enumerate()
-            .position(|(index, byte)| *byte == b'}' || (index > 0 && *byte == BOM[0]))
-            .unwrap_or(bytes.len());
-        if bytes.get(length) == Some(&b'}') {
-            self.in_comment = false;
-            return Ok(Token::Comment(&self.take(length + 1)[..length], true));
-        }
-        Ok(Token::Comment(self.take(length), false))
     }
 
     fn line_comment(&mut self) -> io::Result<Token<'_>> {
