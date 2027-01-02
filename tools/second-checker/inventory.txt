@@ -206,6 +206,7 @@ files method store::Database stopped_by
 questions method store::Database names position_games position_game_page search_position compare_position compare_position_filtered compare_position_with_limits compare_position_by_source query
 studies method store::Database novelties reference_counts
 games method store::Database game open verify verify_index id game_count saves games
+-indirect method store::Database verify_games
 games struct store DatabaseId
 games structfield store::DatabaseId 0
 questions struct store DatabaseMove
