@@ -1012,6 +1012,51 @@ fn keeps_distinct_owners_when_two_path_keys_collide() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+/// The save waits for the lock of a folder that another program then puts a new one in place of. It
+/// must not write into the new one, whose lock somebody else holds.
+#[cfg(unix)]
+#[test]
+fn a_save_that_waited_for_an_old_history_folder_leaves_the_new_one_alone() -> io::Result<()> {
+    let root = target("replaced-history-folder");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let (old, new) = (game(OLD_GAME)?, game(NEW_GAME)?);
+    replace_pgn_game(&file, number(1)?, &new, Some(&old), Some(history(&root)))?;
+    let histories = root.join("pgn-history");
+    let folder = fs::read_dir(&histories)?.next().unwrap()?.path();
+    let before = fs::read(&file)?;
+
+    let old_lock = fs::File::open(folder.join("owner"))?;
+    old_lock.lock()?;
+    let (saved, new_lock) = std::thread::scope(|scope| {
+        let save = scope
+            .spawn(|| replace_pgn_game(&file, number(1)?, &old, Some(&new), Some(history(&root))));
+        // If the save has not reached the lock by then, it waits for the new one and is refused too.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let other = histories.join("other");
+        fs::create_dir(&other)?;
+        fs::copy(folder.join("owner"), other.join("owner"))?;
+        let new_lock = fs::File::open(other.join("owner"))?;
+        new_lock.lock()?;
+        fs::rename(&folder, root.join("old"))?;
+        fs::rename(&other, &folder)?;
+        old_lock.unlock()?;
+        io::Result::Ok((save.join().unwrap(), new_lock))
+    })?;
+    let error = saved.unwrap_err();
+    assert_eq!(
+        zobrist_store::PgnWriteConflict::from_io_error(&error),
+        Some(zobrist_store::PgnWriteConflict::HistoryLocked)
+    );
+    assert_eq!(fs::read(&file)?, before);
+    assert_eq!(fs::read_dir(&folder)?.count(), 1, "only the owner");
+    drop(new_lock);
+    replace_pgn_game(&file, number(1)?, &old, Some(&new), Some(history(&root)))?;
+    assert_eq!(pgn_states(&file, &root)?.len(), 1);
+    Ok(())
+}
+
 #[test]
 fn refuses_a_save_and_restore_while_another_handle_holds_the_history_lock() -> io::Result<()> {
     let root = target("held-history-lock");

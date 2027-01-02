@@ -1,14 +1,14 @@
-The names of a new history folder are not synced.
+The name of a new history folder is not synced.
 Noticed by: unsynced_folder_history
 
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -260,7 +260,6 @@ impl StateFolder {
+@@ -273,7 +273,6 @@
          // A folder that holds a state has been through this.
          #[cfg(unix)]
          if previous.is_empty() {
--            self.sync_names()?;
+-            self.sync_name()?;
          }
          let number = previous
              .first()
