@@ -303,7 +303,7 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
             Vec::new()
         } else {
             action.run(&root, &Files::new())?;
-            read(&root, file)?
+            read(&root, file).map_err(|error| fault(format!("{name}: the first games: {error}")))?
         };
         let writers = 2 + random.below(2) as u64;
         let mut running = BTreeMap::new();
@@ -364,12 +364,14 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
         // The next save works and removes what the killed programs left.
         let extra = own_game(9, 0, 1)?;
         let path = root.join(file);
-        if file == PGN {
-            add_pgn_game(&path, &extra, None)?;
+        let saved = if file == PGN {
+            add_pgn_game(&path, &extra, None).map(|_| ())
         } else {
-            append_database_game(&path, &extra)?;
-        }
-        if read(&root, file)? != [games, vec![extra]].concat() {
+            append_database_game(&path, &extra).map(|_| ())
+        };
+        let found = saved.map_err(Into::into).and_then(|()| read(&root, file));
+        let found = found.map_err(|error| fault(format!("{name}: the next save: {error}")))?;
+        if found != [games, vec![extra]].concat() {
             return Err(fault(format!(
                 "{name}: the next save has changed other games"
             )));
