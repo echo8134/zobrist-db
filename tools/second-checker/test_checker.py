@@ -6,8 +6,9 @@ import sys
 import tempfile
 import unittest
 
-from check import Difference, header_copies, invoke
-from mutations import GROUPS, complete, group_numbers, report
+from check import REPO, Difference, header_copies, invoke
+from faults import FAULTS
+from mutations import GROUPS, changed, complete, group_numbers, report, site
 
 
 class MatrixTest(unittest.TestCase):
@@ -34,6 +35,15 @@ class MatrixTest(unittest.TestCase):
                     file.write_text(json.dumps(record | change))
                     with self.assertRaises(RuntimeError):
                         complete(out, "current", "base")
+
+
+class FaultsTest(unittest.TestCase):
+    def test_every_fault_fits_the_library_beside_this_checker(self):
+        # The faults are planted only when the checker changes. Without this test
+        # a change to the library could leave one that fits no code any more.
+        for number in FAULTS:
+            with self.subTest(fault=number):
+                changed((REPO / site(number)).read_bytes(), number)
 
 
 class InvokeTest(unittest.TestCase):
