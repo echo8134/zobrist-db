@@ -260,6 +260,9 @@ impl Addition {
             }
             // A save that writes a new file does this when it makes its own folder.
             StagingDirectory::sweep(path);
+            // If that save was killed right after the exchange, macOS can have opened the file that
+            // was there before, until the sweep removed it.
+            check_place(&earlier, path)?;
             let end = earlier.end()?;
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
@@ -871,7 +874,12 @@ pub(super) fn take_place(
     original: &fs::Metadata,
 ) -> io::Result<Option<bool>> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    let exchange = || renameat_with(CWD, prepared, CWD, path, RenameFlags::EXCHANGE);
+    let exchange = || {
+        renameat_with(CWD, prepared, CWD, path, RenameFlags::EXCHANGE)?;
+        #[cfg(target_os = "macos")]
+        staging.forget_name(prepared);
+        Ok(())
+    };
     take_place_by(staging, prepared, original, exchange)
 }
 

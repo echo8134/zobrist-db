@@ -675,6 +675,17 @@ impl StagingDirectory {
         Ok(())
     }
 
+    /// Makes macOS look up a file again that has just been exchanged for another one. If something
+    /// opens the other name during the exchange, macOS can go on opening this file there until this
+    /// one is renamed or removed.
+    #[cfg(target_os = "macos")]
+    fn forget_name(&self, exchanged: &Path) {
+        let aside = self.0.join("exchanged");
+        if fs::rename(exchanged, &aside).is_ok() {
+            fs::rename(aside, exchanged).ok();
+        }
+    }
+
     /// Lets other programs remove the folder once this one has stopped.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn keep_nothing(&self) {
