@@ -127,6 +127,8 @@ pub(super) struct Skipped<'a> {
     /// As much of the text as a report can quote.
     pub(super) text: &'a [u8],
     pub(super) range: Range<u64>,
+    /// Text that ends here or later is one piece with it. One space or line end may separate them.
+    pub(super) joins: u64,
 }
 
 enum TagToken<'a> {
@@ -177,6 +179,7 @@ struct Scanner<R> {
     /// The start of the text that the scanner passes over, up to `QUOTED_BYTES`.
     skipped: Vec<u8>,
     skipped_from: u64,
+    skipped_joins: u64,
     /// Lines behind `%` in front of the entry.
     escaped_lines: Option<Range<u64>>,
     line: Line,
@@ -208,6 +211,7 @@ impl<R: Read> Scanner<R> {
             in_line_comment: false,
             skipped: Vec::new(),
             skipped_from: 0,
+            skipped_joins: 0,
             escaped_lines: None,
             line: Line::NoTag,
         }
@@ -217,11 +221,12 @@ impl<R: Read> Scanner<R> {
     /// source hands out its bytes and must not change what is read.
     fn peek(&mut self, needed: usize) -> io::Result<&[u8]> {
         if self.end - self.first < needed && !self.eof {
-            if self.first != 0 {
-                self.buffer.copy_within(self.first..self.end, 0);
-                self.end -= self.first;
-                self.first = 0;
-            }
+            // The two bytes before the next one stay, so that `skip` can see a line end there.
+            let passed = self.first.saturating_sub(2);
+            self.buffer.copy_within(passed..self.end, 0);
+            self.end -= passed;
+            self.first -= passed;
+            let needed = self.first + needed;
             if needed > self.buffer.len() {
                 self.buffer.resize(needed.next_power_of_two(), 0);
             }
@@ -288,6 +293,8 @@ impl<R: Read> Scanner<R> {
     fn skip(&mut self, length: usize) {
         self.skipped.clear();
         self.skipped_from = self.offset;
+        let line_end = self.buffer[..self.first].ends_with(b"\r\n");
+        self.skipped_joins = self.offset.saturating_sub(if line_end { 2 } else { 1 });
         self.skip_more(length);
     }
 
@@ -316,6 +323,7 @@ impl<R: Read> Scanner<R> {
         Skipped {
             text: &self.skipped,
             range: self.skipped_from..self.last_non_space,
+            joins: self.skipped_joins,
         }
     }
 

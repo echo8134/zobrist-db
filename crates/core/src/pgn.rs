@@ -663,7 +663,7 @@ impl<F: FnMut(Entry)> Collector<F> {
         if matches!(self.phase, Phase::Moves(_)) && self.reading != Reading::Moves {
             return;
         }
-        let continues = skipped.range.start <= self.skipped_to + 1;
+        let continues = skipped.joins <= self.skipped_to;
         self.skipped_to = skipped.range.end;
         if continues && self.left_out.others > 0 {
             return;

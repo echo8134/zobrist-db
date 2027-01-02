@@ -1019,12 +1019,15 @@ fn skipped_text_is_reported_the_same_with_both_line_ends() {
             "[White \"A\"]\n%one \n%two\n\n1. e4 *",
             "\"%one\", \"%two\"",
         ),
-        ("[White \"A\"]\n%one\n %two\n\n1. e4 *", "\"%one %two\""),
+        (
+            "[White \"A\"]\n%one\n %two\n\n1. e4 *",
+            "\"%one\", \"%two\"",
+        ),
         ("1. e4 one\ntwo e5 *", "\"one two\""),
         ("1. e4 one two\nthree\nfour e5 *", "\"one two three four\""),
         (
-            "1. e4 one\n\ntwo  three \nfour e5 *",
-            "\"one\", \"two\", \"three\", \"four\"",
+            "1. e4 one two  three \nfour e5 *",
+            "\"one two\", \"three\", \"four\"",
         ),
         ("1. e4 one {c}\ntwo e5 *", "\"one\", \"two\""),
     ] {
