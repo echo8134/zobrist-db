@@ -1411,13 +1411,11 @@ impl Node {
             if settled {
                 continue;
             }
-            // The judgement of the move comes before all others.
-            let place = if MoveSymbol::from_glyph(glyph).is_some() {
-                0
-            } else {
-                glyphs.len()
-            };
-            glyphs.insert(place, glyph);
+            // The judgements of the move come before all others.
+            let is_judgement = |glyph| MoveSymbol::from_glyph(glyph).is_some();
+            let mut others = glyphs.iter();
+            let place = others.position(|&other| is_judgement(glyph) && !is_judgement(other));
+            glyphs.insert(place.unwrap_or(glyphs.len()), glyph);
         }
     }
 }
