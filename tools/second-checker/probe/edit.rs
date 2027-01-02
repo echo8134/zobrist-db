@@ -7,7 +7,7 @@ use zobrist_core::rules::Coordinates;
 use zobrist_core::shapes::{Arrow, Color, ColoredSquare, Shapes};
 
 fn game(text: &str) -> Game {
-    pgn::read_single_game(text.as_bytes()).unwrap()
+    pgn::read_single_game(text.as_bytes()).unwrap().game
 }
 
 fn place(digits: &str) -> Place {

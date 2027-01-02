@@ -66,8 +66,11 @@ pub fn parse(kind: &str) {
     match kind {
         "single" => {
             println!("{}", pgn::is_single_game(&input));
-            if let Some(game) = pgn::read_single_game(&input) {
-                emit(&game, io::stdout());
+            if let Some(read) = pgn::read_single_game(&input) {
+                if !read.left_out.is_empty() {
+                    println!("left out {}", read.left_out);
+                }
+                emit(&read.game, io::stdout());
             }
         }
         "file" => pgn::read_games(input.as_slice(), each).unwrap(),
@@ -119,7 +122,7 @@ pub fn build() {
 
 pub fn dates(text: &str) {
     use zobrist_store::{PgnGameRow, PlayerSearch, SearchText, pgn_eco, pgn_rating, pgn_year};
-    let g = pgn::read_single_game(text.as_bytes()).unwrap();
+    let g = pgn::read_single_game(text.as_bytes()).unwrap().game;
     let date = game::played_on(g.tags()).unwrap();
     println!(
         "{date} {:?} {:?} {:?} {:?}",
