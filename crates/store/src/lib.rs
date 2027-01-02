@@ -675,15 +675,17 @@ impl StagingDirectory {
         Ok(())
     }
 
-    /// Makes macOS look up both names again after two files were exchanged. If something opens the
-    /// target during the exchange, macOS can otherwise go on opening the earlier file there until
-    /// that one is renamed or removed. If this program is stopped before that, the next save does it
-    /// with [`Self::sweep`].
-    #[cfg(target_os = "macos")]
-    fn forget_name(&self, exchanged: &Path) {
-        let aside = self.0.join("exchanged");
-        if fs::rename(exchanged, &aside).is_ok() {
-            fs::rename(aside, exchanged).ok();
+    /// Gives a file that has just come back from an exchange another name in the folder. If
+    /// something opens the target during the exchange, macOS can otherwise go on opening this file
+    /// there until it is renamed or removed. If this program is stopped before that, the next save
+    /// does it with [`Self::sweep`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn rename_exchanged(&self, file: &mut PathBuf) {
+        let [first, second] = ["exchanged", "exchanged-again"].map(|name| self.0.join(name));
+        let other = if *file == first { second } else { first };
+        // Without the new name, the file is still safe where it is.
+        if cfg!(target_os = "macos") && fs::rename(&file, &other).is_ok() {
+            *file = other;
         }
     }
 

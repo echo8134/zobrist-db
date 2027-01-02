@@ -214,7 +214,7 @@ impl Addition {
             .then(|| crate::pgn_file::resolve_file(path))
             .transpose()?;
         let path = linked.as_deref().unwrap_or(path);
-        // Before the file is opened, see `StagingDirectory::forget_name`.
+        // Before the file is opened, see `StagingDirectory::rename_exchanged`.
         StagingDirectory::sweep(path);
         let mut alone = open_alone(path)?;
         if let Some(target) = &alone
@@ -871,12 +871,7 @@ pub(super) fn take_place(
     original: &fs::Metadata,
 ) -> io::Result<Option<bool>> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    let exchange = || {
-        renameat_with(CWD, prepared, CWD, path, RenameFlags::EXCHANGE)?;
-        #[cfg(target_os = "macos")]
-        staging.forget_name(prepared);
-        Ok(())
-    };
+    let exchange = |file: &Path| renameat_with(CWD, file, CWD, path, RenameFlags::EXCHANGE);
     take_place_by(staging, prepared, original, exchange)
 }
 
@@ -886,7 +881,7 @@ fn take_place_by(
     staging: &StagingDirectory,
     prepared: &Path,
     original: &fs::Metadata,
-    mut exchange: impl FnMut() -> rustix::io::Result<()>,
+    mut exchange: impl FnMut(&Path) -> rustix::io::Result<()>,
 ) -> io::Result<Option<bool>> {
     use rustix::io::Errno;
     use std::os::unix::fs::MetadataExt as _;
@@ -904,7 +899,7 @@ fn take_place_by(
     let mut placed = identity(&prepared_as);
     // From here on the folder can hold the only copy of what another program saved.
     staging.keep_others([&prepared_as, original])?;
-    match exchange() {
+    match exchange(prepared) {
         // Network folders and some drives cannot exchange two files.
         Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
             staging.keep_nothing();
@@ -914,14 +909,18 @@ fn take_place_by(
         Err(Errno::NOENT) => return Ok(Some(false)),
         exchanged => exchanged?,
     }
+    // What came back from the exchange.
+    let mut held = prepared.to_owned();
+    staging.rename_exchanged(&mut held);
     let replaced = (|| {
-        let mut taken = fs::symlink_metadata(prepared)?;
+        let mut taken = fs::symlink_metadata(&held)?;
         if version(&taken) == version(original) {
             return Ok(Some(true));
         }
         loop {
-            exchange()?;
-            let back = fs::symlink_metadata(prepared)?;
+            exchange(&held)?;
+            staging.rename_exchanged(&mut held);
+            let back = fs::symlink_metadata(&held)?;
             if identity(&back) == placed {
                 return Ok(Some(false));
             }
@@ -935,7 +934,7 @@ fn take_place_by(
         Err(_) => staging.keep(),
     }
     replaced.map_err(|error: io::Error| {
-        let kept = prepared.display();
+        let kept = held.display();
         io::Error::new(
             error.kind(),
             format!("{error}. The file that was there before is now {kept}."),
@@ -1096,6 +1095,7 @@ fn copy_verified(
 mod tests {
     use super::*;
     use crate::StagingDirectory;
+    use std::cell::RefCell;
     use std::sync::atomic::Ordering;
     use std::{env, process};
     use zobrist_core::game::{GameBuilder, Outcome, Tag};
@@ -1355,7 +1355,7 @@ mod tests {
             staging.claim();
             let prepared = staging.0.join("games");
             fs::write(&prepared, "new")?;
-            let stopped = take_place_by(&staging, &prepared, &original, || {
+            let stopped = take_place_by(&staging, &prepared, &original, |_| {
                 if exchanged {
                     let aside = staging.0.join("aside");
                     fs::rename(&path, &aside).unwrap();
@@ -1380,62 +1380,67 @@ mod tests {
     #[test]
     fn what_another_program_saved_outlives_a_failure_between_the_exchanges() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("between.zobrist"))?;
-        let path = root.0.join("games");
-        // Another program saves before the first exchange. The function runs before the second.
-        let save = |between: &dyn Fn(&StagingDirectory) -> rustix::io::Result<()>| {
-            fs::write(&path, "earlier")?;
-            let original = fs::symlink_metadata(&path)?;
-            let staging = StagingDirectory::beside(&path)?;
-            staging.claim();
-            let prepared = staging.0.join("games");
-            fs::write(&prepared, "new")?;
-            let mut exchanges = 0;
-            let saved = take_place_by(&staging, &prepared, &original, || {
-                exchanges += 1;
-                match exchanges {
-                    1 => fs::write(&path, "theirs and more").unwrap(),
-                    2 => between(&staging)?,
-                    _ => {}
-                }
-                let aside = staging.0.join("aside");
-                fs::rename(&path, &aside).unwrap();
-                fs::rename(&prepared, &path).unwrap();
-                fs::rename(&aside, &prepared).unwrap();
+        // The second name is one that macOS gives to an exchanged file.
+        for name in ["games", "exchanged"] {
+            let path = root.0.join(name);
+            // Another program saves before the first exchange. The function runs before the second.
+            let save = |between: &dyn Fn(&StagingDirectory, &Path) -> rustix::io::Result<()>| {
+                fs::write(&path, "earlier")?;
+                let original = fs::symlink_metadata(&path)?;
+                let staging = StagingDirectory::beside(&path)?;
+                staging.claim();
+                let prepared = staging.0.join(name);
+                fs::write(&prepared, "new")?;
+                let mut exchanges = 0;
+                let saved = take_place_by(&staging, &prepared, &original, |held| {
+                    exchanges += 1;
+                    match exchanges {
+                        1 => fs::write(&path, "theirs and more").unwrap(),
+                        2 => between(&staging, held)?,
+                        _ => {}
+                    }
+                    let aside = staging.0.join("aside");
+                    fs::rename(&path, &aside).unwrap();
+                    fs::rename(held, &path).unwrap();
+                    fs::rename(&aside, held).unwrap();
+                    Ok(())
+                });
+                let folder = staging.0.clone();
+                drop(staging);
+                io::Result::Ok((saved, folder))
+            };
+
+            // The way back fails.
+            let kept = RefCell::new(PathBuf::new());
+            let (saved, _) = save(&|_, held| {
+                kept.replace(held.to_owned());
+                Err(rustix::io::Errno::IO)
+            })?;
+            let (message, kept) = (saved.unwrap_err().to_string(), kept.into_inner());
+            assert_eq!(fs::read(&kept)?, b"theirs and more");
+            assert!(message.contains(kept.to_str().unwrap()), "{message}");
+            assert_eq!(fs::read(&path)?, b"new");
+
+            // The program stops there, and the next save removes what such programs left.
+            let (_, folder) = save(&|staging, held| {
+                drop(staging.2.lock().unwrap().take());
+                StagingDirectory::sweep(&path);
+                assert_eq!(fs::read(held).unwrap(), b"theirs and more");
                 Ok(())
-            });
-            drop(staging);
-            io::Result::Ok((saved, prepared))
-        };
+            })?;
+            assert!(!folder.exists());
 
-        // The way back fails.
-        let (saved, prepared) = save(&|_| Err(rustix::io::Errno::IO))?;
-        let message = saved.unwrap_err().to_string();
-        assert_eq!(fs::read(&prepared)?, b"theirs and more");
-        assert!(message.contains(prepared.to_str().unwrap()), "{message}");
-        assert_eq!(fs::read(&path)?, b"new");
-
-        // The program stops there, and the next save removes what such programs left.
-        let (_, prepared) = save(&|staging| {
-            drop(staging.2.lock().unwrap().take());
-            StagingDirectory::sweep(&path);
-            assert_eq!(
-                fs::read(staging.0.join("games")).unwrap(),
-                b"theirs and more"
-            );
-            Ok(())
-        })?;
-        assert!(!prepared.exists());
-
-        // A still newer save lands on the new file.
-        let (saved, prepared) = save(&|_| {
-            let newest = root.0.join("newest");
-            fs::write(&newest, "newest").unwrap();
-            fs::rename(newest, &path).unwrap();
-            Ok(())
-        })?;
-        assert_eq!(saved?, Some(false));
-        assert_eq!(fs::read(&path)?, b"newest");
-        assert!(!prepared.exists());
+            // A still newer save lands on the new file.
+            let (saved, folder) = save(&|_, _| {
+                let newest = root.0.join("newest");
+                fs::write(&newest, "newest").unwrap();
+                fs::rename(newest, &path).unwrap();
+                Ok(())
+            })?;
+            assert_eq!(saved?, Some(false));
+            assert_eq!(fs::read(&path)?, b"newest");
+            assert!(!folder.exists());
+        }
         Ok(())
     }
 

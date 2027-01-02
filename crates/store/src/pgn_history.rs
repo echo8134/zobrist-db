@@ -364,7 +364,7 @@ pub(super) struct SaveTarget {
 
 impl SaveTarget {
     pub(super) fn new(path: PathBuf, history: Option<PgnHistory<'_>>) -> io::Result<Self> {
-        // Before the file is opened, see `StagingDirectory::forget_name`.
+        // Before the file is opened, see `StagingDirectory::rename_exchanged`.
         StagingDirectory::sweep(&path);
         let history = history
             .map(|history| {
