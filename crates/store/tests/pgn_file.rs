@@ -202,7 +202,7 @@ fn a_game_that_cannot_be_written_leaves_the_target_intact() -> io::Result<()> {
     let invalid = GameBuilder::new(
         vec![Tag {
             name: "Event".to_owned(),
-            value: "two\nlines".to_owned(),
+            value: "two\nlines\u{feff}[more".to_owned(),
         }],
         ChessPosition::default(),
     )
@@ -301,6 +301,63 @@ fn adding_through_a_symbolic_link_preserves_it_and_updates_its_destination() -> 
 }
 
 #[test]
+fn only_a_tag_line_break_can_change_on_append_and_replacement() -> io::Result<()> {
+    let path = target("line-break");
+    let with_tag = |value: &str, white: &str| {
+        let tags = [("Event", value), ("White", white)].map(|(name, value)| Tag {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+        let mut builder = GameBuilder::new(tags.to_vec(), ChessPosition::default());
+        builder.play("d4".parse().unwrap()).unwrap();
+        builder.finish(Outcome::Draw)
+    };
+    let stored = with_tag("two\nlines", "A");
+    let expected = with_tag("two lines", "A");
+    fs::write(&path, OLD_GAME)?;
+    assert_eq!(add_pgn_game(&path, &stored, None)?.0, number(2)?);
+    assert_eq!(add_pgn_games(&path, None, |add| add(&stored))?.0, 1);
+    replace_pgn_game(&path, number(1)?, &stored, Some(&game(OLD_GAME)?), None)?;
+    for row in 1..=3 {
+        assert_eq!(
+            read_pgn_game(&path, number(row)?)?.as_ref(),
+            Some(&expected)
+        );
+    }
+
+    // The caller remembers the game it supplied, including the line break.
+    let mut held = stored.clone();
+    for white in ["B", "C"] {
+        let edited = with_tag("two\nlines", white);
+        replace_pgn_game(&path, number(2)?, &edited, Some(&held), None)?;
+        assert_eq!(
+            read_pgn_game(&path, number(2)?)?,
+            Some(with_tag("two lines", white))
+        );
+        held = edited;
+    }
+
+    // The same result and Event cannot hide another change to White.
+    let before = fs::read(&path)?;
+    let error =
+        replace_pgn_game(&path, number(2)?, &game(NEW_GAME)?, Some(&stored), None).unwrap_err();
+    assert_eq!(
+        zobrist_store::PgnWriteConflict::from_io_error(&error),
+        Some(zobrist_store::PgnWriteConflict::GameChanged)
+    );
+    assert_eq!(fs::read(&path)?, before);
+
+    let open = b"1. d4 *\n\n[Black \"Cut";
+    fs::write(&path, open)?;
+    assert_eq!(
+        add_pgn_game(&path, &stored, None).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read(&path)?, open);
+    fs::remove_file(path)
+}
+
+#[test]
 fn adds_one_game_as_the_last_game_and_gives_its_number() -> io::Result<()> {
     let path = target("add-one");
     let new = game(NEW_GAME)?;
@@ -313,6 +370,144 @@ fn adds_one_game_as_the_last_game_and_gives_its_number() -> io::Result<()> {
         fs::read(&path)?,
         [OLD_GAME, b"\n\n", OLD_GAME, b"\n\n", NEW_GAME, b"\n"].concat()
     );
+    fs::remove_file(path)
+}
+
+#[test]
+fn an_append_keeps_old_tag_fragments_out_of_the_game() -> io::Result<()> {
+    let path = target("old-tag-fragments");
+    let new = game(b"[White \"Ada\"]\n\n1. e4 *")?;
+    fs::write(&path, "[bad")?;
+    let (row, _) = add_pgn_game(&path, &new, None)?;
+    assert_eq!(row, number(1)?);
+    let held = read_pgn_game(&path, row)?;
+    assert_eq!(held.as_ref(), Some(&new));
+    let added = fs::read(&path)?;
+    replace_pgn_game(&path, row, &game(NEW_GAME)?, held.as_ref(), None)?;
+    assert_eq!(
+        fs::read(&path)?,
+        [b"[bad\n\n".as_slice(), NEW_GAME, b"\n"].concat()
+    );
+    replace_pgn_game(&path, row, &new, None, None)?;
+    assert_eq!(fs::read(&path)?, added);
+
+    for old in ["[]", "[Round 3]"] {
+        fs::write(&path, old)?;
+        let error = add_pgn_game(&path, &new, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&path)?, old);
+    }
+    fs::remove_file(path)
+}
+
+#[test]
+fn appends_a_batch_with_a_tag_fragment_before_the_first_game() -> io::Result<()> {
+    let path = target("batch-tag-fragment");
+    let first = "[White \"A\"]\n[Result \"1-0\"]\n\n1. e4 1-0\n";
+    let next = "1. d4 {keep} 0-1\n";
+    for fragment in ["[\n", "[Event\r\n\r\n"] {
+        fs::write(&path, "")?;
+        let mut batch = PgnBatch::new()?;
+        batch.push(&format!("{fragment}{first}"))?;
+        batch.push(next)?;
+        assert_eq!(batch.append_to(&path, None)?, (2, None));
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            format!("{fragment}{first}\n{next}")
+        );
+        assert_eq!(
+            read_pgn_game(&path, number(1)?)?,
+            Some(game(first.as_bytes())?)
+        );
+        assert_eq!(
+            read_pgn_game(&path, number(2)?)?,
+            Some(game(next.as_bytes())?)
+        );
+    }
+    fs::remove_file(path)
+}
+
+#[test]
+fn saves_again_after_a_cut_off_tag_name() -> io::Result<()> {
+    let path = target("cut-off-tag-name");
+    let new = game(NEW_GAME)?;
+    let edited = game(OLD_GAME)?;
+    let tag = b"[Event ";
+    let mut saved = 0;
+    for length in 1..=tag.len() {
+        for end in [b"".as_slice(), b"\n", b"\r\n"] {
+            let old = [OLD_GAME, b" {keep}\n\n", &tag[..length], end].concat();
+            fs::write(&path, &old)?;
+            let (row, _) = add_pgn_game(&path, &new, None)?;
+            assert_eq!(row, number(2)?);
+            let held = read_pgn_game(&path, row)?;
+            assert_eq!(held.as_ref(), Some(&new));
+            replace_pgn_game(&path, row, &edited, held.as_ref(), None)?;
+            let separator: &[u8] = if end.is_empty() { b"\n\n" } else { b"\n" };
+            assert_eq!(
+                fs::read(&path)?,
+                [old.as_slice(), separator, OLD_GAME, b"\n"].concat()
+            );
+            saved += 1;
+        }
+    }
+    assert_eq!(saved, 21);
+    fs::remove_file(path)
+}
+
+#[test]
+fn refuses_to_append_when_a_cut_off_tag_hides_the_boundary() -> io::Result<()> {
+    let path = target("cut-off-tag-value");
+    // Repeating the tag name can give the new game its own number but no range.
+    let new = game(b"[Event \"Next\"]\n\n*")?;
+    let tag = b"[Event \"Cup\"]";
+    let mut refused = 0;
+    let prefixes = (b"[Event \"".len()..=tag.len()).map(|length| &tag[..length]);
+    // A closing bracket without quotes gives the game a range that starts too early.
+    for tail in prefixes.chain([b"[Event Cup]".as_slice()]) {
+        for end in [b"".as_slice(), b"\n", b"\r\n"] {
+            let old = [OLD_GAME, b"\n\n", tail, end].concat();
+            fs::write(&path, &old)?;
+            let error = add_pgn_game(&path, &new, None).unwrap_err();
+            assert!(error.to_string().contains("end of the file"));
+            assert_eq!(fs::read(&path)?, old);
+            let error = add_pgn_games(&path, None, |add| add(&new)).unwrap_err();
+            assert!(error.to_string().contains("end of the file"));
+            assert_eq!(fs::read(&path)?, old);
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 21);
+    fs::remove_file(path)
+}
+
+#[test]
+fn a_game_added_after_a_lone_bracket_can_be_saved_again() -> io::Result<()> {
+    let path = target("lone-bracket");
+    let new = game(b"[White \"New\"]\n\n*")?;
+    let edited = b"[White \"New\"]\n[Black \"Edited\"]\n\n1. d4 *";
+    let cases: &[(&[u8], &[u8])] = &[
+        (b"", b""),
+        (b"[\n", b"\n"),
+        (b"[", b"\n\n"),
+        (b"[ \t\r\n\r\n", b""),
+    ];
+    for &(tail, separator) in cases {
+        let old = [OLD_GAME, b" {keep this comment}\n\n", tail].concat();
+        fs::write(&path, &old)?;
+        let (row, _) = add_pgn_game(&path, &new, None)?;
+        assert_eq!(row, number(2)?);
+        let held = read_pgn_game(&path, row)?;
+        assert_eq!(held.as_ref(), Some(&new));
+        let added = fs::read(&path)?;
+        replace_pgn_game(&path, row, &game(edited)?, held.as_ref(), None)?;
+        assert_eq!(
+            fs::read(&path)?,
+            [old.as_slice(), separator, edited, b"\n"].concat()
+        );
+        replace_pgn_game(&path, row, &new, None, None)?;
+        assert_eq!(fs::read(&path)?, added);
+    }
     fs::remove_file(path)
 }
 
@@ -375,7 +570,7 @@ fn refuses_to_add_a_game_that_the_end_of_the_file_would_take_in() -> io::Result<
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(
                 error.to_string(),
-                "the file would not read back with the new game as its last game"
+                "The new game cannot be kept separate. Check the end of the file for unfinished tags or comments."
             );
             assert_eq!(fs::read(&path)?, old);
         }
@@ -520,7 +715,7 @@ fn a_new_game_that_cannot_be_written_leaves_the_target_as_it_was() -> io::Result
     let invalid = GameBuilder::new(
         vec![Tag {
             name: "Event".to_owned(),
-            value: "two\nlines".to_owned(),
+            value: "two\nlines\u{feff}[more".to_owned(),
         }],
         ChessPosition::default(),
     )
@@ -648,6 +843,27 @@ fn deletes_one_listed_game_and_restores_every_original_byte() -> io::Result<()> 
         restore_pgn_state(&file, history(&root), 2, &stamp)?;
         assert_eq!(fs::read(&file)?, remaining);
     }
+    fs::remove_dir_all(root)
+}
+
+#[test]
+fn a_file_keeps_its_last_twenty_states() -> io::Result<()> {
+    let root = target("twenty-states");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, b"")?;
+    let new = game(NEW_GAME)?;
+    let mut earlier = Vec::new();
+    for _ in 0..22 {
+        earlier.push(fs::read(&file)?);
+        add_pgn_game(&file, &new, Some(history(&root)))?;
+    }
+    let states = pgn_states(&file, &root)?;
+    let numbers: Vec<_> = states.iter().map(|state| state.number).collect();
+    assert_eq!(numbers, (3..=22).rev().collect::<Vec<_>>());
+    let stamp = prepare_pgn_restore(&file, &root, 3)?;
+    restore_pgn_state(&file, history(&root), 3, &stamp)?;
+    assert_eq!(fs::read(&file)?, earlier[2]);
     fs::remove_dir_all(root)
 }
 
@@ -1000,7 +1216,69 @@ fn refuses_a_changed_payload_and_a_timestamp_outside_the_displayed_calendar() ->
     fs::remove_dir_all(root)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Nothing that a save creates beside the file may have a name that is too long.
+#[cfg(unix)]
+#[test]
+fn a_file_with_the_longest_name_takes_a_game() -> io::Result<()> {
+    let root = target("longest-name");
+    fs::create_dir(&root)?;
+    for letter in ["x", "ж"] {
+        let path = root.join(format!("{}.pgn", letter.repeat(251 / letter.len())));
+        fs::write(&path, OLD_GAME)?;
+        assert_eq!(add_pgn_game(&path, &game(NEW_GAME)?, None)?.0, number(2)?);
+    }
+    assert_eq!(fs::read_dir(&root)?.count(), 2);
+    fs::remove_dir_all(root)
+}
+
+/// A save keeps others away with a file of this name, and removes it in the end.
+#[test]
+fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() -> io::Result<()> {
+    let root = target("name-of-the-lock");
+    fs::create_dir(&root)?;
+    let (path, lock) = (root.join("two.pgn"), root.join(".two.pgn.zobrist-lock"));
+    fs::write(&path, OLD_GAME)?;
+    // Only what a save can have left may be deleted.
+    let assert_refused = |advice: &str| -> io::Result<()> {
+        let refused = add_pgn_game(&path, &game(NEW_GAME)?, None).unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains(".two.pgn.zobrist-lock"), "{refused}");
+        assert!(refused.contains(advice), "{refused}");
+        assert_eq!(fs::read(&path)?, OLD_GAME);
+        Ok(())
+    };
+    fs::write(&lock, "my notes")?;
+    assert_refused("Move or rename")?;
+    assert_eq!(fs::read(&lock)?, b"my notes");
+    fs::remove_file(&lock)?;
+    fs::create_dir(&lock)?;
+    assert_refused("delete it")?;
+    fs::create_dir(lock.join("left"))?;
+    assert_refused("delete it")?;
+    fs::write(lock.join("left/notes"), "")?;
+    assert_refused("Move or rename")?;
+    fs::remove_dir_all(&lock)?;
+    #[cfg(unix)]
+    {
+        let (file, folder) = (root.join("file"), root.join("folder"));
+        fs::write(&file, "")?;
+        fs::create_dir(&folder)?;
+        for empty in [&file, &folder] {
+            std::os::unix::fs::symlink(empty, &lock)?;
+            assert_refused("Move or rename")?;
+            assert_eq!(fs::read_link(&lock)?, *empty);
+            fs::remove_file(&lock)?;
+        }
+        fs::remove_file(&file)?;
+        fs::remove_dir(&folder)?;
+    }
+    // A program that was stopped during its save leaves an empty file.
+    fs::write(&lock, "")?;
+    assert_eq!(add_pgn_game(&path, &game(NEW_GAME)?, None)?.0, number(2)?);
+    assert_eq!(fs::read_dir(&root)?.count(), 1);
+    fs::remove_dir_all(root)
+}
+
 #[test]
 fn simultaneous_saves_without_history_keep_every_confirmed_game() -> io::Result<()> {
     let path = target("simultaneous-saves");
@@ -1145,6 +1423,8 @@ fn a_missing_history_folder_hides_no_other_with_the_same_key() -> io::Result<()>
     for empty in [false, true] {
         let root = target(&format!("gap-before-history-{empty}"));
         fs::create_dir(&root)?;
+        // A file that does not exist yet gets its key from the path as it is given, also below a link.
+        let root = root.canonicalize()?;
         let first = root.join("587fd3befe5c6ffa.pgn");
         let second = root.join("e2f3679cc5968d27.pgn");
         fs::write(&second, OLD_GAME)?;
