@@ -20,10 +20,10 @@ use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenPosition};
 use zobrist_store::{
     AddedGames, Condition, Database, DatabaseId, DatabaseMove, DatabaseWriter, GameColumn, GameKey,
     GameQuery, ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite,
-    PgnBatch, PgnExport, PgnExportReport, PgnWriteConflict, PositionMatches, PositionQuery,
-    append_database_game, append_database_game_to, back_up_database, compose_collection,
-    copy_games, export_pgn, import_pgn, import_pgn_for_task, replace_database_game,
-    upgrade_database, zip_pgns,
+    PgnBatch, PgnExport, PgnExportReport, PgnGameRow, PgnWriteConflict, PositionMatches,
+    PositionQuery, append_database_game, append_database_game_to, back_up_database,
+    compose_collection, copy_games, export_pgn, import_pgn, import_pgn_for_task,
+    replace_database_game, upgrade_database, zip_pgns,
 };
 #[cfg(target_os = "linux")]
 use zobrist_store::{
@@ -535,7 +535,9 @@ fn a_move_in_a_stored_game_with_only_tags_is_played_from_the_position_in_its_tag
         let stored = read(&path)?.swap_remove(place);
         let mut text = Vec::new();
         pgn::write_game(&stored, &mut text)?;
-        assert_eq!(pgn::read_single_game(&text[..]).as_ref(), Some(&stored));
+        let parsed = pgn::read_single_game(&text).unwrap();
+        assert!(parsed.left_out.is_empty());
+        assert_eq!(parsed.game, stored);
 
         let mut editor = GameEditor::new(stored.clone());
         editor.play(from.parse()?, to.parse()?, None).unwrap();
@@ -569,7 +571,9 @@ fn an_export_reports_a_line_break_and_keeps_the_whole_tag() -> io::Result<()> {
     let report = export_pgn(&mut database, &target, &PendingWrite::default())?;
     assert_eq!(report.games, 1);
     let text = fs::read(&target)?;
-    assert_eq!(pgn::read_single_game(&text), Some(game("A\\ ")));
+    let parsed = pgn::read_single_game(&text).unwrap();
+    assert!(parsed.left_out.is_empty());
+    assert_eq!(parsed.game, game("A\\ "));
     assert_eq!(read(&path).unwrap(), [original]);
     assert_eq!(report.problems, 1);
     assert_eq!(
@@ -819,6 +823,256 @@ fn small_game(number: usize) -> Result<Game, String> {
     play(&mut game, &["d4", "d5"])?;
     game.comment("Added".to_owned());
     Ok(game.finish(Outcome::Unknown))
+}
+
+fn annotated_game(size: usize) -> Result<Game, String> {
+    let mut game = GameBuilder::new(vec![tag("White", "Earlier")], ChessPosition::default());
+    play(&mut game, &["e4"])?;
+    game.comment(noise(size));
+    Ok(game.finish(Outcome::Unknown))
+}
+
+/// A comment that fills a block on its own and leaves the tag dictionary in a later one.
+fn store_annotated(path: &Path, count: usize) -> Result<(), Box<dyn Error>> {
+    let mut games = vec![annotated_game(40_000)?];
+    games.resize(count, small_game(1)?);
+    store(path, &games)?;
+    Ok(())
+}
+
+fn damage_first_block(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut damaged = fs::read(path)?;
+    damaged[40] ^= 1;
+    fs::write(path, &damaged)?;
+    assert!(matches!(
+        Database::open(path)?.game(one_based(0)),
+        Err(OpenError::Damaged)
+    ));
+    Ok(damaged)
+}
+
+#[test]
+fn a_save_after_damage_cannot_leave_an_unreachable_game() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("save-after-damage")?;
+    // At 127 games the append itself has to build the first index.
+    for count in [60, 126, 127] {
+        let path = directory.0.join(count.to_string());
+        store_annotated(&path, count)?;
+        let damaged = damage_first_block(&path)?;
+        let refused = append_database_game(&path, &small_game(2)?).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("damaged"));
+        assert!(fs::read(&path)? == damaged);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_save_after_damage_in_the_unindexed_tail_is_refused() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("damage-past-index")?;
+    let path = directory.0.join("games");
+    let indexed = 10_000;
+    store_annotated(&path, indexed)?;
+    let start = usize::try_from(fs::metadata(&path)?.len())?;
+    let tail = Database::open(&path)?.game(one_based(0))?.unwrap();
+    append_database_game(&path, &tail)?;
+
+    // Only the first block after the indexed games is damaged.
+    let mut damaged = fs::read(&path)?;
+    damaged[start + 12] ^= 1;
+    fs::write(&path, &damaged)?;
+    let mut reader = Database::open(&path)?;
+    reader.verify_index()?;
+    assert_eq!(reader.game(one_based(indexed - 1))?, Some(small_game(1)?));
+    assert!(matches!(
+        reader.game(one_based(indexed)),
+        Err(OpenError::Damaged)
+    ));
+    drop(reader);
+    let refused = append_database_game(&path, &small_game(2)?).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    assert!(refused.to_string().contains("damaged"));
+    assert!(fs::read(&path)? == damaged);
+    Ok(())
+}
+
+fn check_saved(path: &Path, number: NonZeroU64, game: &Game) -> Result<(), Box<dyn Error>> {
+    let index = usize::try_from(number.get() - 1)?;
+    let page = NonZeroUsize::new(index / 100 + 1);
+    let list = Database::open(path)?.query(&GameQuery::default(), page);
+    assert!(list.is_ok(), "cannot list saved game {number}: {list:?}");
+    assert_eq!(
+        list?.rows.get(index % 100),
+        Some(&PgnGameRow::new(number.get(), game))
+    );
+    let opened = Database::open(path)?.game(number);
+    assert!(
+        opened
+            .as_ref()
+            .is_ok_and(|found| found.as_ref() == Some(game)),
+        "game {number} is listed but cannot be opened unchanged: {opened:?}"
+    );
+    Ok(())
+}
+
+fn save_past_annotation(indexed: usize) -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new(&format!("damage-in-annotation-{indexed}"))?;
+    let path = directory.0.join("games");
+    // Keep the first segment large enough that the annotation starts a separate one.
+    let mut games = vec![small_game(1)?; indexed];
+    games[0] = annotated_game(150_000)?;
+    store(&path, &games)?;
+    let start = usize::try_from(fs::metadata(&path)?.len())?;
+    let tail = annotated_game(62_000)?;
+    append_database_game(&path, &tail)?;
+    let clean = fs::read(&path)?;
+    let extra = small_game(2)?;
+    let number = one_based(indexed + 1);
+    for damage in [None, Some(40), Some(start + 17_500)] {
+        let mut before = clean.clone();
+        if let Some(byte) = damage {
+            before[byte] ^= 1;
+        }
+        fs::write(&path, &before)?;
+        let mut reader = Database::open(&path)?;
+        reader.verify_index()?;
+        if damage == Some(40) {
+            assert!(matches!(reader.game(one_based(0)), Err(OpenError::Damaged)));
+        }
+        let in_tail = damage == Some(start + 17_500);
+        if in_tail {
+            assert!(matches!(
+                reader.game(one_based(indexed)),
+                Err(OpenError::Damaged)
+            ));
+        } else {
+            assert_eq!(reader.game(one_based(indexed))?.as_ref(), Some(&tail));
+        }
+        drop(reader);
+        match append_database_game(&path, &extra) {
+            Ok(saved) => {
+                assert!(saved.sync_error.is_none());
+                assert_eq!(saved.number, number.get());
+                check_saved(&path, number, &extra)?;
+            }
+            Err(error) => {
+                assert!(in_tail, "{error}");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                assert!(error.to_string().contains("damaged"));
+                assert!(fs::read(&path)? == before);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn game_130_after_damage_in_an_annotation() -> Result<(), Box<dyn Error>> {
+    save_past_annotation(128)
+}
+
+#[test]
+fn game_1026_after_damage_in_an_annotation() -> Result<(), Box<dyn Error>> {
+    save_past_annotation(1024)
+}
+
+#[test]
+fn a_refusal_after_damage_keeps_even_an_interrupted_save() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("damage-after-interruption")?;
+    let path = directory.0.join("games");
+    store_annotated(&path, 1)?;
+    let before = fs::read(&path)?;
+    append_database_game(&path, &small_game(2)?)?;
+    let mut interrupted = damage_first_block(&path)?;
+    // The interrupted save left some of the new header, or none of it.
+    for (end, count) in [(20, 2), (28, 1)] {
+        interrupted[12..end].copy_from_slice(&before[12..end]);
+        fs::write(&path, &interrupted)?;
+        assert_eq!(Database::open(&path)?.game_count(), count);
+        let refused = append_database_game(&path, &small_game(3)?).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(fs::read(&path)? == interrupted);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_copy_after_damage_cannot_leave_unreachable_games() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("copy-after-damage")?;
+    let path = directory.0.join("games");
+    store_annotated(&path, 1)?;
+    // Damage the second unpacked block. The copy can still read the rows to check for duplicates.
+    let mut damaged = changed(&fs::read(&path)?, |_, _| {})?;
+    damaged[28 + 1 + 16 * 1024] ^= 1;
+    fs::write(&path, &damaged)?;
+    let games = [small_game(2)?, small_game(3)?];
+    let refused = copy_games(&games, &path, &PendingWrite::default()).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    assert!(fs::read(&path)? == damaged);
+    Ok(())
+}
+
+#[test]
+fn a_batch_after_damage_cannot_leave_unreachable_games() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("batch-after-damage")?;
+    let path = directory.0.join("games");
+    store_annotated(&path, 1)?;
+    let damaged = damage_first_block(&path)?;
+    let mut batch = PgnBatch::new()?;
+    batch.push_game(&small_game(2)?)?;
+    batch.push_game(&small_game(3)?)?;
+    let key = GameKey(&[("White", |name| Some(name.into()))]);
+    let refused = batch
+        .add_new_to_database(&path, Some(id(&path)?), key, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    assert!(refused.to_string().contains("damaged"));
+    assert!(fs::read(&path)? == damaged);
+    Ok(())
+}
+
+#[test]
+fn an_index_can_still_reach_games_saved_after_damage() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("indexed-after-damage")?;
+    let path = directory.0.join("games");
+    store_annotated(&path, 128)?;
+    damage_first_block(&path)?;
+    let added = small_game(2)?;
+    let saved = append_database_game(&path, &added)?;
+    let number = one_based(128);
+    assert_eq!(saved.number, number.get());
+    check_saved(&path, number, &added)?;
+    let replacement = small_game(3)?;
+    replace_database_game(&path, saved.database, number, &replacement, &added)?;
+    check_saved(&path, number, &replacement)
+}
+
+#[test]
+fn a_save_after_damage_must_also_appear_in_the_list() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("list-after-damage")?;
+    let path = directory.0.join("games");
+    store_annotated(&path, 128)?;
+    let before = damage_first_block(&path)?;
+    // Adding the first UTCDate makes the list look for missing dates in the older games.
+    let mut game = GameBuilder::new(vec![tag("UTCDate", "2026.01.01")], ChessPosition::default());
+    play(&mut game, &["e4"])?;
+    let extra = game.finish(Outcome::Unknown);
+    match append_database_game(&path, &extra) {
+        Ok(saved) => {
+            assert_eq!(saved.number, 129);
+            assert_eq!(
+                Database::open(&path)?.game(one_based(128))?.as_ref(),
+                Some(&extra)
+            );
+            check_saved(&path, one_based(128), &extra)?;
+        }
+        Err(error) => {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("damaged"));
+            assert!(fs::read(&path)? == before);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -3765,8 +4019,9 @@ fn a_list_shows_the_first_kibibyte_of_a_long_tag_value() {
 #[test]
 fn an_edited_game_with_more_than_fifty_thousand_plies_reads_back_whole() {
     let source = format!("{}*", "Nf3 Nf6 Ng1 Ng8 ".repeat(12_500));
-    let mut editor =
-        zobrist_core::editor::GameEditor::new(pgn::read_single_game(source.as_bytes()).unwrap());
+    let mut editor = zobrist_core::editor::GameEditor::new(
+        pgn::read_single_game(source.as_bytes()).unwrap().game,
+    );
     assert!(editor.add_variation(&["e2e4".parse().unwrap()]).unwrap());
     let game = editor.into_game();
     assert_eq!(game.counts().main_line_moves, 50_000);
@@ -3776,7 +4031,8 @@ fn an_edited_game_with_more_than_fifty_thousand_plies_reads_back_whole() {
     zobrist_store::add_pgn_game(&file, &game, None).unwrap();
     let text = fs::read(&file).unwrap();
     assert!(
-        pgn::read_single_game(&text).as_ref() == Some(&game),
+        pgn::read_single_game(&text)
+            .is_some_and(|read| read.game == game && read.left_out.is_empty()),
         "lost the 50,001-ply analysis"
     );
     let path = directory.0.join("analysis");
@@ -3856,7 +4112,7 @@ fn a_trailing_space_is_part_of_a_tag_value() -> Result<(), Box<dyn Error>> {
 fn repeated_symbols_survive_storage() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("repeated-symbols")?;
     let path = directory.0.join("games");
-    let game = pgn::read_single_game(b"1. e4 $10 $10 *").unwrap();
+    let game = pgn::read_single_game(b"1. e4 $10 $10 *").unwrap().game;
     assert_eq!(
         game.steps()
             .next()
@@ -3878,7 +4134,8 @@ fn a_capture_promoting_to_a_rook_keeps_its_move_code() {
     let directory = Directory::new("promotion-code").unwrap();
     let path = directory.0.join("game");
     let game = pgn::read_single_game(b"[FEN \"1r5k/P7/8/8/8/8/8/4K3 w - - 0 1\"]\n\n1. axb8=R+ *")
-        .unwrap();
+        .unwrap()
+        .game;
     store(&path, &[game]).unwrap();
     let bytes = fs::read(path).unwrap();
     let segment = number(&bytes, 12) + 68;
@@ -3999,7 +4256,9 @@ fn games_are_added_only_once_the_name_of_the_file_is_on_the_disk() -> io::Result
     let directory = Directory::new("unsynced-name")?;
     let path = directory.0.join("games");
     let text = "[Site \"new\"]\n\n1. e4 1-0\n";
-    let game = pgn::read_single_game(text.as_bytes()).expect("a valid game");
+    let game = pgn::read_single_game(text.as_bytes())
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     let before = fs::read(&path)?;
     let id = Some(Database::open(&path).map_err(io::Error::other)?.id());
@@ -4031,7 +4290,9 @@ fn games_that_are_there_already_are_on_the_disk_before_they_are_skipped() -> io:
     let directory = Directory::new("unsynced-games")?;
     let path = directory.0.join("games");
     let text = "[Site \"new\"]\n\n1. e4 1-0\n";
-    let game = pgn::read_single_game(text.as_bytes()).expect("a valid game");
+    let game = pgn::read_single_game(text.as_bytes())
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     let id = Some(Database::open(&path).map_err(io::Error::other)?.id());
     let copy = || copy_games(std::slice::from_ref(&game), &path, &PendingWrite::default());
@@ -4066,7 +4327,9 @@ fn games_are_added_through_a_link() -> io::Result<()> {
     store(&path, &[])?;
     std::os::unix::fs::symlink(&path, &link)?;
     for (count, moves) in ["1. e4 *\n", "1. d4 *\n"].into_iter().enumerate() {
-        let game = pgn::read_single_game(moves.as_bytes()).expect("a valid game");
+        let game = pgn::read_single_game(moves.as_bytes())
+            .expect("a valid game")
+            .game;
         assert_eq!(
             copy_games(&[game], &link, &PendingWrite::default())?.added,
             1
@@ -4087,7 +4350,9 @@ fn a_pgn_file_that_has_the_same_bytes_is_saved_again() -> io::Result<()> {
     let root = directory.0.join("states");
     fs::create_dir(&root)?;
     fs::write(&path, "1. d4 *\n")?;
-    let game = pgn::read_single_game(b"1. e4 *\n").expect("a valid game");
+    let game = pgn::read_single_game(b"1. e4 *\n")
+        .expect("a valid game")
+        .game;
     let history = || PgnHistory {
         root: &root,
         captured_at: 1_767_346_200,
@@ -4118,7 +4383,9 @@ fn games_are_added_in_a_folder_that_cannot_be_opened() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let directory = Directory::new("closed-folder")?;
     let path = directory.0.join("games");
-    let game = pgn::read_single_game(b"1. e4 1-0\n").expect("a valid game");
+    let game = pgn::read_single_game(b"1. e4 1-0\n")
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o111))?;
     let added = append_database_game(&path, &game);

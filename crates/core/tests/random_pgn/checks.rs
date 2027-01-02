@@ -5,7 +5,8 @@ use std::io::{self, Read};
 
 use zobrist_core::game::{Game, MainLine, Move, Steps};
 use zobrist_core::pgn::{
-    Entry, Problem, Reason, read_complete_games, read_games, read_single_game, write_game,
+    Entry, Problem, Reason, is_single_game, read_complete_games, read_games, read_single_game,
+    write_game,
 };
 use zobrist_core::rules::{CastlingRules, ChessPosition};
 
@@ -13,7 +14,7 @@ use zobrist_core::rules::{CastlingRules, ChessPosition};
 pub type Tally = BTreeMap<&'static str, usize>;
 
 /// Every kind that has to come up, so that no check passes without a case for it.
-pub const KINDS: [&str; 31] = [
+pub const KINDS: [&str; 32] = [
     "a text without a game",
     "a text with several games",
     "text between games",
@@ -44,6 +45,7 @@ pub const KINDS: [&str; 31] = [
     "a set-up position",
     "a start position of Chess960",
     "a text that is one complete game",
+    "one game with skipped text",
     "a text of several complete games",
 ];
 
@@ -232,7 +234,10 @@ fn check_written(game: &Game, before: Option<&Reason>) -> Result<(), Fault> {
         let details = format!("{problem:?}, left out: {left_out}\n{}", lossy(&written));
         return Err(("written with a problem", details));
     }
-    if problem.is_none() && read_single_game(&written).as_ref() != Some(game) {
+    if problem.is_none()
+        && !read_single_game(&written)
+            .is_some_and(|read| read.game == *game && read.left_out.is_empty())
+    {
         let details = lossy(&written);
         return Err(("written, but not one complete game", details));
     }
@@ -254,13 +259,21 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
     let is_complete = read_complete_games(text, |entry| complete.push(entry)).is_ok();
     let single = read_single_game(text);
     let is_one = is_complete && matches!(&complete[..], [Entry::Game { problem: None, .. }]);
-    if single.is_some() != is_one {
+    if single.is_some() != is_one || is_single_game(text) != is_one {
         let details = format!("single: {single:?}\ncomplete ({is_complete}): {complete:?}");
         return Err(("a single game for one strict reader only", details));
     }
     if let Some(single) = single {
         let is_listed = matches!(&listed[..],
-            [Entry::Game { game, problem: None, .. }] if **game == single);
+            [Entry::Game { game, problem: None, .. }] if **game == single.game);
+        if !matches!(&complete[..], [Entry::Game { left_out, .. }] if *left_out == single.left_out)
+        {
+            let details = format!("{single:?}\ncomplete: {complete:?}");
+            return Err(("wrong report for a single game", details));
+        }
+        if !single.left_out.is_empty() {
+            *tally.entry("one game with skipped text").or_default() += 1;
+        }
         if !is_listed {
             let details = format!("{single:?}\nlist: {all:?}");
             return Err(("another game from the reader of a single game", details));
@@ -287,7 +300,7 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
 fn agree(text: &[u8], complete: &[Entry], all: &[Entry]) -> bool {
     let (found, listed) = (games(complete), games(all));
     let mut without_pieces = text.to_vec();
-    let mut games_before = Vec::new();
+    let mut fragments = Vec::new();
     for entry in all {
         if let Entry::StrayText {
             after_game,
@@ -295,17 +308,18 @@ fn agree(text: &[u8], complete: &[Entry], all: &[Entry]) -> bool {
             escaped: false,
         } = entry
         {
+            let start_byte = range.start;
             let range = usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap();
             if text[range.clone()].starts_with(b"[") {
                 // A byte order mark in front of it belongs to it.
                 let before = &text[..range.start];
                 let start = before.strip_suffix(b"\xef\xbb\xbf").unwrap_or(before).len();
                 without_pieces[start..range.end].fill(b'\n');
-                games_before.push(*after_game);
+                fragments.push((*after_game, start_byte));
             }
         }
     }
-    if games_before.is_empty() {
+    if fragments.is_empty() {
         return found == listed;
     }
     let mut again = Vec::new();
@@ -318,19 +332,19 @@ fn agree(text: &[u8], complete: &[Entry], all: &[Entry]) -> bool {
             },
             Entry::Game {
                 number,
-                range: reported_range,
                 left_out: reported,
                 ..
             },
         ) = (expected, *found)
-            && games_before.contains(&(number - 1))
+            && let Some((_, start)) = fragments.iter().find(|(after, _)| after + 1 == *number)
         {
-            if reported.is_empty() {
+            // It names the piece first, and the other reader does not.
+            if reported == left_out || !reported.to_string().starts_with("skipped text \"[") {
                 return false;
             }
             left_out.clone_from(reported);
-            if let (Some(range), Some(reported)) = (range, reported_range) {
-                range.start = reported.start;
+            if let Some(range) = range {
+                range.start = *start;
             }
         }
     }

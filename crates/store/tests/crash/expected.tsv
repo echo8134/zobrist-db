@@ -79,8 +79,9 @@ killed/large	kills=1	kills=1000 saves=4400
 several/database	kills=30 saves=22 openings=1000	kills=10000 saves=12000 openings=1000000
 several/pgn	kills=30 saves=29	kills=10000 saves=17000
 full-disk/all	full-disks=1	operations=16 full-disks=39
-changed-byte/small	changes=2500	changes=210000
-changed-byte/index	changes=82	changes=13000
+changed-byte/small	changes=2500 opened-saves=100 refused-saves=100	changes=210000 opened-saves=100 refused-saves=100
+changed-byte/unindexed	changes=150 opened-saves=1 refused-saves=60	changes=15000 opened-saves=50 refused-saves=7000
+changed-byte/index	changes=82 opened-saves=10 refused-saves=10	changes=13000 opened-saves=100 refused-saves=100
 changed-byte/version-1	changes=1100	changes=96000
 changed-byte/version-2	changes=82	changes=2100
 changed-byte/version-3	changes=82	changes=2400
