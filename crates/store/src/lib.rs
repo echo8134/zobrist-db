@@ -87,6 +87,10 @@
 //! | 3 | The start position is one of Chess960. |
 //! | 4 | The game has annotations. |
 //!
+//! Earlier versions refused a `FEN` tag with impossible castling rights or an impossible en passant
+//! square. They stored such a game with its tags, without moves and without a start position. It
+//! starts where the tag says, without what is impossible there.
+//!
 //! Each annotation instruction starts with one byte. Operands follow immediately.
 //!
 //! | Byte | Instruction |
@@ -428,8 +432,20 @@ impl Database {
         self.id() == earlier.id() && saves.any(|save| save.name == earlier.state.name)
     }
 
-    /// Reads every block of games and compares its checksum with the stored one.
+    /// Reads every block of games and the records of all saves, and compares their checksums with
+    /// the stored ones. If only the record of an earlier save is damaged, all games can still be
+    /// read. A new file, such as a backup, then goes without that record and those before it.
     pub fn verify(&self) -> Result<(), OpenError> {
+        self.verify_games()?;
+        for save in self.past_saves(VERSION) {
+            save?;
+        }
+        Ok(())
+    }
+
+    /// As for [`Self::verify`], but only the games. This is the check before they are all handed out,
+    /// for example as PGN: no game needs the record of an earlier save.
+    pub fn verify_games(&self) -> Result<(), OpenError> {
         Ok(State::verify(&self.source, &self.state.segments)?)
     }
 
@@ -465,7 +481,7 @@ impl Database {
     }
 
     /// When the collection was saved and how many games it had then, from the last time to the
-    /// first. The times are milliseconds since 1970.
+    /// first. The times are milliseconds since 1970. A damaged record ends this with an error.
     pub fn saves(&self) -> impl Iterator<Item = Result<(u64, u64), OpenError>> + '_ {
         self.past_saves(VERSION).map(|save| {
             let save = save?;
@@ -489,8 +505,19 @@ impl Database {
         })
     }
 
-    fn all_saves(&self, version: u32) -> io::Result<Vec<Save>> {
-        self.past_saves(version).collect()
+    /// The saves that a new file remembers. A damaged record of an earlier save ends the list, as
+    /// nobody can tell what came before it. No game needs these records.
+    fn kept_saves(&self, version: u32) -> io::Result<Vec<Save>> {
+        let mut saves = Vec::new();
+        for save in self.past_saves(version) {
+            match save {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData && !saves.is_empty() => {
+                    break;
+                }
+                save => saves.push(save?),
+            }
+        }
+        Ok(saves)
     }
 
     /// Reads games in stored order. Each call starts again at the first game.

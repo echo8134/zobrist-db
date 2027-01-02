@@ -522,6 +522,67 @@ fn a_stored_game_with_a_refused_start_position_can_be_exported_edited_and_saved(
     Ok(())
 }
 
+/// An earlier version wrote this file, see `position_index.rs`. It had refused the castling rights
+/// in the tag of one of these games and the en passant square in that of the other, and stored
+/// both with the usual start.
+#[test]
+fn a_move_in_a_stored_game_with_only_tags_is_played_from_the_position_in_its_tag()
+-> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("refused-starts")?;
+    let path = directory.0.join("games");
+    fs::write(&path, include_bytes!("fixtures/refused-starts.zobrist"))?;
+    for (place, [from, to], san) in [(6, ["e2", "f3"], "3. Kf3"), (7, ["e7", "e5"], "1... e5")] {
+        let stored = read(&path)?.swap_remove(place);
+        let mut text = Vec::new();
+        pgn::write_game(&stored, &mut text)?;
+        let parsed = pgn::read_single_game(&text).unwrap();
+        assert!(parsed.left_out.is_empty());
+        assert_eq!(parsed.game, stored);
+
+        let mut editor = GameEditor::new(stored.clone());
+        editor.play(from.parse()?, to.parse()?, None).unwrap();
+        replace_database_game(&path, id(&path)?, one_based(place), editor.game(), &stored)?;
+        let saved = read(&path)?.swap_remove(place);
+        assert_eq!(saved, *editor.game());
+        let (tags, result) = (String::from_utf8(text)?, stored.result());
+        let tags = tags.strip_suffix(&format!("{result}\n")).unwrap();
+        let mut text = Vec::new();
+        pgn::write_game(&saved, &mut text)?;
+        assert_eq!(String::from_utf8(text)?, format!("{tags}{san} {result}\n"));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_export_reports_a_line_break_and_keeps_the_whole_tag() -> io::Result<()> {
+    let directory = Directory::new("export-line-break")?;
+    let path = directory.0.join("games");
+    let game = |white: &str| {
+        let tags = vec![tag("White", white), tag("Black", "B")];
+        let mut builder = GameBuilder::new(tags, ChessPosition::default());
+        builder.play("e4".parse().unwrap()).unwrap();
+        builder.comment("keep\nthis".to_owned());
+        builder.finish(Outcome::WhiteWin)
+    };
+    let original = game("A\\\n");
+    store(&path, std::slice::from_ref(&original))?;
+    let target = directory.0.join("games.pgn");
+    let mut database = Database::open(&path).unwrap();
+    let report = export_pgn(&mut database, &target, &PendingWrite::default())?;
+    assert_eq!(report.games, 1);
+    let text = fs::read(&target)?;
+    let parsed = pgn::read_single_game(&text).unwrap();
+    assert!(parsed.left_out.is_empty());
+    assert_eq!(parsed.game, game("A\\ "));
+    assert_eq!(read(&path).unwrap(), [original]);
+    assert_eq!(report.problems, 1);
+    assert_eq!(
+        report.first_problem.as_deref(),
+        Some("game 1 (A\\  - B): replaced a line break in PGN tag White with a space")
+    );
+    Ok(())
+}
+
 #[test]
 fn an_export_goes_on_behind_a_game_that_pgn_cannot_hold() -> io::Result<()> {
     let directory = Directory::new("export-unwritable")?;
@@ -3956,6 +4017,65 @@ fn a_list_shows_the_first_kibibyte_of_a_long_tag_value() {
 }
 
 #[test]
+fn an_edited_game_with_more_than_fifty_thousand_plies_reads_back_whole() {
+    let source = format!("{}*", "Nf3 Nf6 Ng1 Ng8 ".repeat(12_500));
+    let mut editor = zobrist_core::editor::GameEditor::new(
+        pgn::read_single_game(source.as_bytes()).unwrap().game,
+    );
+    assert!(editor.add_variation(&["e2e4".parse().unwrap()]).unwrap());
+    let game = editor.into_game();
+    assert_eq!(game.counts().main_line_moves, 50_000);
+    assert_eq!(game.counts().variations, 1);
+    let directory = Directory::new("large-analysis").unwrap();
+    let file = directory.0.join("analysis.pgn");
+    zobrist_store::add_pgn_game(&file, &game, None).unwrap();
+    let text = fs::read(&file).unwrap();
+    assert!(
+        pgn::read_single_game(&text)
+            .is_some_and(|read| read.game == game && read.left_out.is_empty()),
+        "lost the 50,001-ply analysis"
+    );
+    let path = directory.0.join("analysis");
+    store(&path, std::slice::from_ref(&game)).unwrap();
+    assert_eq!(read(&path).unwrap(), [game]);
+}
+
+#[test]
+fn an_edited_game_beyond_the_pgn_memory_limit_cannot_be_written() {
+    let mut builder = GameBuilder::new(Vec::new(), ChessPosition::default());
+    for _ in 0..127 {
+        builder.comment("x".repeat(1 << 21));
+    }
+    let room = zobrist_core::game::MAX_GAME_SIZE - builder.size() - size_of::<String>();
+    builder.comment("x".repeat(room));
+    assert_eq!(builder.size(), zobrist_core::game::MAX_GAME_SIZE);
+    let mut editor = zobrist_core::editor::GameEditor::new(builder.finish(Outcome::Unknown));
+    pgn::write_game(editor.game(), io::sink()).unwrap();
+    editor
+        .play("e2".parse().unwrap(), "e4".parse().unwrap(), None)
+        .unwrap();
+    let game = editor.into_game();
+    assert_eq!(game.counts().comments, 128);
+    let mut text = Vec::new();
+    let error = pgn::write_game(&game, &mut text).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(text.len(), 0);
+    assert!(pgn::write_game_partly(&game, io::sink()).is_err());
+}
+
+#[test]
+fn an_edited_game_beyond_the_database_memory_limit_is_not_published() {
+    let directory = Directory::new("oversize-game").unwrap();
+    let path = directory.0.join("games");
+    let mut tags = vec![tag("Event", "large")];
+    tags.extend(vec![tag("Note", &"x".repeat(1 << 16)); 8192]);
+    let game = GameBuilder::new(tags, ChessPosition::default()).finish(Outcome::Unknown);
+    let error = store(&path, &[game]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!path.exists());
+}
+
+#[test]
 fn a_game_that_the_pgn_reader_stopped_at_its_limit_can_be_stored() {
     let directory = Directory::new("longest-game").unwrap();
     let path = directory.0.join("games.zobrist");
@@ -3992,7 +4112,7 @@ fn a_trailing_space_is_part_of_a_tag_value() -> Result<(), Box<dyn Error>> {
 fn repeated_symbols_survive_storage() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("repeated-symbols")?;
     let path = directory.0.join("games");
-    let game = pgn::read_single_game(b"1. e4 $10 $10 *").unwrap();
+    let game = pgn::read_single_game(b"1. e4 $10 $10 *").unwrap().game;
     assert_eq!(
         game.steps()
             .next()
@@ -4014,7 +4134,8 @@ fn a_capture_promoting_to_a_rook_keeps_its_move_code() {
     let directory = Directory::new("promotion-code").unwrap();
     let path = directory.0.join("game");
     let game = pgn::read_single_game(b"[FEN \"1r5k/P7/8/8/8/8/8/4K3 w - - 0 1\"]\n\n1. axb8=R+ *")
-        .unwrap();
+        .unwrap()
+        .game;
     store(&path, &[game]).unwrap();
     let bytes = fs::read(path).unwrap();
     let segment = number(&bytes, 12) + 68;
@@ -4135,7 +4256,9 @@ fn games_are_added_only_once_the_name_of_the_file_is_on_the_disk() -> io::Result
     let directory = Directory::new("unsynced-name")?;
     let path = directory.0.join("games");
     let text = "[Site \"new\"]\n\n1. e4 1-0\n";
-    let game = pgn::read_single_game(text.as_bytes()).expect("a valid game");
+    let game = pgn::read_single_game(text.as_bytes())
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     let before = fs::read(&path)?;
     let id = Some(Database::open(&path).map_err(io::Error::other)?.id());
@@ -4167,7 +4290,9 @@ fn games_that_are_there_already_are_on_the_disk_before_they_are_skipped() -> io:
     let directory = Directory::new("unsynced-games")?;
     let path = directory.0.join("games");
     let text = "[Site \"new\"]\n\n1. e4 1-0\n";
-    let game = pgn::read_single_game(text.as_bytes()).expect("a valid game");
+    let game = pgn::read_single_game(text.as_bytes())
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     let id = Some(Database::open(&path).map_err(io::Error::other)?.id());
     let copy = || copy_games(std::slice::from_ref(&game), &path, &PendingWrite::default());
@@ -4202,7 +4327,9 @@ fn games_are_added_through_a_link() -> io::Result<()> {
     store(&path, &[])?;
     std::os::unix::fs::symlink(&path, &link)?;
     for (count, moves) in ["1. e4 *\n", "1. d4 *\n"].into_iter().enumerate() {
-        let game = pgn::read_single_game(moves.as_bytes()).expect("a valid game");
+        let game = pgn::read_single_game(moves.as_bytes())
+            .expect("a valid game")
+            .game;
         assert_eq!(
             copy_games(&[game], &link, &PendingWrite::default())?.added,
             1
@@ -4223,7 +4350,9 @@ fn a_pgn_file_that_has_the_same_bytes_is_saved_again() -> io::Result<()> {
     let root = directory.0.join("states");
     fs::create_dir(&root)?;
     fs::write(&path, "1. d4 *\n")?;
-    let game = pgn::read_single_game(b"1. e4 *\n").expect("a valid game");
+    let game = pgn::read_single_game(b"1. e4 *\n")
+        .expect("a valid game")
+        .game;
     let history = || PgnHistory {
         root: &root,
         captured_at: 1_767_346_200,
@@ -4254,7 +4383,9 @@ fn games_are_added_in_a_folder_that_cannot_be_opened() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let directory = Directory::new("closed-folder")?;
     let path = directory.0.join("games");
-    let game = pgn::read_single_game(b"1. e4 1-0\n").expect("a valid game");
+    let game = pgn::read_single_game(b"1. e4 1-0\n")
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o111))?;
     let added = append_database_game(&path, &game);

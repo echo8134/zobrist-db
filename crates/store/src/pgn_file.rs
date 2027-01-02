@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use zobrist_core::game::{Game, Outcome, Tag, played_on};
-use zobrist_core::pgn::{self, Entry};
+use zobrist_core::pgn::{self, Entry, LeftOut, Problem, Reason};
 
 use std::sync::Arc;
 
@@ -245,19 +245,16 @@ pub fn add_pgn_games<E: From<io::Error>>(
         let mut games = 0;
         let mut first_reads_back = false;
         pgn::read_games(&staged.file, |entry| {
-            if let Entry::Game { game, .. } = entry {
+            if let Entry::Game { game, range, .. } = entry {
                 if games == old_games {
-                    first_reads_back = *game == first;
+                    first_reads_back = range.is_some_and(|range| range.start == prefix_length)
+                        && reads_back_as(&first, &game);
                 }
                 games += 1;
             }
         })?;
         if !first_reads_back || games != old_games + added {
-            return Err(refusal(
-                "the added games would not read back as separate games after the existing games"
-                    .to_owned(),
-            )
-            .into());
+            return Err(unfinished_end().into());
         }
     }
     let warning = target.publish(staged)?;
@@ -277,28 +274,65 @@ pub fn add_pgn_game(
     history: Option<PgnHistory<'_>>,
 ) -> io::Result<(NonZeroU64, Option<String>)> {
     let target = SaveTarget::new(destination(target)?, history)?;
-    let (staged, _) = stage_with_added(&target.path, |add| add(game))?;
+    let (staged, prefix_length) = stage_with_added(&target.path, |add| add(game))?;
     (&staged.file).rewind()?;
     let mut games = 0;
     let mut last_is_the_game = false;
     pgn::read_games(&staged.file, |entry| {
         if let Entry::Game {
             game: read,
+            range,
             problem,
+            left_out,
             ..
         } = entry
         {
             games += 1;
-            last_is_the_game = problem.is_none() && *read == *game;
+            last_is_the_game = range.is_some_and(|range| range.start == prefix_length)
+                && reads_back_as(game, &read)
+                && is_whole(problem.as_ref(), &left_out);
         }
     })?;
     let number = NonZeroU64::new(games)
         .filter(|_| last_is_the_game)
-        .ok_or_else(|| {
-            refusal("the file would not read back with the new game as its last game".to_owned())
-        })?;
+        .ok_or_else(unfinished_end)?;
     let warning = target.publish(staged)?;
     Ok((number, warning))
+}
+
+/// Only a tag value can differ, and only where the writer replaced a line break.
+/// The caller can keep the original game after saving and supply it on the next save.
+fn reads_back_as(original: &Game, read: &Game) -> bool {
+    original.tags().len() == read.tags().len()
+        && original
+            .tags()
+            .iter()
+            .zip(read.tags())
+            .all(|(tag, written)| {
+                tag.name == written.name
+                    && if tag.value.contains('\n') {
+                        tag.value.replace("\r\n", " ").replace('\n', " ") == written.value
+                    } else {
+                        tag.value == written.value
+                    }
+            })
+        && original.start_position() == read.start_position()
+        && original.main_line() == read.main_line()
+        && original.result() == read.result()
+}
+
+fn unfinished_end() -> io::Error {
+    refusal(
+        "The new game cannot be kept separate. Check the end of the file for unfinished tags or comments."
+            .to_owned(),
+    )
+}
+
+/// Whether the reader kept all that [`pgn::write_game`] wrote of a game. It reports a start
+/// position that it cannot read, but such a game is written only if it has no moves to lose. Any
+/// other problem behind that one is in what was left out.
+fn is_whole(problem: Option<&Problem>, left_out: &LeftOut) -> bool {
+    problem.is_none_or(|problem| problem.reason == Reason::InvalidFen && left_out.is_empty())
 }
 
 /// Stages the target with the supplied games and returns the length of the prefix, including the separator.
@@ -326,7 +360,7 @@ fn stage_with_added<E: From<io::Error>>(
 
 /// Replaces game `number` of a PGN file, counting from 1, and keeps every other byte of the
 /// file. Returns any warning about capturing the previous state. If supplied, the expected
-/// game must still occupy that row. A mismatch returns [`PgnWriteConflict::GameChanged`]. A
+/// game must still occupy that row as written by [`pgn::write_game`]. A mismatch returns [`PgnWriteConflict::GameChanged`]. A
 /// row with text that the reader did not keep returns [`PgnWriteConflict::PartlyRead`], because
 /// whoever supplies the game that they read there does not know of that text.
 /// The new game stands where the old one stood, written as [`pgn::write_game`] writes it.
@@ -366,7 +400,7 @@ pub fn replace_pgn_game(
             games += 1;
             if games == number.get() {
                 found = Some(range);
-                expected_matches = expected_game.is_none_or(|game| *held == *game);
+                expected_matches = expected_game.is_none_or(|game| reads_back_as(game, &held));
                 unread = match problem {
                     Some(problem) => Some(format!("Problem: {}.", problem.reason)),
                     None => (!left_out.is_empty()).then(|| format!("Problem: {left_out}.")),
@@ -416,12 +450,13 @@ pub fn replace_pgn_game(
         if let Entry::Game {
             game: read,
             problem,
+            left_out,
             ..
         } = entry
         {
             staged_games += 1;
             if staged_games == number.get() {
-                reads_back = problem.is_none() && *read == *game;
+                reads_back = reads_back_as(game, &read) && is_whole(problem.as_ref(), &left_out);
             }
         }
     })?;

@@ -19,7 +19,7 @@ pub(super) fn read_entries(
 ) -> io::Result<()> {
     let mut scanner = Scanner::new(source);
     let mut collector = Collector::new(each, max_plies);
-    loop {
+    'entries: loop {
         let start = scanner.start();
         if let Some(range) = scanner.escaped_lines.take()
             && matches!(input, Input::File)
@@ -33,7 +33,14 @@ pub(super) fn read_entries(
         while let Some(tag) = scanner.tag()? {
             match tag {
                 TagToken::Tag(tag) => collector.add_tag(tag),
-                TagToken::Skipped(skipped) => collector.skip_text(&skipped),
+                // A fragment in front of the game must stay when the game is replaced.
+                TagToken::Fragment(text)
+                    if !matches!(input, Input::Complete) && text.range.start == start =>
+                {
+                    collector.leading_fragment(input, text);
+                    continue 'entries;
+                }
+                TagToken::Fragment(text) | TagToken::Skipped(text) => collector.skip_text(&text),
                 TagToken::Unreadable if matches!(input, Input::File) => {
                     collector.end_game(Reason::UnreadableTagLine);
                 }
@@ -125,6 +132,8 @@ pub(super) struct Skipped<'a> {
 enum TagToken<'a> {
     Tag(Tag),
     Unreadable,
+    /// A lone opening bracket, or a tag cut off before its value and followed by a blank line.
+    Fragment(Skipped<'a>),
     Skipped(Skipped<'a>),
 }
 
@@ -394,8 +403,15 @@ impl<R: Read> Scanner<R> {
                         if let Some(length) = line_end {
                             self.take(length);
                         }
-                        self.tag_bracket()?;
+                        let closed = self.tag_bracket()?;
                         self.line = if byte == b']' { Line::Tag } else { Line::Start };
+                        if byte == b'\n'
+                            && !closed
+                            && (self.last_non_space == self.skipped_from + 1
+                                || self.peek(1)?.starts_with(b"\n"))
+                        {
+                            return Ok(Some(TagToken::Fragment(self.skipped())));
+                        }
                         return Ok(Some(TagToken::Skipped(self.skipped())));
                     }
                     (None, b'"') => quote = Some(index),
@@ -567,25 +583,25 @@ impl<R: Read> Scanner<R> {
     }
 
     fn comment(&mut self) -> io::Result<Token<'_>> {
-        let bytes = self.peek(MARKED_TAG_LINE.len())?;
-        if bytes.is_empty() {
-            self.in_comment = false;
-            return Ok(Token::UnclosedComment(self.last_non_space));
+        let length = self.length_until(|byte| byte == b'}')?;
+        if length > 0 {
+            return Ok(Token::Comment(self.take(length), false));
         }
-        if bytes.starts_with(MARKED_TAG_LINE.as_bytes()) {
-            self.take(BOM.len());
-            return Ok(Token::CommentBreak);
+        match self.peek(1)? {
+            [] => {
+                self.in_comment = false;
+                Ok(Token::UnclosedComment(self.last_non_space))
+            }
+            [b'}', ..] => {
+                self.take(1);
+                self.in_comment = false;
+                Ok(Token::Comment(&[], true))
+            }
+            _ => {
+                self.take(BOM.len());
+                Ok(Token::CommentBreak)
+            }
         }
-        let length = bytes
-            .iter()
-            .enumerate()
-            .position(|(index, byte)| *byte == b'}' || (index > 0 && *byte == BOM[0]))
-            .unwrap_or(bytes.len());
-        if bytes.get(length) == Some(&b'}') {
-            self.in_comment = false;
-            return Ok(Token::Comment(&self.take(length + 1)[..length], true));
-        }
-        Ok(Token::Comment(self.take(length), false))
     }
 
     fn line_comment(&mut self) -> io::Result<Token<'_>> {
