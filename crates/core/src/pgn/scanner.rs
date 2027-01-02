@@ -127,6 +127,8 @@ pub(super) struct Skipped<'a> {
     /// As much of the text as a report can quote.
     pub(super) text: &'a [u8],
     pub(super) range: Range<u64>,
+    /// Text that ends here or later is one piece with it. One space or line end may separate them.
+    pub(super) joins: u64,
 }
 
 enum TagToken<'a> {
@@ -177,6 +179,7 @@ struct Scanner<R> {
     /// The start of the text that the scanner passes over, up to `QUOTED_BYTES`.
     skipped: Vec<u8>,
     skipped_from: u64,
+    skipped_joins: u64,
     /// Lines behind `%` in front of the entry.
     escaped_lines: Option<Range<u64>>,
     line: Line,
@@ -208,6 +211,7 @@ impl<R: Read> Scanner<R> {
             in_line_comment: false,
             skipped: Vec::new(),
             skipped_from: 0,
+            skipped_joins: 0,
             escaped_lines: None,
             line: Line::NoTag,
         }
@@ -217,11 +221,12 @@ impl<R: Read> Scanner<R> {
     /// source hands out its bytes and must not change what is read.
     fn peek(&mut self, needed: usize) -> io::Result<&[u8]> {
         if self.end - self.first < needed && !self.eof {
-            if self.first != 0 {
-                self.buffer.copy_within(self.first..self.end, 0);
-                self.end -= self.first;
-                self.first = 0;
-            }
+            // The two bytes before the next one stay, so that `skip` can see a line end there.
+            let passed = self.first.saturating_sub(2);
+            self.buffer.copy_within(passed..self.end, 0);
+            self.end -= passed;
+            self.first -= passed;
+            let needed = self.first + needed;
             if needed > self.buffer.len() {
                 self.buffer.resize(needed.next_power_of_two(), 0);
             }
@@ -288,6 +293,8 @@ impl<R: Read> Scanner<R> {
     fn skip(&mut self, length: usize) {
         self.skipped.clear();
         self.skipped_from = self.offset;
+        let line_end = self.buffer[..self.first].ends_with(b"\r\n");
+        self.skipped_joins = self.offset.saturating_sub(if line_end { 2 } else { 1 });
         self.skip_more(length);
     }
 
@@ -316,6 +323,7 @@ impl<R: Read> Scanner<R> {
         Skipped {
             text: &self.skipped,
             range: self.skipped_from..self.last_non_space,
+            joins: self.skipped_joins,
         }
     }
 
@@ -423,12 +431,10 @@ impl<R: Read> Scanner<R> {
                             name: decode_utf8_or_latin1(line[1..open].trim_ascii()),
                             value: tag_value(&line[open + 1..index]),
                         };
-                        if byte == b'"' {
-                            self.line = if self.tag_bracket()? {
-                                Line::Tag
-                            } else {
-                                Line::OpenTag
-                            };
+                        if self.tag_bracket()? || self.bracket_on_next_line()? {
+                            self.line = Line::Tag;
+                        } else if byte == b'"' {
+                            self.line = Line::OpenTag;
                         }
                         let fits =
                             written_tag_length(&tag.name, &tag.value) <= SUPPORTED_TAG_LINE_LENGTH;
@@ -471,6 +477,24 @@ impl<R: Read> Scanner<R> {
             self.take(1);
         }
         Ok(closed)
+    }
+
+    /// Takes the bracket that ends a tag if the next line starts with it. A blank line separates.
+    fn bracket_on_next_line(&mut self) -> io::Result<bool> {
+        if !self.peek(1)?.starts_with(b"\n") {
+            return Ok(false);
+        }
+        for index in 1..SUPPORTED_TAG_LINE_LENGTH {
+            match self.peek(index + 1)?.get(index) {
+                Some(b' ' | b'\t' | b'\r') => {}
+                Some(b']') => {
+                    self.take(index + 1);
+                    return Ok(true);
+                }
+                _ => break,
+            }
+        }
+        Ok(false)
     }
 
     /// Looks for the bracket that ends the text behind the value of a tag. Without one on the
