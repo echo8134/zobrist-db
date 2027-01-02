@@ -4,15 +4,12 @@ Noticed by: append_small batch_small
 diff --git a/crates/store/src/storage.rs b/crates/store/src/storage.rs
 --- a/crates/store/src/storage.rs
 +++ b/crates/store/src/storage.rs
-@@ -112,10 +112,7 @@ impl Place {
-     /// damaged, no state lies there.
-     pub(super) fn newest(source: &Source, version: u32) -> Result<Self, OpenError> {
+@@ -140,7 +140,7 @@ impl Place {
          let named = Self::named(source, version)?;
--        match named.torn(source) {
--            Err(OpenError::Damaged) => Ok(named),
--            newest => newest,
--        }
-+        Ok(named)
+         match named.at_end(source) {
+             Err(OpenError::Damaged) => Ok((named, HeaderIs::Whole)),
+-            found => found,
++            _ => Ok((named, HeaderIs::Whole)),
+         }
      }
  
-     /// The place of the newest state if a crash interrupted the write that lets this header name
