@@ -80,8 +80,16 @@ impl Running {
         fs::write(report, "")?;
         let mut command = saver(&format!("killed {task}"), root, report)?;
         command.stdout(Stdio::null()).stderr(Stdio::null());
-        let running = Self(command.spawn()?);
+        let mut running = Self(command.spawn()?);
         while !fs::read_to_string(report)?.starts_with("start\n") {
+            // It can also have started and ended since the report was read. Then the kill fails.
+            if let Some(status) = running.0.try_wait()?
+                && fs::read_to_string(report)?.is_empty()
+            {
+                return Err(
+                    format!("the program ended before its first save with {status}").into(),
+                );
+            }
             thread::sleep(Duration::from_micros(200));
         }
         Ok(running)
@@ -164,6 +172,10 @@ pub fn kill(name: &str) -> Result<Counts> {
                 ))
             };
             killed.map_err(|error| context(format!("{error}, {text}")))?;
+            // The kill can come before a program that gave up has ended by itself.
+            if let Some(failure) = text.lines().find(|line| !["start", "done"].contains(line)) {
+                return Err(context(failure.to_owned()));
+            }
             let done = step + text.lines().filter(|line| *line == "done").count() as u64;
             let games = read(&root, file).map_err(|error| context(error.to_string()))?;
             let fits = |steps| -> Result<bool> {
@@ -333,9 +345,22 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
         } else {
             append_database_game(&path, &extra)?;
         }
-        if read(&root, file)? != [games, vec![extra]].concat() {
+        let after = read(&root, file)?;
+        if after != [games.clone(), vec![extra.clone()]].concat() {
+            let gone = games.iter().filter(|game| !after.contains(game)).count();
+            let more = after
+                .iter()
+                .filter(|game| !games.contains(game) && **game != extra)
+                .count();
+            thread::sleep(Duration::from_millis(200));
+            let again = read(&root, file)?;
             return Err(fault(format!(
-                "{name}: the next save has changed other games"
+                "{name}: the next save has changed other games: DIFF {} before, {} after, {gone} of the earlier ones gone, {more} more that were not seen before, own game there {}, read again {} with own game {}",
+                games.len(),
+                after.len(),
+                after.contains(&extra),
+                again.len(),
+                again.contains(&extra)
             )));
         }
     }
@@ -343,7 +368,8 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
 }
 
 /// Takes the games out that this program has saved. Each has to be there once as it was reported, or
-/// as the program was saving it when it ended.
+/// as the program was saving it when it ended. What the program itself found wrong after a save
+/// counts even if the file is right by now.
 fn take_games_of(
     writer: u64,
     text: &str,
@@ -363,7 +389,8 @@ fn take_games_of(
                 told.entry(number.parse()?).or_default()[1] = version.parse()?;
             }
             ["refused", ..] => *counts.entry("refused-saves").or_default() += 1,
-            _ => {}
+            ["start"] => {}
+            _ => return Err(format!("program {writer} reported: {line}").into()),
         }
     }
     for (number, versions) in told {
