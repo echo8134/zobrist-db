@@ -1253,6 +1253,10 @@ fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() -> io::Result<()
     fs::remove_file(&lock)?;
     fs::create_dir(&lock)?;
     assert_refused("delete it")?;
+    // To say that another program is saving would be wrong for as long as this is there.
+    fs::write(lock.join("notes"), "")?;
+    assert_refused("Move or rename")?;
+    fs::remove_file(lock.join("notes"))?;
     fs::create_dir(lock.join("left"))?;
     assert_refused("delete it")?;
     fs::write(lock.join("left/notes"), "")?;
@@ -1269,6 +1273,33 @@ fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() -> io::Result<()
             assert_eq!(fs::read_link(&lock)?, *empty);
             fs::remove_file(&lock)?;
         }
+        fs::create_dir(&lock)?;
+        std::os::unix::fs::symlink(&folder, lock.join("link"))?;
+        assert_refused("Move or rename")?;
+        fs::remove_dir_all(&lock)?;
+        // The lock of another user's save can be closed to this one, or only the folder inside.
+        let set_mode = |path: &Path, mode| {
+            fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+        };
+        let left = lock.join("left");
+        fs::create_dir_all(&left)?;
+        for closed in [&lock, &left] {
+            set_mode(closed, 0)?;
+            assert_refused("Another program is saving this file, or a stopped one has left it")?;
+            set_mode(closed, 0o700)?;
+        }
+        // What lies beside such folders is still somebody's. Some drives list the newest first.
+        fs::write(lock.join("notes"), "")?;
+        let closed: [_; 6] = std::array::from_fn(|number| lock.join(number.to_string()));
+        for closed in &closed {
+            fs::create_dir(closed)?;
+            set_mode(closed, 0)?;
+        }
+        assert_refused("Move or rename")?;
+        for closed in &closed {
+            fs::remove_dir(closed)?;
+        }
+        fs::remove_dir_all(&lock)?;
         fs::remove_file(&file)?;
         fs::remove_dir(&folder)?;
     }
