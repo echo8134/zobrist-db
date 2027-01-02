@@ -105,12 +105,18 @@ impl Drop for Running {
     }
 }
 
+/// The file that keeps other saves of this PGN file away.
+fn lock_of(name: &str) -> String {
+    format!(".{name}.zobrist-lock")
+}
+
 /// Fails if the folder holds a file that nobody asked for. An unfinished save may still have its
-/// own folder.
+/// own folder and the lock of a PGN file.
 fn check_folder(root: &Path, name: &str) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?.file_name().into_string().map_err(|_| "a name")?;
-        if ![name, "data", "tmp"].contains(&entry.as_str()) && !entry.starts_with(".zobrist-") {
+        let unfinished = entry.starts_with(".zobrist-") || name == PGN && entry == lock_of(PGN);
+        if ![name, "data", "tmp"].contains(&entry.as_str()) && !unfinished {
             return Err(format!("nobody asked for {entry}").into());
         }
     }
@@ -340,6 +346,9 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
             return Err(fault(format!(
                 "{name}: the next save has changed other games"
             )));
+        }
+        if root.join(lock_of(file)).try_exists()? {
+            return Err(fault(format!("{name}: the next save has left a lock")));
         }
     }
     Ok(counts)

@@ -63,17 +63,17 @@ interrupted/pgn-add	crashes=560 states=1 next-saves=6 kills=30 saves=8 stops=1	c
 interrupted/pgn-replace-again	crashes=100 states=1 kills=30 saves=1 stops=1	crashes=12000 states=1 next-saves=1100 kills=30 saves=1 stops=17
 interrupted/pgn-restore-again	crashes=530 states=1 next-saves=7 kills=30 saves=7 stops=1	crashes=92000 states=1 next-saves=8100 kills=30 saves=7 stops=16
 unsynced-folder/all	operations=18 refusals=40	operations=18 refusals=40
-stopped/create	stops=9 saves-of-others=8	stops=9 saves-of-others=8
-stopped/append	stops=43 saves-of-others=1	stops=43 saves-of-others=1
-stopped/replace	stops=85 saves-of-others=15	stops=85 saves-of-others=15
-stopped/copy	stops=16 saves-of-others=15	stops=16 saves-of-others=14
-stopped/open	stops=14 saves-of-others=14	stops=14 saves-of-others=14
-stopped/open-torn	stops=15 saves-of-others=15	stops=15 saves-of-others=15
-stopped/pgn-create	stops=47 saves-of-others=44	stops=47 saves-of-others=44
-stopped/pgn-add	stops=56 saves-of-others=49	stops=56 saves-of-others=49
-stopped/pgn-no-exchange	stops=56 saves-of-others=49	stops=56 saves-of-others=49
-stopped/pgn-replace	stops=58 saves-of-others=51	stops=58 saves-of-others=51
-stopped/pgn-delete	stops=67 saves-of-others=60	stops=67 saves-of-others=60
+stopped/create	stops=24 saves-of-others=21	stops=24 saves-of-others=21
+stopped/append	stops=100 saves-of-others=3	stops=100 saves-of-others=3
+stopped/replace	stops=188 saves-of-others=44	stops=188 saves-of-others=44
+stopped/copy	stops=38 saves-of-others=34	stops=38 saves-of-others=34
+stopped/open	stops=30 saves-of-others=30	stops=30 saves-of-others=30
+stopped/open-torn	stops=31 saves-of-others=31	stops=31 saves-of-others=31
+stopped/pgn-create	stops=125 saves-of-others=114	stops=125 saves-of-others=114
+stopped/pgn-add	stops=148 saves-of-others=130	stops=148 saves-of-others=130
+stopped/pgn-no-exchange	stops=146 saves-of-others=126	stops=146 saves-of-others=126
+stopped/pgn-replace	stops=154 saves-of-others=136	stops=154 saves-of-others=136
+stopped/pgn-delete	stops=173 saves-of-others=155	stops=173 saves-of-others=155
 killed/database	kills=40 saves=11	kills=10000 saves=10000
 killed/pgn	kills=40 saves=8	kills=10000 saves=6300
 killed/large	kills=1	kills=1000 saves=4400

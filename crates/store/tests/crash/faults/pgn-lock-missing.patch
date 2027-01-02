@@ -1,0 +1,18 @@
+Where files cannot be exchanged, nothing keeps other PGN saves away between the check and the rename. The library did this until January 2027.
+Noticed by: several_pgn_no_exchange stopped_pgn_no_exchange
+
+diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
+--- a/crates/store/src/pgn_file.rs
++++ b/crates/store/src/pgn_file.rs
+@@ -928,10 +928,7 @@ impl Staged {
+         drop(self.file);
+         // Where files cannot be exchanged, only this keeps away a save that comes after the check.
+         // Earlier versions do not know it, so the file itself is locked too.
+-        let alone = match replace_alone(&self.destination) {
+-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(changed()),
+-            alone => alone?,
+-        };
++        let alone = ();
+         let mut old = match open(&self.destination) {
+             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+             opened => Some(opened?),

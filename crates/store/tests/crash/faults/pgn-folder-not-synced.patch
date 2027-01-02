@@ -5,7 +5,7 @@ diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
 --- a/crates/store/src/pgn_file.rs
 +++ b/crates/store/src/pgn_file.rs
 @@ -963,7 +963,7 @@ impl Staged {
-         }
+         drop(alone);
          // The earlier version is removed only after this.
          let folder = Folder::of(&self.destination);
 -        Ok(folder.and_then(|folder| folder.sync()).err())

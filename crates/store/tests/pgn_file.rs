@@ -917,7 +917,21 @@ fn refuses_a_changed_payload_and_a_timestamp_outside_the_displayed_calendar() ->
     fs::remove_dir_all(root)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Nothing that a save creates beside the file may have a name that is too long.
+#[cfg(unix)]
+#[test]
+fn a_file_with_the_longest_name_takes_a_game() -> io::Result<()> {
+    let root = target("longest-name");
+    fs::create_dir(&root)?;
+    for letter in ["x", "ж"] {
+        let path = root.join(format!("{}.pgn", letter.repeat(251 / letter.len())));
+        fs::write(&path, OLD_GAME)?;
+        assert_eq!(add_pgn_game(&path, &game(NEW_GAME)?, None)?.0, number(2)?);
+    }
+    assert_eq!(fs::read_dir(&root)?.count(), 2);
+    fs::remove_dir_all(root)
+}
+
 #[test]
 fn simultaneous_saves_without_history_keep_every_confirmed_game() -> io::Result<()> {
     let path = target("simultaneous-saves");

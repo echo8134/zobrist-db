@@ -12,6 +12,8 @@ use zobrist_core::game::Game;
 use zobrist_core::pgn::Entry;
 
 use crate::codec::{self, Decoder, Dictionary, Location};
+#[cfg(unix)]
+use crate::pgn_file::is_alone;
 use crate::storage::{BLOCK, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
 use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
@@ -948,27 +950,75 @@ pub(super) fn take_place(
     Ok(None)
 }
 
-/// Stops other replacements of this collection while the file is open. A Windows lock on the
-/// collection itself would refuse its readers.
-#[cfg(windows)]
-fn replace_alone(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    const SHARING_VIOLATION: i32 = 32;
-    let mut name = std::ffi::OsString::from(".");
-    name.push(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-    name.push(".zobrist-lock");
-    File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .custom_flags(DELETE_ON_CLOSE)
-        .open(path.with_file_name(name))
-        .map_err(|error| match error.raw_os_error() {
-            Some(SHARING_VIOLATION) => io::ErrorKind::WouldBlock.into(),
-            _ => error,
-        })
+/// The lock file beside a file that is being replaced. It is removed in the end. One that a stopped
+/// program has left is free, and the next save takes it.
+pub(super) struct ReplaceLock {
+    _file: File,
+    #[cfg(unix)]
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for ReplaceLock {
+    fn drop(&mut self) {
+        // Whoever has opened the file by now finds out that it has lost its name.
+        fs::remove_file(&self.path).ok();
+    }
+}
+
+/// Stops other replacements of this file while the result exists, or fails with
+/// [`io::ErrorKind::WouldBlock`] during another one. A lock on the file itself would end before the
+/// new one is in its place, and on Windows it would refuse the readers.
+pub(super) fn replace_alone(path: &Path) -> io::Result<ReplaceLock> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = name.to_string_lossy();
+    // The longest names leave no room for more. Files whose names begin alike can share a lock.
+    let name = &name[..name.floor_char_boundary(100)];
+    let lock = path.with_file_name(format!(".{name}.zobrist-lock"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const SHARING_VIOLATION: i32 = 32;
+        File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(DELETE_ON_CLOSE)
+            .open(lock)
+            .map(|file| ReplaceLock { _file: file })
+            .map_err(|error| match error.raw_os_error() {
+                Some(SHARING_VIOLATION) => io::ErrorKind::WouldBlock.into(),
+                _ => error,
+            })
+    }
+    #[cfg(unix)]
+    {
+        let opened = match File::create_new(&lock) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                File::options().write(true).open(&lock)
+            }
+            created => created.inspect(|file| {
+                // If this program stops, everybody who may save the file can take the lock over.
+                if let Ok(replaced) = fs::metadata(path) {
+                    file.set_permissions(replaced.permissions()).ok();
+                }
+            }),
+        };
+        match opened {
+            Ok(file) if is_alone(&file, &file.metadata()?, &lock) => Ok(ReplaceLock {
+                _file: file,
+                path: lock,
+            }),
+            // Another save holds it or has just removed it.
+            Ok(_) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Another program can have put another file at the path, which does not have these games.

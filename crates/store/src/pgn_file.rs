@@ -11,7 +11,7 @@ use zobrist_core::pgn::{self, Entry};
 
 use std::sync::Arc;
 
-use crate::compose::take_place;
+use crate::compose::{replace_alone, take_place};
 use crate::pgn_history::{PgnHistory, SaveTarget};
 use crate::{Folder, PendingWrite, StagingDirectory, publish_new};
 
@@ -926,6 +926,12 @@ impl Staged {
         changed: impl Fn() -> io::Error,
     ) -> io::Result<Option<io::Error>> {
         drop(self.file);
+        // Where files cannot be exchanged, only this keeps away a save that comes after the check.
+        // Earlier versions do not know it, so the file itself is locked too.
+        let alone = match replace_alone(&self.destination) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(changed()),
+            alone => alone?,
+        };
         let mut old = match open(&self.destination) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             opened => Some(opened?),
@@ -961,6 +967,7 @@ impl Staged {
                 fs::rename(&self.path, &self.destination)?;
             }
         }
+        drop(alone);
         // The earlier version is removed only after this.
         let folder = Folder::of(&self.destination);
         Ok(folder.and_then(|folder| folder.sync()).err())
@@ -970,7 +977,7 @@ impl Staged {
 /// Keeps other saves away from the open file at the destination until it is closed. Otherwise two of
 /// them could each take the other's file for a newer one. Returns whether this is the only save.
 #[cfg(unix)]
-fn is_alone(old: &File, original: &fs::Metadata, destination: &Path) -> bool {
+pub(crate) fn is_alone(old: &File, original: &fs::Metadata, destination: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     match old.try_lock() {
         // Another save can have replaced the file before it was locked here.
