@@ -141,7 +141,7 @@ pub fn download(path: &Path, args: &[String]) {
     };
     let mut batch = PgnBatch::new().unwrap();
     for record in &args[1..] {
-        let game = pgn::read_single_game(record.as_bytes()).unwrap();
+        let game = pgn::read_single_game(record.as_bytes()).unwrap().game;
         println!("key {}", key.of(&game).as_deref().unwrap_or("-"));
         batch.push(record).unwrap();
     }
