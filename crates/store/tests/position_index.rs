@@ -1757,12 +1757,13 @@ fn annotated_games_are_found_with_and_without_an_index() {
 
 /// Asks among the games of some years, then among all and among the few again, with and without an
 /// index.
+/// Returns the fewest games that one of its searches had to find.
 fn assert_finds_among_few_and_all(
     path: &Path,
     games: &[Game],
     condition: &Condition,
     expected: &[bool],
-) -> Result<()> {
+) -> Result<usize> {
     let years = 1998..=2003;
     let is_known = |game: &Game| {
         let year = game.tag("Date").and_then(|date| date.get(..4));
@@ -1770,6 +1771,7 @@ fn assert_finds_among_few_and_all(
     };
     let of_these_years: Vec<_> = games.iter().map(is_known).collect();
     assert!((200..500).contains(&of_these_years.iter().filter(|known| **known).count()));
+    let mut fewest = usize::MAX;
     for mut database in [Database::open(path)?, without_index(path)?] {
         for few in [true, false, true] {
             let years = few.then(|| Condition::Years(years.clone()));
@@ -1777,10 +1779,11 @@ fn assert_finds_among_few_and_all(
             let matching = (1..).zip(expected).zip(&of_these_years);
             let matching = matching.filter(|((_, matches), known)| **matches && (!few || **known));
             let matching: Vec<_> = matching.map(|((number, _), _)| number).collect();
+            fewest = fewest.min(matching.len());
             assert_eq!(listed(&mut database, &conditions)?, matching);
         }
     }
-    Ok(())
+    Ok(fewest)
 }
 
 #[test]
@@ -1846,16 +1849,23 @@ fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
         "2b1k3/8/8/8/8/8/8/2B1KB2 w - - 0 1",
         "4k3/8/8/8/8/8/8/4KB2 w - - 0 1",
     ];
-    let certain = certain.map(|fen| {
-        let start = position(fen, CastlingRules::Standard).unwrap();
-        let mut game = GameBuilder::new(Vec::new(), start);
-        game.play("Ke2".parse().unwrap()).unwrap();
-        game.finish(Outcome::Unknown)
-    });
+    let certain = |date: Option<&str>| {
+        certain.map(|fen| {
+            let start = position(fen, CastlingRules::Standard).unwrap();
+            let tags = date.map(|date| tag("Date", date)).into_iter().collect();
+            let mut game = GameBuilder::new(tags, start);
+            game.play("Ke2".parse().unwrap()).unwrap();
+            game.finish(Outcome::Unknown)
+        })
+    };
     // They come first, so that the index holds them, and again at the end, where it does not.
-    let mut games = certain.to_vec();
+    // Each time once from a year that the search for a few years takes and once without a date.
+    let mut games = Vec::new();
+    games.extend(certain(Some("1998.05.17")));
+    games.extend(certain(None));
     games.extend(varied_games(700).unwrap());
-    games.extend(certain);
+    games.extend(certain(Some("2003.11.02")));
+    games.extend(certain(None));
     grow(&path, &games, 650).unwrap();
     let any = || SideMaterial {
         queens: 0..=9,
@@ -1884,7 +1894,7 @@ fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
         });
         let expected: Vec<bool> = expected.collect();
         let matches = expected.iter().filter(|matches| **matches).count();
-        assert!((4..100).contains(&matches), "{squares:?}: {matches}");
+        assert!((6..100).contains(&matches), "{squares:?}: {matches}");
         let material = Condition::Material(MaterialQuery {
             white: any(),
             black: any(),
@@ -1892,7 +1902,8 @@ fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
             reversed: false,
             positions: NonZeroUsize::MIN,
         });
-        assert_finds_among_few_and_all(&path, &games, &material, &expected).unwrap();
+        let fewest = assert_finds_among_few_and_all(&path, &games, &material, &expected).unwrap();
+        assert!(fewest >= 2, "{squares:?}: {fewest}");
     }
 }
 
