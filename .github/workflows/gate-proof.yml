@@ -1,0 +1,36 @@
+# Temporary. A copy of the gate in ci.yml with one system that fails on purpose, to show that `check`
+# turns red then. The next commit removes this file.
+name: gate proof
+on: pull_request
+
+permissions: {}
+
+jobs:
+  libraries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: "true"
+
+  cross-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test "$SYSTEM" != windows-latest
+        env:
+          SYSTEM: ${{ matrix.os }}
+
+  check:
+    needs: [libraries, cross-check]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test "$LIBRARIES" = success && test "$CROSS_CHECK" = success
+        env:
+          LIBRARIES: ${{ needs.libraries.result }}
+          CROSS_CHECK: ${{ needs.cross-check.result }}
