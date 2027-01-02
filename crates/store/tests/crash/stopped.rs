@@ -161,32 +161,47 @@ pub fn save_other_histories(name: &str) -> Result<Counts> {
         let command = saver(plan_name, &root, &report)?;
         Ok(Stopped::after_any(&log, &stops, &command)?.ok_or("no stop")?)
     };
-    let mut alone = begin()?;
+    // On a busy computer a program now and then goes past a stop, so each run has a few tries.
     let mut last = 1;
-    while alone.go_on_to(last + 1)? {
-        last += 1;
+    for _ in 0..2 {
+        let mut alone = begin()?;
+        while alone.go_on_to(last + 1)? {
+            last += 1;
+        }
     }
     let mut counts = Counts::new();
     for second in 1..=last {
         for first in 1..=second {
             let moments = [first, second];
-            let mut stopped = begin()?;
-            let mut promised = Vec::new();
-            for (moment, other) in moments.into_iter().zip(OTHERS) {
-                if !stopped.go_on_to(moment)? {
-                    return Err(format!("no stop {moment} of {moments:?}").into());
+            let run = || -> Result<Option<u64>> {
+                let mut stopped = begin()?;
+                let mut promised = Vec::new();
+                for (moment, other) in moments.into_iter().zip(OTHERS) {
+                    if !stopped.go_on_to(moment)? {
+                        return Ok(None);
+                    }
+                    // The program can also end here for good.
+                    check_promised(&data, &root, &promised, moments)?;
+                    if save_with_history(&data, &root.join(other), &new)? {
+                        promised.push((other, 1));
+                    }
                 }
-                // The program can also end here for good.
+                stopped.go_on()?;
+                let saves = promised.len() as u64;
+                let reports = fs::read_to_string(&report)?;
+                promised.push((PGN, reports.lines().filter(|line| *line == "done").count()));
                 check_promised(&data, &root, &promised, moments)?;
-                if save_with_history(&data, &root.join(other), &new)? {
-                    promised.push((other, 1));
-                    *counts.entry("saves-of-others").or_default() += 1;
+                Ok(Some(saves))
+            };
+            let mut saves = None;
+            for _ in 0..3 {
+                saves = run()?;
+                if saves.is_some() {
+                    break;
                 }
             }
-            stopped.go_on()?;
-            let reports = fs::read_to_string(&report)?;
-            promised.push((PGN, reports.lines().filter(|line| *line == "done").count()));
-            check_promised(&data, &root, &promised, moments)?;
+            let saves = saves.ok_or_else(|| format!("no stops {moments:?} of {last}"))?;
+            *counts.entry("saves-of-others").or_default() += saves;
             *counts.entry("stops").or_default() += 1;
         }
     }
