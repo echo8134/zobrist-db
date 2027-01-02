@@ -277,7 +277,7 @@ impl Addition {
             });
         };
         let (replacement, file) = Replacement::of(path, source, task)?;
-        let saves = earlier.all_saves(VERSION)?;
+        let saves = earlier.kept_saves(VERSION)?;
         let growth = Growth::rewrite(&earlier, &saves, exchange.as_mut(), &unused, file, task)?;
         Ok(Self {
             path: path.to_owned(),
