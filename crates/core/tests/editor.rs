@@ -452,6 +452,14 @@ fn notes_add_to_a_game_and_take_nothing_from_it() -> io::Result<()> {
 }
 
 #[test]
+fn symbols_of_notes_keep_their_order() -> io::Result<()> {
+    let mut editor = open("1. e4 $7 *")?;
+    let notes = game("", "1. e4 $1 $14 $2 $8 *")?;
+    assert_eq!(editor.add_notes(&notes), Ok(true));
+    assert_state(&editor, &[], "1. e4 $1 $2 $7 $14 $8 *\n")
+}
+
+#[test]
 fn notes_without_a_move_go_to_the_start_of_the_game() -> io::Result<()> {
     let notes = game("", "{Round one} {White moves first} *")?;
     for (before, after) in [

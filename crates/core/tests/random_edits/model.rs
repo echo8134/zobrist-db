@@ -415,10 +415,9 @@ impl State {
                 {
                     continue;
                 }
+                node.symbols.push(symbol);
                 if is_judgement(symbol) {
-                    node.symbols.insert(0, symbol);
-                } else {
-                    node.symbols.push(symbol);
+                    node.symbols.sort_by_key(|&symbol| !is_judgement(symbol));
                 }
             }
             for variation in &note.variations {
