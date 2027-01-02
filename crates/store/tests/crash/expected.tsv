@@ -54,7 +54,7 @@ interrupted/upgrade	crashes=63 states=6 kills=10 saves=1 stops=9 saves-of-others
 interrupted/replace	crashes=120 states=12 next-saves=4 kills=10 saves=4 stops=9 saves-of-others=3	crashes=25000 states=2600 next-saves=2800 kills=10 saves=4 stops=9 saves-of-others=3
 interrupted/import	crashes=720 states=26 next-saves=9 kills=20 saves=7 stops=14 saves-of-others=12	crashes=69000 states=2400 next-saves=8800 kills=20 saves=7 stops=14 saves-of-others=12
 interrupted/import-again	crashes=1100 states=26 next-saves=22 kills=20 saves=7 stops=14 saves-of-others=12	crashes=140000 states=54 next-saves=14000 kills=20 saves=7 stops=14 saves-of-others=12
-interrupted/copy-games-again	crashes=270 states=15 next-saves=7 kills=10 saves=4 stops=9 saves-of-others=7	crashes=15000 states=32 next-saves=1100 kills=10 saves=4 stops=9 saves-of-others=7
+interrupted/copy-games-again	crashes=270 states=15 next-saves=7 kills=10 saves=4 stops=9 saves-of-others=6	crashes=15000 states=32 next-saves=1100 kills=10 saves=4 stops=9 saves-of-others=6
 interrupted/added-again	crashes=4 states=4 kills=4 saves=2 stops=6	crashes=6400 states=1000 next-saves=700 kills=4 saves=2 stops=6
 interrupted/rewritten-again	crashes=11 states=4 kills=4 saves=2 stops=6	crashes=10000 states=3600 next-saves=2600 kills=4 saves=2 stops=6
 interrupted/second-name-again	crashes=390 states=64 next-saves=9 kills=4 saves=2 stops=6	crashes=37000 states=3000 next-saves=2300 kills=4 saves=2 stops=6
@@ -66,6 +66,7 @@ unsynced-folder/all	operations=18 refusals=40	operations=18 refusals=40
 stopped/create	stops=9 saves-of-others=8	stops=9 saves-of-others=8
 stopped/append	stops=43 saves-of-others=1	stops=43 saves-of-others=1
 stopped/replace	stops=85 saves-of-others=15	stops=85 saves-of-others=15
+stopped/replace-no-exchange	stops=85 saves-of-others=15	stops=85 saves-of-others=15
 stopped/copy	stops=16 saves-of-others=15	stops=16 saves-of-others=14
 stopped/open	stops=14 saves-of-others=14	stops=14 saves-of-others=14
 stopped/open-torn	stops=15 saves-of-others=15	stops=15 saves-of-others=15
@@ -87,8 +88,9 @@ several/database	kills=30 saves=22 openings=1000	kills=10000 saves=12000 opening
 several/pgn	kills=30 saves=29	kills=10000 saves=17000
 several/pgn-no-exchange	kills=30 saves=29	kills=10000 saves=17000
 full-disk/all	full-disks=1	operations=16 full-disks=39
-changed-byte/small	changes=2500	changes=210000
-changed-byte/index	changes=82	changes=13000
+changed-byte/small	changes=2500 opened-saves=100 refused-saves=100	changes=210000 opened-saves=100 refused-saves=100
+changed-byte/unindexed	changes=150 opened-saves=1 refused-saves=60	changes=15000 opened-saves=50 refused-saves=7000
+changed-byte/index	changes=82 opened-saves=10 refused-saves=10	changes=13000 opened-saves=100 refused-saves=100
 changed-byte/version-1	changes=1100	changes=96000
 changed-byte/version-2	changes=82	changes=2100
 changed-byte/version-3	changes=82	changes=2400
