@@ -541,9 +541,22 @@ impl State {
     }
 }
 
+/// A comment without text has a place before a move only at the start of a line or behind a
+/// variation.
+fn drop_comments_without_place(line: &mut Line) {
+    for index in 0..line.len() {
+        if index > 0 && line[index - 1].variations.is_empty() {
+            line[index].before.retain(|comment| !comment.is_empty());
+        }
+        for variation in &mut line[index].variations {
+            drop_comments_without_place(variation);
+        }
+    }
+}
+
 fn add_missing(comments: &mut Vec<String>, others: &[String]) {
     for comment in others {
-        if !comments.contains(comment) {
+        if !comment.is_empty() && !comments.contains(comment) {
             comments.push(comment.clone());
         }
     }
@@ -576,6 +589,7 @@ impl Model {
     pub fn edit<E>(&mut self, edit: impl FnOnce(&mut State) -> Result<(), E>) -> Result<bool, E> {
         let mut next = self.now.clone();
         edit(&mut next)?;
+        drop_comments_without_place(&mut next.game.moves);
         let before = mem::replace(&mut self.now, next);
         if self.now.game == before.game {
             return Ok(false);
