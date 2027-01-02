@@ -1080,11 +1080,9 @@ mod tests {
     use zobrist_core::game::{GameBuilder, Outcome};
     use zobrist_core::rules::ChessPosition;
 
-    /// On Linux the two files are exchanged, so what was there comes to light and goes back. Nobody
-    /// else can do that, and then it is gone.
+    /// The check reads the file that was opened, so it cannot notice this.
     #[test]
-    fn what_a_program_without_this_library_saves_after_the_last_check_stays_on_linux()
-    -> io::Result<()> {
+    fn what_a_program_without_this_library_saves_during_the_check_stays() -> io::Result<()> {
         let root = StagingDirectory::beside(&std::env::temp_dir().join("gap.pgn"))?;
         let path = root.0.join("games.pgn");
         let save = |meanwhile: &dyn Fn(&Path) -> io::Result<()>| {
@@ -1109,20 +1107,19 @@ mod tests {
             ),
             (&write, "theirs"),
         ] {
-            let saved = save(change);
-            if cfg!(target_os = "linux") {
-                assert!(saved.is_err());
-                assert_eq!(fs::read(&path)?, theirs.as_bytes());
-            } else {
-                saved?;
-                assert_eq!(fs::read(&path)?, b"ours");
-            }
+            assert!(save(change).is_err());
+            assert_eq!(fs::read(&path)?, theirs.as_bytes());
         }
         for _ in 0..2 {
             save(&|_| Ok(()))?;
             assert_eq!(fs::read(&path)?, b"ours");
             fs::remove_file(&path)?;
         }
+        // A file that is gone by then comes back. The exchange on Linux needs one that is there.
+        fs::write(&path, "theirs")?;
+        let removed = save(&|path| fs::remove_file(path));
+        assert_eq!(removed.is_ok(), !cfg!(target_os = "linux"));
+        assert_eq!(path.try_exists()?, removed.is_ok());
         Ok(())
     }
 

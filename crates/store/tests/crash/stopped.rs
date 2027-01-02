@@ -341,10 +341,11 @@ impl Pair {
     }
 }
 
-/// The first program has looked at the file for the last time and renames its new one over it next,
-/// because files cannot be exchanged. Every save ends like that on macOS and Windows. Somebody else
-/// changes the file right then. Another save with this library waits or is refused, and nothing is
-/// lost. What a program without this library has saved is gone, also from the histories.
+/// The first program reads the whole file, looks at it for the last time and then renames its new one
+/// over it, because files cannot be exchanged. Every save ends like that on macOS and Windows.
+/// Somebody else changes the file meanwhile. Another save with this library waits or is refused, and
+/// nothing is lost. What a program without this library saves before the last look stays. What it
+/// saves after that is gone, also from the histories.
 pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
     type Change<'a> = &'a dyn Fn(Stopped<'_>) -> Result<()>;
     let pair = Pair::new(name, "history", [true, true])?;
@@ -353,7 +354,15 @@ pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
     let calls = &pair.first.calls;
     let is_rename = |call: &Call| call.name == "rename" && call.text.ends_with(" -> club.pgn");
     let rename = calls.iter().position(is_rename).ok_or("no rename")?;
-    let last = &calls[rename - 1];
+    // The last look comes right before the file is unlocked.
+    let find = |text: &str| calls[..rename].iter().rposition(|call| call.text == text);
+    let opened = find("openat club.pgn").ok_or("the file is not opened")?;
+    let unlocked = find("flock club.pgn LOCK_UN").ok_or("the file is not unlocked")?;
+    let early: Vec<_> = calls[opened..unlocked]
+        .iter()
+        .filter(|call| !call.refused && call.name != "lseek")
+        .collect();
+    let late = [&calls[rename - 1]];
 
     let foreign = game(5000, 1, 40)?;
     let mut theirs = pair.start[PGN].clone().ok_or("no file")?;
@@ -375,23 +384,36 @@ pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
     let save_by: Change<'_> = &|stopped| pair.save_too_with_the_same_history(stopped);
     // The versions in the file, in the history of the first program and in that of the other one.
     // Each is named after the games that it has besides those of the start.
-    let cases: [(&str, Change<'_>, [&[&str]; 3]); 5] = [
-        ("saved", save, [&["first other"], &[""], &["first"]]),
-        ("saved by", save_by, [&["first other"], &["first", ""], &[]]),
-        ("replaced", replace, [&["first"], &[""], &[]]),
-        ("written into", write, [&["first"], &[""], &[]]),
-        ("removed", remove, [&["first"], &[""], &[]]),
+    type Versions = [&'static [&'static str]; 3];
+    const STAYS: Versions = [&["foreign"], &[], &[]];
+    const IS_GONE: Versions = [&["first"], &[""], &[]];
+    const BOTH: Versions = [&["first other"], &[""], &["first"]];
+    const BOTH_IN_ONE: Versions = [&["first other"], &["first", ""], &[]];
+    let read = &early[early.len() - 1..];
+    let cases: [(&str, Change<'_>, &[&Call], Versions); 8] = [
+        ("replaced", replace, &early, STAYS),
+        ("written into", write, &early, STAYS),
+        ("removed", remove, read, IS_GONE),
+        ("replaced", replace, &late, IS_GONE),
+        ("written into", write, &late, IS_GONE),
+        ("removed", remove, &late, IS_GONE),
+        ("saved", save, &late, BOTH),
+        ("saved by", save_by, &late, BOTH_IN_ONE),
     ];
     let mut counts = Counts::new();
-    for (how, change, expected) in cases {
-        let what = format!("{name}, {how} after {}", last.text);
-        change(pair.stop_after(last, &log)?)
-            .map_err(|problem| fault(format!("{what}: {problem}")))?;
-        let found = pair.versions(&foreign)?;
-        if !pair.first_is_done()? || found != expected {
-            return Err(fault(format!("{what}: {found:?} instead of {expected:?}")));
+    for (how, change, stops, expected) in cases {
+        for call in stops {
+            let what = format!("{name}, {how} after {}", call.text);
+            change(pair.stop_after(call, &log)?)
+                .map_err(|problem| fault(format!("{what}: {problem}")))?;
+            let (done, found) = (pair.first_is_done()?, pair.versions(&foreign)?);
+            if done == (expected == STAYS) || found != expected {
+                return Err(fault(format!(
+                    "{what}: {found:?} instead of {expected:?}, and it has saved: {done}"
+                )));
+            }
+            *counts.entry("stops").or_default() += 1;
         }
-        *counts.entry("stops").or_default() += 1;
     }
     Ok(counts)
 }
