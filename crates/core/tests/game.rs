@@ -44,7 +44,9 @@ fn builds_the_first_game_of_clean_pgn() {
     play(&mut builder, &["g6", "Qf3"]).unwrap();
     builder.end_variation();
     play(&mut builder, &["Qxf7#"]).unwrap();
+    let size = builder.size();
     let game = builder.finish(Outcome::WhiteWin);
+    assert_eq!(game.size(), size);
 
     assert_eq!(game.tag("White"), Some("Alpha"));
     assert_eq!(game.tag("Black"), Some("Beta"));
@@ -179,7 +181,9 @@ fn refuses_an_ambiguous_move() {
 fn plays_a_null_move_and_counts_it_as_a_move() {
     let mut builder = GameBuilder::new(Vec::new(), ChessPosition::default());
     play(&mut builder, &["e4", "--", "d4"]).unwrap();
+    let size = builder.size();
     let game = builder.finish(Outcome::Unknown);
+    assert_eq!(game.size(), size);
 
     assert_eq!(notation(&game), ["e4", "--", "d4"]);
     let null = game.steps().nth(1).unwrap();

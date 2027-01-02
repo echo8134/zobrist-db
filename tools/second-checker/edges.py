@@ -118,14 +118,14 @@ def limits(t):
 
 
 def large_limits(t):
-    # read_single_game has a separate analysis budget. Play a legal cycle
-    # so a parser that always refuses a long analysis cannot pass.
+    # A quiet move costs one 112-byte node on this 64-bit host. Check the
+    # former analysis cutoff and both sides of the actual memory limit.
     path = t.path / "boundary.pgn"
-    cycle = [b"Nf3", b"Nf6", b"Ng1", b"Ng8"]
-    for n in (49999, 50000, 50001):
-        path.write_bytes(b" ".join((cycle * 12501)[:n]) + b" *\n")
+    limit = (1 << 28) // 112
+    for n in (49999, 50000, 50001, limit - 1, limit, limit + 1):
+        path.write_bytes(b"Nf3 Nf6 Ng1 Ng8 " * (n // 4) + b"Nf3 Nf6 Ng1 "[:4 * (n % 4)] + b"*\n")
         got = invoke([t.probe, "analysis", path], stdout=sp.PIPE)
-        want = f"Some({n})\n".encode() if n <= 50000 else b"None\n"
+        want = f"Some({n})\n".encode() if n <= limit else b"None\n"
         compare(got, want, f"{n} plies")
 
     # A tag costs two three-word Strings plus their bytes on this 64-bit
@@ -144,7 +144,7 @@ def large_limits(t):
         got = invoke([t.probe, "large", path], stdout=sp.PIPE).decode().splitlines()
         compare(got, [f"1 {reason} 0", *kept], f"game memory budget {delta:+}")
         path.unlink()
-    print("verified 50000-ply and 256 MiB boundaries on both sides", flush=True)
+    print("verified 256 MiB boundaries for moves and tags on both sides", flush=True)
 
 
 def row(i):

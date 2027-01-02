@@ -61,11 +61,8 @@ def notation(t):
     for n in (49999,50000,50001,50111):
         line = ("Nf3 Nf6 Ng1 Ng8 " * (n//4) + " ".join(["Nf3","Nf6","Ng1"][:n%4])+" *")
         observed=observe(t,"parse","single",data=line.encode())
-        if n>50000:
-            compare(observed,"false\n",f"analysis limit {n}")
-        else:
-            compare(observed.splitlines()[0],"true",f"analysis length {n}")
-            games(t,"single",observed.partition("\n")[2],[line])
+        compare(observed.splitlines()[0],"true",f"analysis length {n}")
+        games(t,"single",observed.partition("\n")[2],[line])
         tried["limit"]+=1
     coverage(tried,{"escaped":1,"notation":32,"fen":40,"tags":16,"file":2,"limit":4})
 

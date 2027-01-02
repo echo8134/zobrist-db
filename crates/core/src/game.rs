@@ -354,6 +354,17 @@ impl Game {
         }
     }
 
+    /// The memory that reading this game takes, counted as in [`GameBuilder::size`].
+    /// An edit can change the size anywhere in the tree.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        let tags: usize = self.tags.iter().map(Tag::size).sum();
+        tags + match &self.main_line {
+            MainLine::Empty { comments } => comments_size(comments),
+            MainLine::Moves(line) => line.size(),
+        }
+    }
+
     /// Counts the moves, variations, and comments of the game, without replaying a move.
     #[must_use]
     pub fn counts(&self) -> Counts {
@@ -376,7 +387,31 @@ impl Game {
     }
 }
 
+fn comments_size(comments: &[String]) -> usize {
+    mem::size_of_val(comments) + comments.iter().map(String::len).sum::<usize>()
+}
+
+fn move_size(played: Move) -> usize {
+    mem::size_of::<Node>()
+        + match played {
+            Move::Legal(_) => 0,
+            Move::Null => mem::size_of::<ChessPosition>(),
+        }
+}
+
 impl Line {
+    fn size(&self) -> usize {
+        self.nodes()
+            .map(|node| {
+                move_size(node.played())
+                    + mem::size_of_val(node.annotation_symbols())
+                    + comments_size(node.comments_before())
+                    + comments_size(node.comments_after())
+                    + node.variations().iter().map(Line::size).sum::<usize>()
+            })
+            .sum()
+    }
+
     /// The nodes in order. Never empty.
     pub fn nodes(&self) -> impl Iterator<Item = &Node> {
         iter::once(&self.first).chain(&self.rest)
@@ -711,10 +746,7 @@ impl GameBuilder {
         };
         let node = Node::new(played, mem::take(&mut line.waiting_comments));
         line.push(node);
-        self.size += mem::size_of::<Node>();
-        if chess_move == Move::Null {
-            self.size += mem::size_of::<ChessPosition>();
-        }
+        self.size += move_size(chess_move);
         Ok(())
     }
 }

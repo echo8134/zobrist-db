@@ -16,7 +16,7 @@ use std::str;
 
 use crate::game::{
     AnnotationSymbol, Game, GameBuilder, MAX_GAME_SIZE, MAX_VARIATION_DEPTH, MainLine, MoveError,
-    Outcome, Steps, Tag, VariationError,
+    Node, Outcome, Steps, Tag, VariationError,
 };
 
 use crate::comment::{LITERAL, movetext, without_marker};
@@ -70,8 +70,9 @@ pub fn read_export_record(source: &[u8], each: impl FnMut(Entry)) -> io::Result<
     read_entries(source, each, Input::Export, usize::MAX)
 }
 
-/// The most plies, counting every variation, that one saved analysis may hold.
-const MAX_ANALYSIS_PLIES: usize = 50_000;
+/// Every ply, including one in a variation, costs at least a node. Stop building even
+/// malformed analyses at that many moves without excluding a game that fits in memory.
+const MAX_ANALYSIS_PLIES: usize = MAX_GAME_SIZE / size_of::<Node>();
 
 /// Whether [`read_single_game`] accepts the source.
 #[must_use]
@@ -79,8 +80,7 @@ pub fn is_single_game(source: &[u8]) -> bool {
     read_single_game(source).is_some()
 }
 
-/// Reads one analysis. Refuses two games, a partial game, and a game with more than 50,000
-/// plies across its main line and variations, which it stops building at that point.
+/// Reads one analysis. Refuses two games, a partial game, or a game over [`MAX_GAME_SIZE`].
 #[must_use]
 pub fn read_single_game(source: &[u8]) -> Option<Game> {
     read_single_game_within(source, MAX_ANALYSIS_PLIES)
@@ -115,7 +115,7 @@ enum Input {
 
 /// Writes a single game as UTF-8 PGN, including a final newline.
 /// The caller separates consecutive games with a blank line. Returns an error if the tags
-/// cannot reproduce the starting position, or the reader cannot retain the tags or comments.
+/// cannot reproduce the starting position, or the reader cannot retain the whole game.
 pub fn write_game(game: &Game, output: impl Write) -> io::Result<()> {
     write_parts(game, output, &mut Unwritable::Refused)
 }
@@ -123,7 +123,7 @@ pub fn write_game(game: &Game, output: impl Write) -> io::Result<()> {
 /// Writes a single game like [`write_game`], but leaves out a tag or a comment that PGN cannot
 /// hold instead of refusing the game. White space that PGN cannot hold is only changed. Returns
 /// the reason why the first tag or comment was left out. Still returns an error if the tags cannot
-/// reproduce the starting position, because the moves would mean something else.
+/// reproduce the starting position or the game exceeds [`MAX_GAME_SIZE`].
 pub fn write_game_partly(game: &Game, output: impl Write) -> io::Result<Option<String>> {
     let mut unwritable = Unwritable::LeftOut(None);
     write_parts(game, output, &mut unwritable)?;
@@ -156,6 +156,12 @@ impl Unwritable {
 }
 
 fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable) -> io::Result<()> {
+    if game.size() > MAX_GAME_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            Reason::GameTooLong.to_string(),
+        ));
+    }
     let actual = game.start_position();
     // A game whose FEN tag was refused is stored without moves and with the standard position.
     // Earlier versions also refused the tags that `start_position` corrects now.
