@@ -126,7 +126,7 @@ pub struct MissingGames {
 /// Which save the rescued games are from.
 ///
 /// This is only as good as what the file still tells. If its start and its end are both from an
-/// older version of the file, nothing in it tells of the newer one.
+/// older version of the file, the rescue cannot tell that there was a newer one.
 ///
 /// The times are milliseconds since 1970. They are a hint, because no checksum ties them to the
 /// games.
@@ -287,8 +287,8 @@ fn last_save(source: &Source, size: u64, named: Option<Place>, is_sound: bool) -
         return Some(named).filter(ends);
     };
     let known = is_sound
-        // Only a part of the header is damaged, or it has no place at all.
-        || named.offset == last.offset
+        // Another part of the header is damaged, or it has no place at all. The offset proves nothing,
+        // because two saves of the same size can lie at the same place.
         || named.checksum == last.checksum
         || named == Place::default()
         // The header still names the save before.

@@ -1014,8 +1014,8 @@ fn a_damaged_header_costs_no_game() -> Result<()> {
         };
         assert_eq!(rescue.save, save, "byte {place}");
     }
-    // The offset, the checksum and all of the place. Without one of the first two, the start could
-    // name another save.
+    // The offset, the checksum and all of the place. Without the checksum, the start could name
+    // another save, even at the same offset.
     let unknown = RescuedSave::Earlier {
         saved,
         games_in_last_save: None,
@@ -1023,7 +1023,7 @@ fn a_damaged_header_costs_no_game() -> Result<()> {
     let at_the_end = RescuedSave::AtTheEnd { saved };
     for (zeros, save) in [
         ([12..20, 0..0], at_the_end),
-        ([24..28, 0..0], at_the_end),
+        ([24..28, 0..0], unknown),
         ([12..28, 0..0], at_the_end),
         ([12..20, 24..28], unknown),
     ] {
