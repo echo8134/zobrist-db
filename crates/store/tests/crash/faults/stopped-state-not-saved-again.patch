@@ -1,0 +1,16 @@
+A state that a stopped save has left is trusted. Its name may not be on the disk yet.
+Noticed by: interrupted_pgn_add
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -325,6 +325,9 @@
+         };
+         let path = self.state(number);
+         write.begin_publication()?;
++        if !same.is_empty() {
++            return Ok(Capture { path, was_there: true, obsolete: Vec::new() });
++        }
+         fs::rename(temporary, &path)?;
+         let obsolete = same.iter().skip(1).chain(others.iter().skip(LIMIT - 1));
+         let capture = Capture {

@@ -1,0 +1,16 @@
+Saves that are stopped before they change a PGN file keep the same state again and again, which
+pushes the others out. The library did this until January 2027.
+Noticed by: killed_pgn_in_a_row
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -313,7 +313,7 @@
+                 .and_then(|kept| equal_bytes(&kept, &state, CONTENT_START))
+                 .unwrap_or(false)
+         };
+-        let (same, others) = previous.split_at(previous.iter().take_while(is_same).count());
++        let (same, others) = previous.split_at(0);
+         drop(state);
+         let number = match same.first() {
+             Some(number) => *number,
