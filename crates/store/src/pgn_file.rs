@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use zobrist_core::game::{Game, Outcome, Tag, played_on};
-use zobrist_core::pgn::{self, Entry};
+use zobrist_core::pgn::{self, Entry, LeftOut, Problem, Reason};
 
 use std::sync::Arc;
 
@@ -285,11 +285,12 @@ pub fn add_pgn_game(
         if let Entry::Game {
             game: read,
             problem,
+            left_out,
             ..
         } = entry
         {
             games += 1;
-            last_is_the_game = problem.is_none() && *read == *game;
+            last_is_the_game = *read == *game && is_whole(problem.as_ref(), &left_out);
         }
     })?;
     let number = NonZeroU64::new(games)
@@ -299,6 +300,13 @@ pub fn add_pgn_game(
         })?;
     let warning = target.publish(staged)?;
     Ok((number, warning))
+}
+
+/// Whether the reader kept all that [`pgn::write_game`] wrote of a game. It reports a start
+/// position that it cannot read, but such a game is written only if it has no moves to lose. Any
+/// other problem behind that one is in what was left out.
+fn is_whole(problem: Option<&Problem>, left_out: &LeftOut) -> bool {
+    problem.is_none_or(|problem| problem.reason == Reason::InvalidFen && left_out.is_empty())
 }
 
 /// Stages the target with the supplied games and returns the length of the prefix, including the separator.
@@ -416,12 +424,13 @@ pub fn replace_pgn_game(
         if let Entry::Game {
             game: read,
             problem,
+            left_out,
             ..
         } = entry
         {
             staged_games += 1;
             if staged_games == number.get() {
-                reads_back = problem.is_none() && *read == *game;
+                reads_back = *read == *game && is_whole(problem.as_ref(), &left_out);
             }
         }
     })?;
