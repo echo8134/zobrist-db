@@ -1890,14 +1890,18 @@ mod tests {
                                     now.fetch_sub(1, SeqCst);
                                     saves += 1;
                                 }
-                                // Only saves have been there, so nobody has to move anything. All
-                                // drives of Windows have locks, so its folders do not count.
+                                // Only saves have been there, so nobody has to move anything. On
+                                // Windows all drives have locks, and no save leaves a folder.
                                 Err(refused) => {
                                     let is_busy = refused.kind() == io::ErrorKind::WouldBlock
                                         || refused
                                             .to_string()
                                             .contains("Another program is saving");
-                                    assert!(is_busy || cfg!(windows), "{savers:?}: {refused}");
+                                    let has_folders = savers != [true; 4];
+                                    assert!(
+                                        is_busy || cfg!(windows) && has_folders,
+                                        "{savers:?}: {refused:?}"
+                                    );
                                     std::thread::yield_now();
                                 }
                             }
