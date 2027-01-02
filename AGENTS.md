@@ -46,7 +46,8 @@ a number, and for "no difference" as much as for a win.
   versions gave the same answers before you compare their times. Report what got worse too.
 - **A count needs its list.** For "31 of 40 noticed" or "no game lost in 60,000 files", keep every
   input and every result, say what was left out and why, and give the command or the file that a
-  second person can run.
+  second person can run. For a large set that a program makes the same way every time, the
+  program, its seed, its commit and a checksum of what it made can stand in for the inputs.
 - **Say what you did not check.** "Not proven" is a result.
 
 ## How work lands
@@ -68,21 +69,30 @@ We merge small changes often. A fix that waits in a branch protects nobody.
   where you measure.
 - **Merge when**, on the last commit, `check` is green, every other check that applies to the
   changed files has run and is green, and one Codex review has completed with each finding fixed
-  or answered. The second checker applies to every change of the code or the build, but GitHub
-  starts it only for `crates/` and its own folder. For a change to `Cargo.toml`, `Cargo.lock`, the
-  toolchain or `scripts/`, start it by hand or name the gap. A job that is skipped by design, such
-  as the planted faults when the checker did not change, is fine. A check that is missing,
-  cancelled or undecided is not green.
+  or answered. A job that is skipped by design, such as the planted faults when the checker did
+  not change, is fine. A check that applies and is missing, cancelled or undecided blocks the
+  merge. Writing the gap down does not lift that.
+- **The second checker applies to every change of the code or the build.** It is the workflow
+  `Independent database checker`, and its job `compare` is not the `compare` of the performance
+  workflow. GitHub starts it for `crates/`, for its own folder and for its own workflow file. For
+  a change to `Cargo.toml`, `Cargo.lock` or the toolchain, start it yourself and link the run:
+  `gh workflow run second-checker.yml -f commit=YOUR-COMMIT -f baseline=COMMIT-OF-MAIN`.
 - **A red check is read, not rerun.** If the failure has nothing to do with the change, find or
   file the issue of that test, add the run to it, and rerun once.
-- **Test what will be on `main`.** The checks ran on the `main` of their day. If `main` has moved
-  in the same crate since, bring the branch up to date or run the tests on `main` plus the change
-  before you merge. After the merge, look at the run of `main`.
+- **Test what will be on `main`.** GitHub ran `check` on your branch merged into the `main` of
+  that moment, and the second checker on your last commit alone. If `main` has since moved in
+  something that your change builds on or is tested with (its crate, a crate that it uses, the
+  checker, a shared test file or the build), bring the branch up to date or run the tests on
+  `main` plus the change before you merge. Say for each result which of the two it is for: your
+  last commit, or the merge with `main`. After the merge, look at the run of `main`.
 - **Squash with the title and the description as the message**, and read the message before you
   merge. GitHub adds a `Co-authored-by` line for every other author of the branch by itself.
 - **If `main` turns red, fixing it comes before everything else.**
 - Work on `tools/second-checker` alone goes into a pull request of its own, because it starts
   the planted faults as 15 more jobs.
+- **A planted fault follows the code that it patches.** A change that moves or rewrites that code
+  refits the fault in the same pull request, also when the right answer stays the same. A fault
+  that no longer fits fails nothing until the next run that plants the faults.
 - **What has to change together, changes together.** When a change makes another answer the
   right one (a limit, a rule of the editor, the stored bytes), the checker's expectation, the
   planted fault, the fixture or the model test that held the old answer changes in the same pull
@@ -92,16 +102,23 @@ We merge small changes often. A fix that waits in a branch protects nobody.
 
 These can lose games, so they need more than the usual checks.
 
-- Say which part changes: the stored games, a player's PGN file, or an index that can be built
-  again. Only the first two can lose a game.
-- Say `Format: unchanged` or `Format: N to M` in the pull request. The number stands for what a
-  reader must know to read every game. It changes when a reader of version N could refuse or
-  misread a file that the new code writes, and then it needs a tested upgrade from every earlier
-  version that we still open. If the bytes change and the number stays, show a reader of the last
-  release reading the new file.
+- Say which part changes: the stored games, a player's PGN file, or an index. An index counts as
+  one that can be built again only when a test shows it: with the index missing or damaged, every
+  game is found as by reading the whole file, or the file is refused with an error. Without that
+  test, treat it like the stored games.
+- Say `Format: unchanged` or `Format: N to M` in the pull request. The number belongs to the
+  database file and stands for what a reader must know to read every game. It changes when a
+  reader of version N could refuse or misread a file that the new code writes, and then it needs
+  a tested upgrade from every earlier version that we still open. If the bytes change and the
+  number stays, show an earlier reader of the same version opening the new file: a released one,
+  or the one from before your change if none was released. Every game and every comment has to
+  come back the same.
+- A player's PGN file has no number. For a change to what we write there, show that a file which
+  another program wrote keeps every game and every comment.
 - Run the full [crash tests](.github/workflows/crash-tests.yml) for the last commit and link the
-  run: `gh workflow run crash-tests.yml -f commit=YOUR-BRANCH`. They take about 50 minutes. Write
-  down the commit that the run tested, because a branch moves.
+  run: `gh workflow run crash-tests.yml -f commit=YOUR-COMMIT`. They take about 50 minutes. Give
+  the commit and not the branch, because a branch moves, and write down the commit that the run
+  names.
 - Name the versions whose files you tested with each other, and those that you did not. A few
   files of one version show only those files.
 - For a change that the app has to follow, the app's pull request pins your last commit first, so
@@ -146,8 +163,9 @@ Report these as P1:
   a file that does not open.
 - A wrong search answer: a game that is missing from a result, or in it wrongly.
 - A panic on bytes that a file or a PGN can contain.
-- A change to the stored bytes without a new format version, or a version without a tested
-  upgrade from the one before.
+- A change to the stored bytes that an earlier reader of the same format version could refuse or
+  misread, or a new version without a tested upgrade from every earlier version that we still
+  open.
 - A removed, skipped or weaker test, unless the PR description has a line
   `Weaker on purpose: FILE, because REASON` with a convincing reason.
 - A test that can pass without running the code it is about.
