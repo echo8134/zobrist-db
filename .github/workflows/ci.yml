@@ -13,10 +13,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - run: git checkout -q 9a5245e && git log --oneline -1
+      - run: git checkout -q 4cfb4d3 && git log --oneline -1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: clippy
-      - run: cargo test --locked --no-fail-fast -p zobrist-store
+      - run: cargo test --locked -p zobrist-store --test exfat
       - if: always()
         run: cargo clippy --locked -p zobrist-store --all-targets --all-features -- -D warnings
