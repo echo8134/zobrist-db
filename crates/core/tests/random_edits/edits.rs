@@ -168,7 +168,7 @@ pub const EDITS: [(Edit, usize, &str); 32] = [
     (
         Edit::SetTimes,
         6,
-        "changed kept InvalidComment NoMove clears-several",
+        "changed kept InvalidComment NoMove clears-several clears-beside-empty",
     ),
     (Edit::MarkNovelty, 3, "changed kept InvalidComment NoMove"),
     (Edit::MarkMistake, 7, "changed kept IllegalMove"),
@@ -407,14 +407,18 @@ impl Session {
         let place = self.choose_place_with(random, |_, node| has_several(node));
         let node = self.model.now.game.node_at(&place);
         let has_several = node.is_some_and(has_several);
+        let has_empty = node.is_some_and(|node| node.after.iter().any(String::is_empty));
         let [clock, elapsed] = [0, 1].map(|_| TIMES[random.below(10)]);
         let story = format!("set times {place:?} {:?} {:?}", clock.0, elapsed.0);
         self.story.push(story);
         let at = Place(place.clone());
         let editor = self.editor.set_move_times_at(&at, clock.0, elapsed.0);
         let model = self.model.set_times(&place, [clock.1, elapsed.1]);
-        if has_several && clock.1 == Some("") && model.is_ok() {
-            self.count("SetTimes", "clears-several");
+        let situations = [(has_several, "several"), (has_empty, "beside-empty")];
+        for (is_there, what) in situations {
+            if is_there && clock.1 == Some("") && model.is_ok() {
+                self.count("SetTimes", &format!("clears-{what}"));
+            }
         }
         answers(&editor, &model.map(|_| ()))
     }

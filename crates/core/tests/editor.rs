@@ -531,6 +531,16 @@ fn a_citation_that_begins_like_another_one_is_still_added() -> io::Result<()> {
 }
 
 #[test]
+fn no_edit_adds_a_comment_without_text() -> io::Result<()> {
+    let mut editor = open("1. e4 *")?;
+    assert!(!editor.cite_game(&game("", "1. d4 *")?));
+    assert_eq!(editor.add_notes(&game("", "{} 1. e4 {} *")?), Ok(false));
+    assert!(!editor.can_undo());
+    editor.mark_novelty(0, " ").unwrap();
+    assert_state(&editor, &[], "1. e4 $146 *\n")
+}
+
+#[test]
 fn a_refused_game_leaves_the_board_as_it_was() -> io::Result<()> {
     let before = "1. e4 *\n";
     let mut editor = open(before)?;

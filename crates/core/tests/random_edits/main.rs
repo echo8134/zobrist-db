@@ -55,7 +55,7 @@ const SOURCES: [&str; 11] = [
      1. Ng3 Ng6 2. O-O (2. f4) 2... O-O *\n",
     "[White \"Ada\"]\n[Black \"Ben\"]\n[Black \"Cy\"]\n[Event \"A\"]\n[Event \"B\"]\n\n\
      {One} {[%clk 0:05:07]} {} {two [%csl Ra1,Bh8]} 1/2-1/2\n",
-    "1. e4 -- 2. d4 {passed} (2. Nf3 -- 3. Ng1) 2... -- {[%csl Ge4,x] [%clk  0:05:07 ]} 0-1\n",
+    "1. e4 -- 2. d4 {passed} (2. Nf3 -- 3. Ng1) 2... -- {} {[%csl Ge4,x] [%clk  0:05:07 ]} 0-1\n",
     "1. e4 (1. d4 (1. Nc3) (1. b3 e5) 1... d5 2. c4) (1. e4 {again} e5 2. Nf3 (2. Nc3) 2... Nc6) (1. d4 d5 2. Nf3 (2. c4 \
      e6)) 1... c5 (1... e5 2. f4) *\n",
     "1. d4 (1. e4 (1. c4) (1. Nf3)) (1. f4 (1. g3)) (1. b3 e5) 1... d5 (1... Nf6 (1... e6) \

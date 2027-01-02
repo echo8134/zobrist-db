@@ -525,7 +525,7 @@ impl State {
 
 fn add_missing(comments: &mut Vec<String>, others: &[String]) {
     for comment in others {
-        if !comments.contains(comment) {
+        if !comment.is_empty() && !comments.contains(comment) {
             comments.push(comment.clone());
         }
     }

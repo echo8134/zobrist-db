@@ -641,16 +641,13 @@ impl GameEditor {
     }
 
     /// Names another game in a comment of its own at the current place. Returns whether that is
-    /// new there.
+    /// new there. A game without a name adds nothing.
     pub fn cite_game(&mut self, cited: &Game) -> bool {
-        let citation = cited.citation();
-        self.change(|state| match state.comments_here() {
-            Ok(comments) if !comments.contains(&citation) => {
-                comments.push(citation);
-                true
-            }
-            _ => false,
-        })
+        let mut next = self.current.clone();
+        if let Ok(comments) = next.comments_here() {
+            add_comments(comments, &[cited.citation()]);
+        }
+        self.replace_state(next)
     }
 
     /// Starts a new line from a legal position with standard castling rules. Clears the moves
@@ -818,9 +815,7 @@ impl GameEditor {
             if !node.annotation_symbols.contains(&AnnotationSymbol::NOVELTY) {
                 node.annotation_symbols.push(AnnotationSymbol::NOVELTY);
             }
-            if !node.comments_after.iter().any(|earlier| earlier == comment) {
-                node.comments_after.push(comment.to_owned());
-            }
+            add_comments(&mut node.comments_after, &[comment.to_owned()]);
             Ok(())
         })
     }
@@ -1422,10 +1417,10 @@ impl Node {
     }
 }
 
-/// Puts the comments that are new behind the ones that are there.
+/// Puts the comments that are new and have a text behind the ones that are there.
 fn add_comments(comments: &mut Vec<String>, others: &[String]) {
     for comment in others {
-        if !comments.contains(comment) {
+        if !comment.is_empty() && !comments.contains(comment) {
             comments.push(comment.clone());
         }
     }
