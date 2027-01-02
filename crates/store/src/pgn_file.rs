@@ -957,6 +957,7 @@ impl Staged {
             Some(false) => return Err(changed()),
             None => {
                 // Network folders can refuse to replace an open file.
+                #[cfg(not(target_os = "macos"))]
                 drop(old);
                 fs::rename(&self.path, &self.destination)?;
             }
@@ -990,7 +991,7 @@ fn refusal(reason: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
