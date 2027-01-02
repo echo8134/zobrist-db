@@ -385,16 +385,13 @@ impl<R: Read> Scanner<R> {
                 let Some(&byte) = self.peek(index + 1)?.get(index) else {
                     break;
                 };
-                let marked = byte == BOM[0]
-                    && index + MARKED_TAG_LINE.len() <= SUPPORTED_TAG_LINE_LENGTH
-                    && self.peek(index + MARKED_TAG_LINE.len())?[index..]
-                        .starts_with(MARKED_TAG_LINE.as_bytes());
-                let byte = if marked { b'\n' } else { byte };
+                let line_end = self.line_end(index, byte)?;
+                let byte = if line_end.is_some() { b'\n' } else { byte };
                 match (quote, byte) {
                     (None, b'\n' | b']') => {
                         self.skip(index + usize::from(byte == b']'));
-                        if byte == b'\n' && !marked {
-                            self.take(1);
+                        if let Some(length) = line_end {
+                            self.take(length);
                         }
                         self.tag_bracket()?;
                         self.line = if byte == b']' { Line::Tag } else { Line::NoTag };
@@ -432,6 +429,22 @@ impl<R: Read> Scanner<R> {
             self.take_until(|byte| byte == b'\n')?;
             return Ok(Some(TagToken::Unreadable));
         }
+    }
+
+    /// The length of the line end that starts with this byte of a tag line. A marked tag line
+    /// ends the line before it without a byte of its own.
+    #[inline]
+    fn line_end(&mut self, index: usize, byte: u8) -> io::Result<Option<usize>> {
+        let (end, length) = match byte {
+            b'\n' => return Ok(Some(1)),
+            b'\r' => ("\r\n", 2),
+            _ if byte == BOM[0] && index + MARKED_TAG_LINE.len() <= SUPPORTED_TAG_LINE_LENGTH => {
+                (MARKED_TAG_LINE, 0)
+            }
+            _ => return Ok(None),
+        };
+        let found = self.peek(index + end.len())?[index..].starts_with(end.as_bytes());
+        Ok(found.then_some(length))
     }
 
     fn tag_bracket(&mut self) -> io::Result<bool> {

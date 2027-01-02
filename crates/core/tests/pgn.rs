@@ -1865,6 +1865,7 @@ fn a_tag_line_reads_the_same_with_both_line_ends() {
         (&longest_line, Some(longest.as_str())),
         ("[White Alpha", None),
         ("[White", None),
+        ("[White Alpha\n]", None),
         // A carriage return that ends no line is text.
         ("[White \"Al\rpha\"]", Some("Al\rpha")),
         ("[White \"Alpha\r\"]", Some("Alpha\r")),
