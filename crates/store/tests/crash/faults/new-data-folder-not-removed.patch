@@ -4,7 +4,7 @@ Noticed by: unsynced_folder_history
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -410,7 +410,6 @@
+@@ -415,7 +415,6 @@
          return if unreadable { Ok(()) } else { Err(error) };
      }
      // The next save writes the name again. This does nothing if something is in there by now.

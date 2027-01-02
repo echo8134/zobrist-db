@@ -4,12 +4,12 @@ Noticed by: unsynced_folder_history
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -166,7 +166,7 @@
-                 #[cfg(unix)]
-                 if !parent.try_exists().map_err(failed)? {
-                     std::path::absolute(root)
--                        .and_then(|root| create_folder(&root))
-+                        .and_then(|root| fs::create_dir_all(root))
-                         .map_err(failed)?;
-                 }
-                 fs::create_dir_all(&parent).map_err(failed)?;
+@@ -334,7 +334,7 @@
+     let shared = root.join("pgn-history");
+     #[cfg(unix)]
+     if !shared.try_exists()? {
+-        create_folder(&std::path::absolute(root)?)?;
++        fs::create_dir_all(root)?;
+     }
+     fs::create_dir_all(&shared)?;
+     #[cfg(unix)]

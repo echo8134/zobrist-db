@@ -163,21 +163,7 @@ impl StateFolder {
                 if !create {
                     return Ok(None);
                 }
-                #[cfg(unix)]
-                if !parent.try_exists().map_err(failed)? {
-                    std::path::absolute(root)
-                        .and_then(|root| create_folder(&root))
-                        .map_err(failed)?;
-                }
-                fs::create_dir_all(&parent).map_err(failed)?;
-                // A file gets a folder in there only after this, so later saves need no such sync.
-                #[cfg(unix)]
-                if let Err(error) = sync_name(&parent) {
-                    // What a failed sync has lost no later one saves, so the next save has to write
-                    // the name again. This does nothing if another file has its folder there.
-                    fs::remove_dir(&parent).ok();
-                    return Err(failed(error));
-                }
+                create_shared_folder(root).map_err(failed)?;
                 // Racing creators publish a whole folder, including the immutable owner. All of them
                 // take the first free place, and no place becomes free again while programs run.
                 let path = name(first);
@@ -340,6 +326,25 @@ impl StateFolder {
         }
         Ok(capture)
     }
+}
+
+/// Creates the folder for the histories of all files. A file gets a folder in there only after this,
+/// so later saves need no such sync.
+fn create_shared_folder(root: &Path) -> io::Result<()> {
+    let shared = root.join("pgn-history");
+    #[cfg(unix)]
+    if !shared.try_exists()? {
+        create_folder(&std::path::absolute(root)?)?;
+    }
+    fs::create_dir_all(&shared)?;
+    #[cfg(unix)]
+    if let Err(error) = sync_name(&shared) {
+        // What a failed sync has lost no later one saves, so the next save has to write the name
+        // again. This does nothing if another file has its folder there.
+        fs::remove_dir(&shared).ok();
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// A new folder with its owner, beside the place where it belongs.
