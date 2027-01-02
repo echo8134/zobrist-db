@@ -4,10 +4,12 @@
 //! Both add moves by playing them on the position before them. Every variation starts from the
 //! position before the move it replaces, and no line is empty. [`Game::steps`] replays the moves.
 
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::{fmt, iter, mem, slice};
 
-use crate::pgn::correct_fen;
+use crate::comment::unix_line_ends;
+use crate::pgn::{correct_fen, corrected_start};
 use crate::rules::{ChessMove, ChessPosition, Coordinates, MoveMismatch, WrittenMove};
 
 /// One tag pair, like `[White "Alpha"]`, decoded to text.
@@ -355,6 +357,17 @@ impl Game {
         }
     }
 
+    /// The memory that reading this game takes, counted as in [`GameBuilder::size`].
+    /// An edit can change the size anywhere in the tree.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        let tags: usize = self.tags.iter().map(Tag::size).sum();
+        tags + match &self.main_line {
+            MainLine::Empty { comments } => comments_size(comments),
+            MainLine::Moves(line) => line.size(),
+        }
+    }
+
     /// Counts the moves, variations, and comments of the game, without replaying a move.
     #[must_use]
     pub fn counts(&self) -> Counts {
@@ -377,7 +390,31 @@ impl Game {
     }
 }
 
+fn comments_size(comments: &[String]) -> usize {
+    mem::size_of_val(comments) + comments.iter().map(String::len).sum::<usize>()
+}
+
+fn move_size(played: Move) -> usize {
+    mem::size_of::<Node>()
+        + match played {
+            Move::Legal(_) => 0,
+            Move::Null => mem::size_of::<ChessPosition>(),
+        }
+}
+
 impl Line {
+    fn size(&self) -> usize {
+        self.nodes()
+            .map(|node| {
+                move_size(node.played())
+                    + mem::size_of_val(node.annotation_symbols())
+                    + comments_size(node.comments_before())
+                    + comments_size(node.comments_after())
+                    + node.variations().iter().map(Line::size).sum::<usize>()
+            })
+            .sum()
+    }
+
     /// The nodes in order. Never empty.
     pub fn nodes(&self) -> impl Iterator<Item = &Node> {
         iter::once(&self.first).chain(&self.rest)
@@ -600,8 +637,12 @@ impl GameBuilder {
 
     /// Adds a comment. It belongs after the last move of the innermost open line, unless that
     /// line has no move yet or a variation closed since that move. Then it waits for the next
-    /// move of the line.
-    pub fn comment(&mut self, text: String) {
+    /// move of the line. Its lines end with `\n` in the game, also if they end with `\r\n` in the
+    /// text.
+    pub fn comment(&mut self, mut text: String) {
+        if let Cow::Owned(unix) = unix_line_ends(&text) {
+            text = unix;
+        }
         self.size += mem::size_of::<String>() + text.len();
         self.attach_comment(text);
     }
@@ -618,8 +659,9 @@ impl GameBuilder {
     /// Reads a comment encoded by [`crate::comment::movetext`].
     pub fn movetext_comment(&mut self, text: String) {
         if let Some(before) = text.strip_prefix(crate::comment::BEFORE) {
+            let before = unix_line_ends(before).into_owned();
             self.size += mem::size_of::<String>() + before.len();
-            self.innermost().waiting_comments.push(before.to_owned());
+            self.innermost().waiting_comments.push(before);
         } else if let Some(literal) = text.strip_prefix(crate::comment::LITERAL) {
             self.comment(literal.to_owned());
         } else {
@@ -681,7 +723,9 @@ impl GameBuilder {
     }
 
     /// Closes every open variation and returns the game with this result. The `FEN` tag of a game
-    /// with a move or a comment names its start position then, even if it said something else.
+    /// with a move or a comment names its start position then, even if it said something else. A
+    /// game with only tags and the standard position starts where its `FEN` tag says, if only the
+    /// castling rights or the en passant square there are impossible.
     #[must_use]
     pub fn finish(mut self, result: Outcome) -> Game {
         while !self.variations.is_empty() {
@@ -697,6 +741,9 @@ impl GameBuilder {
             main_line,
             result,
         };
+        if let Some(start) = corrected_start(&game) {
+            game.start = start;
+        }
         correct_fen(&mut game);
         game
     }
@@ -715,10 +762,7 @@ impl GameBuilder {
         };
         let node = Node::new(played, mem::take(&mut line.waiting_comments));
         line.push(node);
-        self.size += mem::size_of::<Node>();
-        if chess_move == Move::Null {
-            self.size += mem::size_of::<ChessPosition>();
-        }
+        self.size += move_size(chess_move);
         Ok(())
     }
 }

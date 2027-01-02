@@ -173,7 +173,7 @@ fn rejects_a_different_game_with_the_same_total() -> Result<()> {
     let path = folder.path().join("games.zobrist");
     let mut writer = zobrist_store::DatabaseWriter::create(&path)?;
     for source in [b"1. e4 *", b"1. d4 *", b"1. e4 *"] {
-        writer.push(&pgn::read_single_game(source).ok_or("Invalid fixture")?)?;
+        writer.push(&pgn::read_single_game(source).ok_or("Invalid fixture")?.game)?;
     }
     writer.finish()?;
     let mut database = Database::open(&path)?;
