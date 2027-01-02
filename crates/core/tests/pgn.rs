@@ -1267,6 +1267,20 @@ fn reads_a_utf8_player_name() {
 }
 
 #[test]
+fn an_export_reports_a_tag_fragment_and_uses_the_same_range_as_a_file() {
+    for fragment in ["[\n", "[Event\r\n\r\n"] {
+        let source = format!("{fragment}[White \"A\"]\n\n1. e4 1-0");
+        let mut entries = Vec::new();
+        pgn::read_export_record(source.as_bytes(), |entry| entries.push(entry)).unwrap();
+        assert!(matches!(
+            entries.as_slice(),
+            [Entry::Game { range: Some(range), left_out, .. }]
+                if range.start == fragment.len() as u64 && !left_out.is_empty()
+        ));
+    }
+}
+
+#[test]
 fn only_a_blank_line_separates_a_cut_off_tag_name_from_the_game() {
     for end in ["\n", "\r\n"] {
         let source = format!("[Event{end}{end}[White \"A\"]\n\n1. e4 *");

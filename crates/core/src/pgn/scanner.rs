@@ -34,10 +34,10 @@ pub(super) fn read_entries(
             match tag {
                 TagToken::Tag(tag) => collector.add_tag(tag),
                 // A fragment in front of the game must stay when the game is replaced.
-                TagToken::Fragment(skipped)
-                    if matches!(input, Input::File) && skipped.range.start == start =>
+                TagToken::Fragment(text)
+                    if !matches!(input, Input::Complete) && text.range.start == start =>
                 {
-                    collector.stray_text(skipped.range, false);
+                    collector.leading_fragment(input, text);
                     continue 'entries;
                 }
                 TagToken::Fragment(text) | TagToken::Skipped(text) => collector.skip_text(&text),

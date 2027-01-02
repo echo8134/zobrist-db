@@ -317,6 +317,60 @@ fn adds_one_game_as_the_last_game_and_gives_its_number() -> io::Result<()> {
 }
 
 #[test]
+fn an_append_keeps_old_tag_fragments_out_of_the_game() -> io::Result<()> {
+    let path = target("old-tag-fragments");
+    let new = game(b"[White \"Ada\"]\n\n1. e4 *")?;
+    fs::write(&path, "[bad")?;
+    let (row, _) = add_pgn_game(&path, &new, None)?;
+    assert_eq!(row, number(1)?);
+    let held = read_pgn_game(&path, row)?;
+    assert_eq!(held.as_ref(), Some(&new));
+    let added = fs::read(&path)?;
+    replace_pgn_game(&path, row, &game(NEW_GAME)?, held.as_ref(), None)?;
+    assert_eq!(
+        fs::read(&path)?,
+        [b"[bad\n\n".as_slice(), NEW_GAME, b"\n"].concat()
+    );
+    replace_pgn_game(&path, row, &new, None, None)?;
+    assert_eq!(fs::read(&path)?, added);
+
+    for old in ["[]", "[Round 3]"] {
+        fs::write(&path, old)?;
+        let error = add_pgn_game(&path, &new, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(&path)?, old);
+    }
+    fs::remove_file(path)
+}
+
+#[test]
+fn appends_a_batch_with_a_tag_fragment_before_the_first_game() -> io::Result<()> {
+    let path = target("batch-tag-fragment");
+    let first = "[White \"A\"]\n[Result \"1-0\"]\n\n1. e4 1-0\n";
+    let next = "1. d4 {keep} 0-1\n";
+    for fragment in ["[\n", "[Event\r\n\r\n"] {
+        fs::write(&path, "")?;
+        let mut batch = PgnBatch::new()?;
+        batch.push(&format!("{fragment}{first}"))?;
+        batch.push(next)?;
+        assert_eq!(batch.append_to(&path, None)?, (2, None));
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            format!("{fragment}{first}\n{next}")
+        );
+        assert_eq!(
+            read_pgn_game(&path, number(1)?)?,
+            Some(game(first.as_bytes())?)
+        );
+        assert_eq!(
+            read_pgn_game(&path, number(2)?)?,
+            Some(game(next.as_bytes())?)
+        );
+    }
+    fs::remove_file(path)
+}
+
+#[test]
 fn saves_again_after_a_cut_off_tag_name() -> io::Result<()> {
     let path = target("cut-off-tag-name");
     let new = game(NEW_GAME)?;
