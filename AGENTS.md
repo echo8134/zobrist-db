@@ -119,7 +119,8 @@ These can lose games, so they need more than the usual checks.
 - Run the full [crash tests](.github/workflows/crash-tests.yml) for the last commit and link the
   run: `gh workflow run crash-tests.yml -f commit=YOUR-COMMIT`. They take about 50 minutes. Give
   the commit and not the branch, because a branch moves, and write down the commit that the run
-  names.
+  names. A run for another commit counts too if `git diff THAT-COMMIT YOUR-COMMIT -- ':!*.md'`
+  shows nothing. So it can start before the pull request that yours builds on is merged.
 - Name the versions whose files you tested with each other, and those that you did not. A few
   files of one version show only those files.
 - For a change that the app has to follow, the app's pull request pins your last commit first, so
