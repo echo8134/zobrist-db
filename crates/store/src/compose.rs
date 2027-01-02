@@ -1160,28 +1160,56 @@ fn is_empty_file(path: &Path) -> io::Result<bool> {
     Ok(found.is_file() && found.len() == 0)
 }
 
+/// Whether this is what a save can have left: an empty file, or a folder with nothing but empty
+/// folders. Those of another user can be closed to this one, and then nobody can tell them from
+/// empty ones.
+fn is_left_by_a_save(lock: &Path) -> io::Result<bool> {
+    let look_into = |folder: &Path| match fs::read_dir(folder) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        inside => inside.map(Some),
+    };
+    let found = fs::symlink_metadata(lock)?;
+    if !found.is_dir() {
+        return Ok(found.is_file() && found.len() == 0);
+    }
+    for inside in look_into(lock)?.into_iter().flatten() {
+        let inside = inside?;
+        if !inside.file_type()?.is_dir() {
+            return Ok(false);
+        }
+        // While a save removes the folder, reading it can fail. That says nothing about what is in it.
+        if let Some(further) = look_into(&inside.path())?.into_iter().flatten().next() {
+            further?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Explains why nothing was saved. The player may delete only what a save can have left.
 fn in_the_way(lock: &Path) -> io::Error {
-    let is_empty =
-        |folder: PathBuf| fs::read_dir(folder).is_ok_and(|mut inside| inside.next().is_none());
-    let is_left = match fs::symlink_metadata(lock) {
-        // The other save has just removed it.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let advice = match is_left_by_a_save(lock) {
+        // The other save has removed it since the first look. The next one can already have put a
+        // file in the place of the folder.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
             return io::ErrorKind::WouldBlock.into();
         }
-        Ok(found) if found.is_dir() => fs::read_dir(lock).is_ok_and(|mut inside| {
-            inside.all(|entry| entry.is_ok_and(|entry| is_empty(entry.path())))
-        }),
-        found => found.is_ok_and(|found| found.is_file() && found.len() == 0),
-    };
-    let advice = if is_left {
-        "Another program is saving this file, or a stopped one has left it. If no other program is \
-         saving, delete it and try again."
-    } else {
-        "A save needs this name for a moment. Move or rename what is there, and try again."
+        Ok(true) => {
+            "Another program is saving this file, or a stopped one has left it. If no other program \
+             is saving, delete it and try again."
+        }
+        Ok(false) | Err(_) => {
+            "A save needs this name for a moment. Move or rename what is there, and try again."
+        }
     };
     io::Error::other(format!(
-        "Nothing was saved, because {} is in the way. {advice}",
+        "Nothing was saved, because {} is in the way. Your file manager may hide it, because its \
+         name begins with a dot. {advice}",
         lock.display()
     ))
 }
@@ -1240,7 +1268,15 @@ pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceL
             // A file with content belongs to somebody else.
             is_empty_file(&path_of_lock).and_then(|is_empty| {
                 if is_empty {
-                    options.open(&path_of_lock)
+                    // Another user can have left it, or a folder has taken its place since.
+                    options.open(&path_of_lock).map_err(|error| {
+                        use io::ErrorKind::{IsADirectory, PermissionDenied};
+                        if matches!(error.kind(), IsADirectory | PermissionDenied) {
+                            in_the_way(&path_of_lock)
+                        } else {
+                            error
+                        }
+                    })
                 } else {
                     Err(in_the_way(&path_of_lock))
                 }
@@ -1888,13 +1924,23 @@ mod tests {
                         // Most tries fail, because another thread holds the lock.
                         while tries < 3_000 || saves < 25 {
                             tries += 1;
-                            if let Ok(_alone) = replace_alone(path, has_locks) {
-                                assert_eq!(now.fetch_add(1, SeqCst), 0);
-                                std::thread::yield_now();
-                                now.fetch_sub(1, SeqCst);
-                                saves += 1;
-                            } else {
-                                std::thread::yield_now();
+                            match replace_alone(path, has_locks) {
+                                Ok(_alone) => {
+                                    assert_eq!(now.fetch_add(1, SeqCst), 0);
+                                    std::thread::yield_now();
+                                    now.fetch_sub(1, SeqCst);
+                                    saves += 1;
+                                }
+                                // Only saves have been there, so nobody has to move anything. All
+                                // drives of Windows have locks, so its folders do not count.
+                                Err(refused) => {
+                                    let is_busy = refused.kind() == io::ErrorKind::WouldBlock
+                                        || refused
+                                            .to_string()
+                                            .contains("Another program is saving");
+                                    assert!(is_busy || cfg!(windows), "{savers:?}: {refused}");
+                                    std::thread::yield_now();
+                                }
                             }
                             // A lock that stays behind would keep everybody out from then on.
                             let waited = start.elapsed();
