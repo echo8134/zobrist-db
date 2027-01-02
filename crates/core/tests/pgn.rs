@@ -1811,6 +1811,45 @@ fn writes_ordered_tags_and_uses_the_position_and_movetext_result() {
 }
 
 #[test]
+fn a_line_break_in_a_stored_tag_becomes_one_space() {
+    let game = |value: &str| {
+        let tags = vec![
+            tag("Event", "Round 1"),
+            tag("White", value),
+            tag("Black", "B"),
+        ];
+        let mut builder = GameBuilder::new(tags, ChessPosition::default());
+        builder.play("e4".parse().unwrap()).unwrap();
+        builder.annotate(AnnotationSymbol(1)).unwrap();
+        builder.begin_variation().unwrap();
+        builder.play("d4".parse().unwrap()).unwrap();
+        builder.comment("one\ntwo".to_owned());
+        builder.finish(Outcome::Unknown)
+    };
+    for (stored, expected) in [
+        ("A\\\n", "A\\ "),
+        ("A\\\r\n\"B\nC", "A\\ \"B C"),
+        ("\nA\n\nB\rC", " A  B\rC"),
+    ] {
+        let mut text = Vec::new();
+        pgn::write_game(&game(stored), &mut text).unwrap();
+        assert_eq!(pgn::read_single_game(&text), Some(game(expected)));
+        let mut partial = Vec::new();
+        pgn::write_game_partly(&game(stored), &mut partial).unwrap();
+        assert_eq!(partial, text);
+    }
+}
+
+#[test]
+fn replacing_a_line_break_must_not_give_the_game_another_start() {
+    // Invalid as stored, but a valid nonstandard position with a space.
+    let fen = tag("FEN", "4k3/8/8/8/8/8/8/4K3\nb - - 0 37");
+    let game = GameBuilder::new(vec![fen], ChessPosition::default()).finish(Outcome::Unknown);
+    assert!(pgn::write_game(&game, io::sink()).is_err());
+    assert!(pgn::write_game_partly(&game, io::sink()).is_err());
+}
+
+#[test]
 fn reads_and_writes_every_backslash_of_a_tag_value() {
     let source = r#"[Site "\\\\server\\games"]
 [Event "a quote behind a backslash: \\\""]

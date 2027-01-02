@@ -15,6 +15,8 @@ use zobrist_store::{
 
 const OLD_GAME: &[u8] = b"[White \"Old\"]\n\n1. e4 e5 1-0";
 const NEW_GAME: &[u8] = b"[White \"New\"]\n\n1. d4 d5 *";
+/// The reader keeps the tags, and reports that it cannot read the start position.
+const ONLY_TAGS: &[u8] = b"[White \"Ada\"]\n[FEN \"nowhere\"]\n\n*";
 
 fn target(test: &str) -> PathBuf {
     env::temp_dir().join(format!("zobrist-store-pgn-{test}-{}.pgn", process::id()))
@@ -200,7 +202,7 @@ fn a_game_that_cannot_be_written_leaves_the_target_intact() -> io::Result<()> {
     let invalid = GameBuilder::new(
         vec![Tag {
             name: "Event".to_owned(),
-            value: "two\nlines".to_owned(),
+            value: "two\nlines\u{feff}[more".to_owned(),
         }],
         ChessPosition::default(),
     )
@@ -299,6 +301,63 @@ fn adding_through_a_symbolic_link_preserves_it_and_updates_its_destination() -> 
 }
 
 #[test]
+fn only_a_tag_line_break_can_change_on_append_and_replacement() -> io::Result<()> {
+    let path = target("line-break");
+    let with_tag = |value: &str, white: &str| {
+        let tags = [("Event", value), ("White", white)].map(|(name, value)| Tag {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+        let mut builder = GameBuilder::new(tags.to_vec(), ChessPosition::default());
+        builder.play("d4".parse().unwrap()).unwrap();
+        builder.finish(Outcome::Draw)
+    };
+    let stored = with_tag("two\nlines", "A");
+    let expected = with_tag("two lines", "A");
+    fs::write(&path, OLD_GAME)?;
+    assert_eq!(add_pgn_game(&path, &stored, None)?.0, number(2)?);
+    assert_eq!(add_pgn_games(&path, None, |add| add(&stored))?.0, 1);
+    replace_pgn_game(&path, number(1)?, &stored, Some(&game(OLD_GAME)?), None)?;
+    for row in 1..=3 {
+        assert_eq!(
+            read_pgn_game(&path, number(row)?)?.as_ref(),
+            Some(&expected)
+        );
+    }
+
+    // The caller remembers the game it supplied, including the line break.
+    let mut held = stored.clone();
+    for white in ["B", "C"] {
+        let edited = with_tag("two\nlines", white);
+        replace_pgn_game(&path, number(2)?, &edited, Some(&held), None)?;
+        assert_eq!(
+            read_pgn_game(&path, number(2)?)?,
+            Some(with_tag("two lines", white))
+        );
+        held = edited;
+    }
+
+    // The same result and Event cannot hide another change to White.
+    let before = fs::read(&path)?;
+    let error =
+        replace_pgn_game(&path, number(2)?, &game(NEW_GAME)?, Some(&stored), None).unwrap_err();
+    assert_eq!(
+        zobrist_store::PgnWriteConflict::from_io_error(&error),
+        Some(zobrist_store::PgnWriteConflict::GameChanged)
+    );
+    assert_eq!(fs::read(&path)?, before);
+
+    let open = b"1. d4 *\n\n[Black \"Cut";
+    fs::write(&path, open)?;
+    assert_eq!(
+        add_pgn_game(&path, &stored, None).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read(&path)?, open);
+    fs::remove_file(path)
+}
+
+#[test]
 fn adds_one_game_as_the_last_game_and_gives_its_number() -> io::Result<()> {
     let path = target("add-one");
     let new = game(NEW_GAME)?;
@@ -315,19 +374,68 @@ fn adds_one_game_as_the_last_game_and_gives_its_number() -> io::Result<()> {
 }
 
 #[test]
+fn saves_a_game_with_only_tags_and_an_unreadable_start_position() -> io::Result<()> {
+    let path = target("only-tags");
+    let new = game(ONLY_TAGS)?;
+    assert_eq!(add_pgn_game(&path, &new, None)?, (number(1)?, None));
+    assert_eq!(add_pgn_game(&path, &new, None)?, (number(2)?, None));
+    let once = [ONLY_TAGS, b"\n"].concat();
+    assert_eq!(fs::read(&path)?, [&once[..], b"\n", &once].concat());
+
+    fs::write(&path, [OLD_GAME, b"\n\n", OLD_GAME, b"\n"].concat())?;
+    replace_pgn_game(&path, number(1)?, &new, None, None)?;
+    assert_eq!(
+        fs::read(&path)?,
+        [ONLY_TAGS, b"\n\n", OLD_GAME, b"\n"].concat()
+    );
+    assert_eq!(read_pgn_game(&path, number(1)?)?, Some(new));
+    fs::remove_file(path)
+}
+
+#[test]
+fn refuses_to_save_over_a_game_whose_unreadable_start_position_can_hide_text() -> io::Result<()> {
+    let path = target("hidden-text");
+    let held = game(ONLY_TAGS)?;
+    for text in ["*", "1. e4 e5 *", "1. e4", "stray text *", "{cut off"] {
+        let old = format!("[White \"Ada\"]\n[FEN \"nowhere\"]\n\n{text}");
+        fs::write(&path, &old)?;
+        assert_eq!(read_pgn_game(&path, number(1)?)?.as_ref(), Some(&held));
+        for new in [NEW_GAME, ONLY_TAGS] {
+            let error = replace_pgn_game(&path, number(1)?, &game(new)?, Some(&held), None);
+            assert_eq!(
+                error.unwrap_err().to_string(),
+                "Only a part of this game could be read. Save it as a new game. \
+                 Problem: FEN tag is not a legal position."
+            );
+            assert_eq!(fs::read_to_string(&path)?, old);
+        }
+    }
+    fs::remove_file(path)
+}
+
+#[test]
 fn refuses_to_add_a_game_that_the_end_of_the_file_would_take_in() -> io::Result<()> {
     let path = target("add-one-open");
-    let new = game(NEW_GAME)?;
-    let open_ends: [&[u8]; 2] = [b"1. d4 {unfinished", b"1. d4 *\n\n[Black \"Cut"];
+    let open_ends: [&[u8]; 5] = [
+        b"1. d4 {unfinished",
+        b"1. d4 *\n\n[Black \"Cut",
+        // The reader gives the same game for these as for the new one, and reports another problem
+        // first or the same one.
+        b"[White \"New\"]\n\n1. d4 d5 2. Ke5 {unfinished",
+        b"[White \"Ada\"]\n[FEN \"nowhere\"]\n\n{unfinished",
+        b"[White \"Ada\"]\n[FEN \"nowhere\"]\n\n1. e4 stray {unfinished",
+    ];
     for old in open_ends {
-        fs::write(&path, old)?;
-        let error = add_pgn_game(&path, &new, None).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            "the file would not read back with the new game as its last game"
-        );
-        assert_eq!(fs::read(&path)?, old);
+        for new in [NEW_GAME, ONLY_TAGS] {
+            fs::write(&path, old)?;
+            let error = add_pgn_game(&path, &game(new)?, None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "the file would not read back with the new game as its last game"
+            );
+            assert_eq!(fs::read(&path)?, old);
+        }
     }
     fs::remove_file(path)
 }
@@ -469,7 +577,7 @@ fn a_new_game_that_cannot_be_written_leaves_the_target_as_it_was() -> io::Result
     let invalid = GameBuilder::new(
         vec![Tag {
             name: "Event".to_owned(),
-            value: "two\nlines".to_owned(),
+            value: "two\nlines\u{feff}[more".to_owned(),
         }],
         ChessPosition::default(),
     )

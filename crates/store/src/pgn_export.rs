@@ -14,7 +14,7 @@ use crate::{Database, Folder, PendingWrite, PgnGameRow, publish_new};
 pub struct PgnExportReport {
     /// Games in the PGN, including those that lack a tag or a comment.
     pub games: u64,
-    /// Games that PGN cannot hold, or not in full.
+    /// Games that PGN changed, left out or could not hold in full.
     pub problems: usize,
     /// The line about the first of these games.
     pub first_problem: Option<String>,
@@ -42,7 +42,7 @@ impl<W: Write> PgnExport<W> {
     }
 
     /// Writes the next game as far as PGN can hold it. Returns a line that names the game and says
-    /// what is missing if that is not all of it. An error comes from the output.
+    /// what was changed or left out, if anything. An error comes from the output.
     pub fn push(&mut self, game: &Game) -> io::Result<Option<String>> {
         self.number += 1;
         self.encoded.clear();
@@ -53,7 +53,15 @@ impl<W: Write> PgnExport<W> {
             Ok(missing) => {
                 self.output.write_all(&self.encoded)?;
                 self.report.games += 1;
-                missing.map(|reason| format!("{reason}, written without it"))
+                missing
+                    .map(|reason| format!("{reason}, written without it"))
+                    .or_else(|| {
+                        let tag = game.tags().iter().find(|tag| tag.value.contains('\n'))?;
+                        Some(format!(
+                            "replaced a line break in PGN tag {} with a space",
+                            tag.name
+                        ))
+                    })
             }
             Err(reason) => Some(format!("left out, because PGN cannot hold it: {reason}")),
         };
