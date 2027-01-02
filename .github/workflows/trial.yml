@@ -11,8 +11,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [swap-back]
-        part: [1, 2]
+        mode: [swap-aside, rename]
+        part: [1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Exchange and rename while others open the name
@@ -20,4 +20,4 @@ jobs:
         run: |
           sw_vers; sysctl -n hw.ncpu
           clang -O2 -Wall -o swap trial/swap.c
-          for part in 1 2 3; do ./swap ${{ matrix.mode }} 3 40 "$TMPDIR"; done
+          for part in 1 2 3; do ./swap ${{ matrix.mode }} 3 130 "$TMPDIR"; done
