@@ -1,11 +1,13 @@
-# Zobrist DB
+# Zobrist Library
 
 Two Rust libraries for working with chess games offline. Neither needs the Zobrist application, an account or a server.
 
 - [`zobrist-core`](crates/core/src/lib.rs) reads and writes PGN, edits games and applies chess rules.
 - [`zobrist-store`](crates/store/src/lib.rs) reads, writes and searches local databases. It uses Core's game and position types.
 
-Core reads PGN directly without external dependencies. Store keeps the [version 4 file format](crates/store/src/lib.rs) (see the [database architecture overview](docs/database.md) for a high-level map). For cancellable searches, use `Database::stopped_by` with a shared stop flag and handle `OpenError::Stopped` separately from an empty result.
+Core reads PGN directly without external dependencies. Store keeps the [version 6 file format](crates/store/src/lib.rs) (see the [database architecture overview](docs/database.md) for a high-level map). For cancellable searches, use `Database::stopped_by` with a shared stop flag and handle `OpenError::Stopped` separately from an empty result.
+
+An open `Database` keeps showing the games that it had when it was opened, also while others are added to its file. Compare `Database::state` with `Database::newest_state` to see whether to open it again, and use `Database::continues` to tell whether a newly opened one is still the same database with the same game numbers.
 
 ## Try it in another Rust project
 
@@ -13,8 +15,8 @@ With the two projects side by side, add these dependencies to your project's `Ca
 
 ```toml
 [dependencies]
-zobrist-core = { path = "../zobrist-db/crates/core" }
-zobrist-store = { path = "../zobrist-db/crates/store" }
+zobrist-core = { path = "../zobrist-library/crates/core" }
+zobrist-store = { path = "../zobrist-library/crates/store" }
 ```
 
 Save this as `src/main.rs`. It creates a new file, opens it and checks the first game. The writer refuses to overwrite an existing file.
@@ -53,7 +55,19 @@ cargo run --release --locked --offline -p zobrist-store --example position_walk 
 
 The example creates a temporary database, checks position searches against full game replay and writes CSV to standard output. It leaves the operating system file cache warm.
 
-Run `scripts/check.sh --all` for the full library checks. They also require Bash, jq, cargo-nextest and cargo-deny. CI pins the tool versions. The advisory check refreshes its data over the network.
+Run `scripts/check.sh --all` for the full library checks. They also require Bash, jq, cargo-nextest, cargo-deny and, on Linux, strace. CI pins the tool versions. The advisory check refreshes its data over the network.
+
+## Test what a crash can lose
+
+`scripts/check.sh` also runs a short form of the [crash tests](crates/store/tests/crash/main.rs). They record every save, build the disks that a crash at any moment can leave, and compare every game. They also refuse system calls, kill saving programs and change single bytes. Run all of them for a commit, some of them, or plant faults in the library to see that the tests notice each one:
+
+```sh
+scripts/crash-tests.py main
+scripts/crash-tests.py main 'pgn-*/small'
+scripts/crash-tests.py main 'fault/*'
+```
+
+They need Linux with strace, cargo-nextest and user namespaces, and take hours. The command builds the library from the commit that you name, and fails if a test was skipped or tried less than [expected](crates/store/tests/crash/expected.tsv). GitHub runs [all of it](.github/workflows/crash-tests.yml) every night on `main`, by hand for any commit, and for branches that start with `fault/`.
 
 ## Compare database performance
 

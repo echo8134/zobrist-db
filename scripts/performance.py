@@ -69,8 +69,10 @@ def read_checks(path, games):
             raise ValueError("Invalid search evidence")
     if len(bytes.fromhex(export[4])) != 32:
         raise ValueError("Invalid export digest")
+    # Each side reads its own file, so the answers can be compared even if the file format changed.
+    answers = json.dumps([export[2:], queries]).encode()
     return {"format_version": int(export[1]), "export_sha256": export[4],
-            "queries": len(queries), "checks_sha256": sha256(path)}
+            "queries": len(queries), "answers_sha256": hashlib.sha256(answers).hexdigest()}
 
 
 def read_samples(path, games):
@@ -134,9 +136,9 @@ def measure(options, report, root, log):
     if attempts["baseline"]["rustc"] != attempts["candidate"]["rustc"]:
         report["status"] = "incomparable"
         raise ValueError("Compiler versions differ")
-    if attempts["baseline"]["checks_sha256"] != attempts["candidate"]["checks_sha256"]:
+    if attempts["baseline"]["answers_sha256"] != attempts["candidate"]["answers_sha256"]:
         report["status"] = "incomparable"
-        raise ValueError("Format, export or search answers differ")
+        raise ValueError("Export or search answers differ")
 
     samples = {side: {name: [] for name in SCENARIOS} for side in SIDES}
     expected = None
@@ -180,6 +182,9 @@ def summary(report):
         return "\n".join(lines)
     if report["control"]:
         lines += ["**Control run.** Library sources and build inputs are unchanged. Timing differences show noise.", ""]
+    formats = [attempt["format_version"] for attempt in (baseline, candidate)]
+    if formats[0] != formats[1]:
+        lines += [f"**The file format changed** from version {formats[0]} to {formats[1]}.", ""]
     lines += ["Both exports and 16 seeded searches agreed. Each timing uses 20 warm-cache samples.",
               "Timings are diagnostic. Check the range before interpreting a change.", "",
               "| Metric | Baseline | Candidate | Change |",

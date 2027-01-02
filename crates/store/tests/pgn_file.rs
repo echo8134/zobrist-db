@@ -10,7 +10,7 @@ use zobrist_core::rules::ChessPosition;
 use zobrist_store::{
     Database, GameKey, PendingWrite, PgnBatch, PgnGameRow, PgnHistory, PgnState, PgnStateDetails,
     add_pgn_game, add_pgn_games, delete_pgn_game, list_pgn_games, pgn_states, prepare_pgn_restore,
-    read_listed_pgn_games, read_pgn_game, replace_pgn_game, restore_pgn_state,
+    problem_line, read_listed_pgn_games, read_pgn_game, replace_pgn_game, restore_pgn_state,
 };
 
 const OLD_GAME: &[u8] = b"[White \"Old\"]\n\n1. e4 e5 1-0";
@@ -910,6 +910,39 @@ fn refuses_a_changed_payload_and_a_timestamp_outside_the_displayed_calendar() ->
     fs::remove_dir_all(root)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn simultaneous_saves_without_history_keep_every_confirmed_game() -> io::Result<()> {
+    let path = target("simultaneous-saves");
+    fs::write(&path, OLD_GAME)?;
+    let confirmed = std::thread::scope(|scope| {
+        let savers: Vec<_> = (0..6)
+            .map(|saver| {
+                let path = &path;
+                scope.spawn(move || {
+                    let names = (0..300).map(|save| format!("{saver}-{save}"));
+                    let saved = names.filter(|name| {
+                        let text = format!("[White \"{name}\"]\n\n1. d4 d5 *");
+                        game(text.as_bytes())
+                            .is_ok_and(|game| add_pgn_game(path, &game, None).is_ok())
+                    });
+                    saved.collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let confirmed = savers.into_iter().flat_map(|saver| saver.join().unwrap());
+        confirmed.collect::<Vec<_>>()
+    });
+    let saved = fs::read_to_string(&path)?;
+    fs::remove_file(&path)?;
+    let missing = confirmed
+        .iter()
+        .filter(|name| !saved.contains(&format!("\"{name}\"")));
+    assert_eq!(missing.collect::<Vec<_>>(), [] as [&String; 0]);
+    assert_ne!(confirmed, [] as [String; 0]);
+    Ok(())
+}
+
 #[test]
 fn simultaneous_board_appends_capture_each_actual_predecessor() -> io::Result<()> {
     let root = target("concurrent-history");
@@ -1058,4 +1091,131 @@ fn refuses_a_save_and_restore_while_another_handle_holds_the_history_lock() -> i
         [3, 2, 1]
     );
     fs::remove_dir_all(root)
+}
+
+fn problem_lines(source: &str) -> io::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    pgn::read_games(source.as_bytes(), |entry| {
+        lines.extend(problem_line(&entry));
+    })?;
+    Ok(lines)
+}
+
+#[test]
+fn reports_text_that_the_reader_leaves_out_of_a_game() -> io::Result<()> {
+    for (source, line) in [
+        ("1. e4 e5 2. Nx6", r#"game 1 (? - ?): skipped text "Nx6""#),
+        (
+            "1. e4 e5 2. Nf3 Nx6 3. Bb5 a6 *",
+            "game 1 (? - ?): illegal move \"Bb5\" at Black's move 2, 3 moves kept, \
+             skipped text \"Nx6\"",
+        ),
+        (
+            "1. e4 {best} White is better e5 novelty *",
+            "game 1 (? - ?): skipped text \"White is better\", \
+             skipped text \"novelty\"",
+        ),
+        (
+            "1. e4 e5\n% a line of a program\n2. Nf3 $300 *",
+            r#"game 1 (? - ?): skipped text "% a line of a program", skipped text "$300""#,
+        ),
+        (
+            "[White \"A\"]\n[Round 3]\n\n1. e4 *",
+            r#"game 1 (A - ?): skipped text "[Round 3]""#,
+        ),
+        (
+            "[White \"A\" (GM)]\n[Black \"B\"]\n\n1. e4 *",
+            r#"game 1 (A - B): skipped text "(GM)""#,
+        ),
+        (
+            "[White \"A\"] strong\n[Black \"B\"] ; weak\n[Round \"1\"]\n\n1. e4 *",
+            r#"game 1 (A - B): skipped text "strong", skipped text "; weak""#,
+        ),
+        ("1. e4 e5 1/2-", r#"game 1 (? - ?): skipped text "1/2-""#),
+        (
+            "1. Ke3 {never closed",
+            "game 1 (? - ?): illegal move \"Ke3\" at White's move 1, 0 moves kept, \
+             comment is not closed, the rest of the file was read as its text",
+        ),
+        (
+            "1. e4 x e5 x Nf3 x Nf6 x Nc3 x Nc6 x Bc4 x *",
+            "game 1 (? - ?): skipped text \"x\", skipped text \"x\", skipped text \"x\", \
+             skipped text \"x\", skipped text \"x\", and 2 more",
+        ),
+        (
+            "% made by a program\n% on Monday\n1. e4 *",
+            "after game 0: text that is not part of a game",
+        ),
+    ] {
+        assert_eq!(problem_lines(source)?, [line], "{source}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reads_a_tag_line_behind_a_game_on_the_same_line() -> io::Result<()> {
+    let source = "[White \"A\"]\n\n1. e4 * [White \"B\"]\n[Black \"C\"]\n\n1. Ke3 *";
+    assert_eq!(
+        problem_lines(source)?,
+        [r#"game 2 (B - C): illegal move "Ke3" at White's move 1, 0 moves kept"#]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_list_of_a_file_counts_games_with_text_that_was_left_out() -> io::Result<()> {
+    let path = target("list-left-out");
+    fs::write(&path, "1. e4 best *\n\n1. d4 *\n\n% note\n\n1. c4 Ke3 *\n")?;
+    let (rows, problems, _) = list_pgn_games(&path)?;
+    assert_eq!((rows.len(), problems), (3, 2));
+    fs::remove_file(path)
+}
+
+#[test]
+fn saves_over_a_game_with_a_line_comment_and_a_short_draw() -> io::Result<()> {
+    let path = target("replace-line-comment");
+    for (original, saved) in [
+        (
+            "1. e4 ; the best move\ne5 *\n",
+            "1. e4 {the best move} 1... e5 *\n",
+        ),
+        ("1. e4 e5 1/2\n", "1. e4 e5 1/2-1/2\n"),
+    ] {
+        fs::write(&path, original)?;
+        let read = game(original.as_bytes())?;
+        replace_pgn_game(&path, number(1)?, &read, Some(&read), None)?;
+        assert_eq!(fs::read_to_string(&path)?, saved);
+    }
+
+    let original = "1. e4 novelty e5 1-\n";
+    fs::write(&path, original)?;
+    let read = game(original.as_bytes())?;
+    let error = replace_pgn_game(&path, number(1)?, &read, Some(&read), None).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .ends_with(r#"Problem: skipped text "novelty", skipped text "1-"."#),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(&path)?, original);
+    fs::remove_file(path)
+}
+
+#[test]
+fn refuses_to_save_over_a_variation_that_was_read_in_part() -> io::Result<()> {
+    let path = target("replace-broken-variation");
+    let original = b"1. e4 e5 (1... c5 2. Ke5 a6) 2. Nf3 *\n";
+    fs::write(&path, original)?;
+    let read = game(original)?;
+    assert_eq!(read, game(b"1. e4 e5 (1... c5) 2. Nf3 *")?);
+
+    let error = replace_pgn_game(&path, number(1)?, &read, Some(&read), None).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("illegal move \"Ke5\" at White's move 2"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&path)?, original);
+    fs::remove_file(path)
 }

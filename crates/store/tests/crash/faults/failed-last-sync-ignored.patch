@@ -1,0 +1,16 @@
+A save is reported as done although the last sync failed.
+Noticed by: append_small
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -327,7 +327,8 @@ impl Addition {
+         self.unpublished.0 = None;
+         written.publish()?;
+         check_place(&written, &self.path)?;
+-        Ok(written.source.file.sync_data().err())
++        written.source.file.sync_data().ok();
++        Ok(None)
+     }
+ }
+ 

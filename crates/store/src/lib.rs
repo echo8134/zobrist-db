@@ -1,8 +1,13 @@
 //! Reads, creates and extends game databases. Reads, adds and replaces games in PGN files.
 //!
-//! # File format, version 4
+//! # File format, version 6
 //!
-//! A file only grows. Everything that was written stays where it is, and what is new follows it.
+//! What is new follows what the file holds already, and nothing else changes. So a file also holds
+//! what was replaced, until all that is still needed is written into a new file. That happens when
+//! a game is replaced in a file of at most 10 MiB, and in a larger one once the superseded bytes
+//! are too many. A backup is a new file as well. A tag name or value that no game uses any more
+//! has zeros in place of its text there, which keeps the numbers and places of all others.
+//!
 //! All integers are little-endian unless a table says that they are numbers. A number holds seven
 //! bits per byte, lowest first, and sets the high bit of every byte but the last. A string is a
 //! number of bytes followed by that many UTF-8 bytes. All indexes count from zero. All checksums
@@ -23,19 +28,37 @@
 //! | 0–7 | File offset of the state before it, a `u64`, or zero |
 //! | 8–15 | When it was saved, in milliseconds since 1970, a `u64` |
 //! | 16–23 | Number of games, a `u64` |
-//! | 24–27 | Checksum of the 24 bytes before this field, a `u32` |
-//! | 28–35 | Number of tag values, a `u64` |
-//! | 36–39 | Number of segments, a `u32` |
-//! | 40–43 | Number of position indexes, a `u32` |
+//! | 24–31 | The name of the save, a random `u64` |
+//! | 32–35 | Checksum of the 32 bytes before this field, a `u32` |
+//! | 36–43 | Number of tag values, a `u64` |
+//! | 44–47 | Number of segments, a `u32` |
+//! | 48–51 | Number of position indexes, a `u32` |
+//! | 52–67 | The collection's ID |
 //! | 68 each | For each segment its file offset, its games, the lengths of its five parts and that of its packed blocks, all `u64`, and the checksum of its block table, a `u32` |
 //! | 16 each | For each position index its file offset and its length, both `u64` |
 //!
-//! Earlier states keep at least their first 28 bytes. The segments and indexes that they name may
+//! Earlier states keep at least their first 36 bytes. The segments and indexes that they name may
 //! be gone once a file was written again without its superseded bytes.
 //!
-//! An append writes its segment and the new state behind the newest state and syncs them. Then it
-//! replaces bytes 12 to 27 in one write. They lie in one disk sector, so after a crash the file
-//! has either the old games or also the new ones. Readers ignore what follows the newest state.
+//! A collection that has a save of some name goes on from that save, also in a new file. A copy
+//! that was saved on its own gets other names from then on.
+//!
+//! The ID is 16 random bytes that a collection gets when it is created. Every later state repeats
+//! it, also in a new file, so a collection keeps its ID for life. A backup has the same one.
+//!
+//! Behind each state lie 32 bytes: bytes 12 to 27 of the header as they were before this state was
+//! saved, and then as they are once the header names it. The first files of version 6 lack them.
+//!
+//! An append writes its segment and the new state behind those of the last save and syncs them.
+//! Then it replaces bytes 12 to 27, so after a crash the file has either the old games or also the
+//! new ones. Readers ignore what follows the newest state.
+//!
+//! A crash can also tear the header, so that it has only some of the new bytes. Readers see this if
+//! the last 16 bytes of the file name the state right before the 32 bytes, and each byte of the
+//! header is the old or the new one, but not all are the old ones. The old place has to name a
+//! sound state too, because a save that did not finish can leave an end that looks alike. They take
+//! the last 16 bytes then. If the checksum of that state does not fit, the file is damaged. Every
+//! append first writes and syncs the whole header.
 //!
 //! ## Segments
 //!
@@ -98,6 +121,7 @@ mod names;
 mod novelty;
 mod packing;
 mod pending_write;
+mod pgn_export;
 mod pgn_file;
 mod pgn_history;
 mod placement;
@@ -109,6 +133,7 @@ mod reference;
 mod search_text;
 mod shared_games;
 mod storage;
+mod unused;
 mod upgrade;
 mod writer;
 
@@ -122,9 +147,10 @@ pub use material::{BishopSquares, MaterialQuery, SideMaterial};
 pub use names::{NameColumn, NameKind, NameList, NameQuery, NameRow};
 pub use novelty::Novelty;
 pub use pending_write::PendingWrite;
+pub use pgn_export::{PgnExport, PgnExportReport, export_pgn};
 pub use pgn_file::{
     PgnBatch, PgnGameRow, PgnWriteConflict, add_pgn_game, add_pgn_games, list_pgn_games,
-    read_listed_pgn_games, read_pgn_game, replace_pgn_game,
+    read_listed_pgn_games, read_pgn_game, replace_pgn_game, resolve_file,
 };
 pub use placement::PlacementQuery;
 pub use position_order::PositionQuery;
@@ -135,8 +161,8 @@ pub use pgn_history::{
 };
 
 pub use compose::{
-    AddedGames, GameKey, StoredGame, append_database_game, append_database_game_excluding,
-    compose_collection, copy_games, replace_database_game,
+    AddedGames, GameKey, StoredGame, append_database_game, append_database_game_to,
+    back_up_database, compose_collection, copy_games, replace_database_game,
 };
 pub use preparation::{
     OpeningLine, PlayerRecord, Preparation, PreparedOpening, PreparedSide, PreparedVariation,
@@ -144,13 +170,14 @@ pub use preparation::{
 pub use query::GameOrder;
 pub use query::{
     ComparisonGame, ComparisonMove, DatabaseMove, GameColumn, GameList, GameQuery,
-    PositionComparison, PositionMatches, pgn_eco, pgn_rating, pgn_year,
+    PositionComparison, PositionMatches, pgn_eco, pgn_rating,
 };
 pub use reference::ReferenceCount;
 pub use search_text::{PlayerSearch, SearchText};
 
 pub use upgrade::upgrade_database;
 pub use writer::{DatabaseWriter, publish_new};
+pub use zobrist_core::game::pgn_year;
 
 use std::error::Error;
 use std::fmt;
@@ -168,7 +195,7 @@ use storage::{PartReader, Place, Save, Source, State};
 use zobrist_core::game::Game;
 
 const MAGIC: &[u8; 8] = b"ZOBRIST\0";
-const VERSION: u32 = 4;
+const VERSION: u32 = 6;
 /// The version of the file format that this build reads and writes.
 pub const FORMAT_VERSION: u32 = VERSION;
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -291,13 +318,35 @@ pub struct Database {
     stop: Option<Arc<AtomicBool>>,
 }
 
+/// Tells a database from every other one, whatever file holds it. A database keeps its ID through
+/// all changes, and so do its backups and copies of its file. A new database gets its own, also if
+/// it starts with the games of another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DatabaseId(pub [u8; 16]);
+
+impl DatabaseId {
+    fn random() -> io::Result<Self> {
+        let mut id = Self::default();
+        getrandom::fill(&mut id.0)?;
+        Ok(id)
+    }
+}
+
+/// Names one state of one database file. What was read from an open database is still up to date
+/// while [`Database::newest_state`] gives the same name for its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StateName {
+    file: [u64; 2],
+    place: Place,
+}
+
 impl Database {
     /// Opens a database.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         Self::from_file(File::open(path).map_err(OpenError::Read)?)
     }
 
-    /// Reads the same handle for which the caller obtained a file identity.
+    /// Opens the database in a file that the caller has opened or locked.
     pub fn from_file(file: File) -> Result<Self, OpenError> {
         let source = Arc::new(Source::new(file));
         let mut place = Place::newest(&source, VERSION)?;
@@ -349,6 +398,35 @@ impl Database {
         }
     }
 
+    /// The state that this database shows, even after its file has got a later one.
+    pub fn state(&self) -> io::Result<StateName> {
+        Ok(StateName {
+            file: self.file_identity()?,
+            place: self.place,
+        })
+    }
+
+    /// The newest state of the file at this path. This reads only the header and the end of the file.
+    pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
+        let source = Source::new(File::open(path).map_err(OpenError::Read)?);
+        Ok(StateName {
+            file: compose::file_identity(&source.file)?,
+            place: Place::newest(&source, VERSION)?,
+        })
+    }
+
+    /// Whether this is the `earlier` database, maybe after later saves. It can then hold more games
+    /// and replaced ones, but every game keeps its number. What cannot be read counts as another
+    /// database, and so does a copy that was saved on its own.
+    ///
+    /// This reads only the list of the later saves.
+    #[must_use]
+    pub fn continues(&self, earlier: &Self) -> bool {
+        // No copy of the database has a save of this name, unless it was made after that save.
+        let mut saves = self.past_saves(VERSION).map_while(Result::ok);
+        self.id() == earlier.id() && saves.any(|save| save.name == earlier.state.name)
+    }
+
     /// Reads every block of games and compares its checksum with the stored one.
     pub fn verify(&self) -> Result<(), OpenError> {
         Ok(State::verify(&self.source, &self.state.segments)?)
@@ -373,6 +451,12 @@ impl Database {
         Ok(())
     }
 
+    /// Which database this is.
+    #[must_use]
+    pub fn id(&self) -> DatabaseId {
+        self.state.id
+    }
+
     /// The number of games in the collection.
     #[must_use]
     pub fn game_count(&self) -> u64 {
@@ -382,21 +466,30 @@ impl Database {
     /// When the collection was saved and how many games it had then, from the last time to the
     /// first. The times are milliseconds since 1970.
     pub fn saves(&self) -> impl Iterator<Item = Result<(u64, u64), OpenError>> + '_ {
+        self.past_saves(VERSION).map(|save| {
+            let save = save?;
+            Ok((save.saved, save.games))
+        })
+    }
+
+    /// The saves from the last to the first in a file of this format version.
+    fn past_saves(&self, version: u32) -> impl Iterator<Item = io::Result<Save>> + '_ {
         let mut next = Some(self.place.offset);
         iter::from_fn(move || {
             let offset = next.take()?;
-            let save = Save::read(&self.source, offset);
+            let save = Save::read(version, &self.source, offset);
             // Each state lies behind the one before it, so this ends.
             next = save
                 .as_ref()
                 .ok()
                 .map(|save| save.previous)
                 .filter(|previous| (storage::HEADER..offset).contains(previous));
-            Some(
-                save.map(|save| (save.saved, save.games))
-                    .map_err(OpenError::from),
-            )
+            Some(save)
         })
+    }
+
+    fn all_saves(&self, version: u32) -> io::Result<Vec<Save>> {
+        self.past_saves(version).collect()
     }
 
     /// Reads games in stored order. Each call starts again at the first game.
@@ -475,6 +568,15 @@ fn read_bytes<const N: usize>(source: &mut impl Read) -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// The name of the lock that says that the program of a folder still runs.
+const LOCK: &str = "lock";
+/// The name of the lock before it is locked.
+const NEW_LOCK: &str = "new-lock";
+/// The name of the lock while its folder can hold a file of another program.
+const KEPT_LOCK: &str = "kept-lock";
+/// What follows the name of a folder that is being removed.
+const REMOVED: &str = "-removed";
+
 /// A folder for unfinished files, with the lock that says its program still runs.
 struct StagingDirectory(PathBuf, Once, Mutex<Option<File>>);
 
@@ -505,46 +607,135 @@ impl StagingDirectory {
         }
     }
 
+    /// Where the unfinished file for this target lies in the folder. It already has the name of its
+    /// target: for a moment after the file takes its place, macOS still resolves the path of the
+    /// target to the name that the file had here. Another save would then write to that name.
+    fn file(&self, target: &Path) -> io::Result<PathBuf> {
+        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let is_lock = |lock: &str| name.eq_ignore_ascii_case(lock);
+        let taken = [LOCK, NEW_LOCK, KEPT_LOCK].into_iter().any(is_lock);
+        Ok(self.0.join(if taken { "file".as_ref() } else { name }))
+    }
+
     /// Tells other programs that this folder is in use until it is removed. Without support for
     /// locks it stays unmarked, and nobody else removes it.
     fn claim(&self) {
-        let unlocked = self.0.join("new-lock");
+        let unlocked = self.0.join(NEW_LOCK);
         // Nobody may see the lock file before it is locked.
         if let Ok(lock) = File::create_new(&unlocked)
             && lock.try_lock().is_ok()
-            && fs::rename(unlocked, self.0.join("lock")).is_ok()
+            && fs::rename(unlocked, self.0.join(LOCK)).is_ok()
         {
             *self.2.lock().unwrap_or_else(PoisonError::into_inner) = Some(lock);
         }
     }
 
-    /// Removes the folders beside the target whose programs were killed before they finished.
+    /// Removes the folders beside the target whose programs were killed before they finished. Only
+    /// what another program saved stays.
     fn sweep(target: &Path) {
         let entries = target.parent().and_then(|parent| fs::read_dir(parent).ok());
         for entry in entries.into_iter().flatten().flatten() {
             let name = entry.file_name();
-            let numbers = name
-                .to_str()
-                .and_then(|name| name.strip_prefix(".zobrist-")?.split_once('-'));
+            let name = name.to_str().unwrap_or_default();
+            let half_removed = name.strip_suffix(REMOVED);
+            let numbers = half_removed
+                .unwrap_or(name)
+                .strip_prefix(".zobrist-")
+                .and_then(|name| name.split_once('-'));
+            let path = entry.path();
+            let is_left = |lock: &str| {
+                // Network folders lock only files that are open for writing.
+                let lock = File::options().write(true).open(path.join(lock));
+                lock.is_ok_and(|lock| lock.try_lock().is_ok())
+            };
             if let Some((process, number)) = numbers
                 && process.parse::<u32>().is_ok()
                 && number.parse::<u64>().is_ok()
-                // Network folders lock only files that are open for writing.
-                && let Ok(lock) = File::options().write(true).open(entry.path().join("lock"))
-                && lock.try_lock().is_ok()
             {
-                drop(lock);
-                fs::remove_dir_all(entry.path()).ok();
+                if half_removed.is_some() {
+                    fs::remove_dir_all(&path).ok();
+                } else if is_left(LOCK) || is_left(KEPT_LOCK) && Self::holds_only_its_own(&path) {
+                    Self::delete(&path);
+                }
             }
         }
+    }
+
+    /// Lets other programs remove the folder from now on only if it holds no other file than these
+    /// once this program has stopped. They look for the lock by its name. Without support for locks
+    /// there is none, and they leave the folder alone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn keep_others(&self, own: [&fs::Metadata; 2]) -> io::Result<()> {
+        use std::io::Write as _;
+        let lock = self.2.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut lock) = lock.as_ref() {
+            lock.write_all(own.map(Self::version).concat().as_bytes())?;
+            fs::rename(self.0.join(LOCK), self.0.join(KEPT_LOCK))?;
+        }
+        Ok(())
+    }
+
+    /// Lets other programs remove the folder once this one has stopped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn keep_nothing(&self) {
+        fs::rename(self.0.join(KEPT_LOCK), self.0.join(LOCK)).ok();
+    }
+
+    /// Leaves the folder in its place for good.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn keep(&self) {
+        self.1.call_once(|| {
+            if let Some(lock) = &*self.2.lock().unwrap_or_else(PoisonError::into_inner) {
+                lock.set_len(0).ok();
+            }
+        });
+    }
+
+    /// A line that tells a version of a file from all others in its folder, also after a rename.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn version(file: &fs::Metadata) -> String {
+        use std::os::unix::fs::MetadataExt as _;
+        let [number, length] = [file.ino(), file.len()];
+        format!("{number} {length} {} {}\n", file.mtime(), file.mtime_nsec())
+    }
+
+    /// Whether the folder holds only files that its program named with [`Self::keep_others`].
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn holds_only_its_own(path: &Path) -> bool {
+        let Ok(own) = fs::read_to_string(path.join(KEPT_LOCK)) else {
+            return false;
+        };
+        let is_own = |entry: io::Result<fs::DirEntry>| {
+            let entry = entry?;
+            let version = Self::version(&entry.metadata()?);
+            let named = own.split_inclusive('\n').any(|line| line == version);
+            io::Result::Ok(named || entry.file_name() == KEPT_LOCK)
+        };
+        fs::read_dir(path)
+            .is_ok_and(|mut entries| entries.all(|entry| is_own(entry).unwrap_or(false)))
+    }
+
+    /// Only the exchange of two files needs such folders.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn holds_only_its_own(_path: &Path) -> bool {
+        false
     }
 
     fn remove(&self) {
         self.1.call_once(|| {
             // Windows removes no folder with an open file in it.
             drop(self.2.lock().unwrap_or_else(PoisonError::into_inner).take());
-            fs::remove_dir_all(&self.0).ok();
+            Self::delete(&self.0);
         });
+    }
+
+    fn delete(path: &Path) {
+        // If this is interrupted, the lock can be gone before the games. The name then says that
+        // the rest may go. Neither step follows a link that somebody put in place of the folder.
+        let mut removed = path.as_os_str().to_owned();
+        removed.push(REMOVED);
+        let renamed = fs::rename(path, &removed).is_ok();
+        fs::remove_dir_all(if renamed { Path::new(&removed) } else { path }).ok();
     }
 }
 
@@ -554,14 +745,37 @@ impl Drop for StagingDirectory {
     }
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // Opening a directory requires FILE_FLAG_BACKUP_SEMANTICS.
-        options.write(true).custom_flags(0x0200_0000);
+/// The open folder that holds a file.
+struct Folder(File);
+
+impl Folder {
+    fn of(file: &Path) -> io::Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Opening a directory requires FILE_FLAG_BACKUP_SEMANTICS.
+            options.write(true).custom_flags(0x0200_0000);
+        }
+        let path = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        options.open(path).map(Self)
     }
-    options.open(path)
+
+    /// Waits until the names of the files in this folder are on the disk. Until then a power cut
+    /// can undo that a file got its name.
+    fn sync(&self) -> io::Result<()> {
+        match self.0.sync_all() {
+            // Some network folders do not know this request, so there is nothing to wait for.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            synced => synced,
+        }
+    }
 }

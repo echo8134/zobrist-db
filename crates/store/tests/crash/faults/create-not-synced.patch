@@ -1,0 +1,14 @@
+A new database gets its name before its bytes are synced.
+Noticed by: create_small import_index
+
+diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
+--- a/crates/store/src/writer.rs
++++ b/crates/store/src/writer.rs
+@@ -720,7 +720,6 @@ impl DatabaseWriter {
+         let growth = self.growth.take().ok_or_else(failed_push)?;
+         let written = growth.finish(&self.target, task)?;
+         written.publish()?;
+-        written.source.file.sync_all()?;
+         self.staging.file(&self.target)
+     }
+ }

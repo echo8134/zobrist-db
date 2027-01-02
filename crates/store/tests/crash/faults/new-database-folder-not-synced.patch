@@ -1,0 +1,15 @@
+Downloaded games in a new database are reported before its name is synced.
+Noticed by: batch_new
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -754,7 +754,7 @@ impl PgnBatch {
+                 remember(&mut Database::open(&prepared).map_err(io::Error::other)?)?;
+                 publish_new(&prepared, &path)?;
+                 drop(writer);
+-                folder.sync()?;
++                drop(folder);
+                 Ok(report)
+             }
+         }

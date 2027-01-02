@@ -316,9 +316,9 @@ fn add_batch(folder: &Path, answers: &mut DefaultHasher) -> Result<()> {
     for number in (0..KNOWN_IN_BATCH).chain(NEW_GAMES..NEW_GAMES + BATCH) {
         batch.push_game(&game(number)?)?;
     }
-    let identity = collection(folder)?.file_identity()?;
+    let id = collection(folder)?.id();
     let path = folder.join("collection.zobrist");
-    let report = batch.add_new_to_database(&path, Some(identity), GAME_URL, |_| Ok(()))?;
+    let report = batch.add_new_to_database(&path, Some(id), GAME_URL, |_| Ok(()))?;
     if (report.added, report.skipped) != (BATCH, KNOWN_IN_BATCH) {
         return Err("The batch was not added as expected".into());
     }

@@ -1,9 +1,18 @@
 //! Writes a collection of an earlier format version again in the current format.
 //!
+//! # File format, version 5
+//!
+//! Saves had no name yet, so the checksum of 24 bytes follows byte 23 of a state, and all later
+//! fields start eight bytes earlier. Everything else is as in the current format.
+//!
+//! # File format, version 4
+//!
+//! Collections had no ID yet either, so the entries of the segments follow byte 43 of a state.
+//! Everything else is as in version 5.
+//!
 //! # File format, versions 2 and 3
 //!
-//! Zobrist wrote version 2 from version 0.4.0 on. These files differ from the current format in
-//! three ways.
+//! Zobrist wrote version 2 from version 0.4.0 on. These files differ from version 4 in three ways.
 //!
 //! - A segment is not packed. Its five parts are followed by one `u32` checksum for every 16 KiB of
 //!   them, and its entry in a state lacks the number of packed bytes.
@@ -44,8 +53,9 @@ use zobrist_core::rules::{ChessMove, ChessPosition};
 use crate::codec::{
     self, ANNOTATED, CHESS_960, Encoder, Header, RESULT, START, damaged, read_number, write_number,
 };
-use crate::compose::Replacement;
+use crate::compose::{Replacement, open_to_replace};
 use crate::storage::{ANNOTATIONS, GAMES, MOVES, NAMES, PARTS, Place, Source, State, VALUES};
+use crate::unused::Unused;
 use crate::writer::Growth;
 use crate::{Database, MAGIC, OpenError, PendingWrite, VERSION, read_bytes};
 
@@ -59,17 +69,28 @@ const GAME_WIDTH: u64 = 18;
 /// changes nothing if the file already has the current version.
 pub fn upgrade_database(path: &Path, task: &PendingWrite) -> io::Result<()> {
     let path = std::path::absolute(path)?;
-    let (replacement, file) = Replacement::of(&path, task)?;
+    let (replacement, file) = Replacement::of(&path, open_to_replace(&path)?, task)?;
     let source = Source::new(replacement.source.try_clone()?);
+    let mut unused = Unused::default();
     let (growth, count) = match version(&source).map_err(io::Error::other)? {
         VERSION => return Ok(()),
         version @ 2.. => {
             let earlier = without_index(version, source).map_err(io::Error::other)?;
-            (copy_segments(&earlier, file, task)?, earlier.game_count())
+            let saves = earlier.all_saves(version)?;
+            // What was replaced before the upgrade is gone after it.
+            unused = Unused::of(&earlier, None)?;
+            let growth = if version >= 4 {
+                Growth::rewrite(&earlier, &saves, None, &unused, file, task)?
+            } else {
+                let growth = Growth::with_saves(earlier.id(), &saves, file)?;
+                copy_segments(&earlier, growth, &unused, task)?
+            };
+            (growth, earlier.game_count())
         }
         _ => copy_parts(parts(&source).map_err(io::Error::other)?, file)?,
     };
     let written = growth.finish(&path, task)?;
+    unused.verify(&written)?;
     written.replay(task)?;
     if written.game_count() != count {
         return Err(damaged());
@@ -78,7 +99,7 @@ pub fn upgrade_database(path: &Path, task: &PendingWrite) -> io::Result<()> {
     synced.map_or(Ok(()), Err)
 }
 
-/// Opens a collection of version 2 or 3 as if it had no index.
+/// Opens a collection of version 2 to 5 as if it had no index.
 fn without_index(version: u32, source: Source) -> Result<Database, OpenError> {
     let place = Place::newest(&source, version)?;
     let mut state = State::of_version(version, &source, place)?;
@@ -94,8 +115,12 @@ fn without_index(version: u32, source: Source) -> Result<Database, OpenError> {
 }
 
 /// Copies the games of version 2 or 3.
-fn copy_segments(earlier: &Database, file: File, task: &PendingWrite) -> io::Result<Growth> {
-    let mut growth = Growth::with_saves_of(earlier, file)?;
+fn copy_segments(
+    earlier: &Database,
+    mut growth: Growth,
+    unused: &Unused,
+    task: &PendingWrite,
+) -> io::Result<Growth> {
     let mut games = earlier.reader(GAMES, 0)?;
     let mut moves = earlier.reader(MOVES, 0)?;
     let mut annotations = earlier.reader(ANNOTATIONS, 0)?;
@@ -117,9 +142,11 @@ fn copy_segments(earlier: &Database, file: File, task: &PendingWrite) -> io::Res
             growth.write_full_segment()?;
         }
         for part in [NAMES, VALUES] {
-            let mut texts = earlier.reader(part, stored.before[part])?;
-            let length = stored.segment.lengths[part];
-            copy_bytes(&mut texts, &mut growth.parts[part], length)?;
+            let start = stored.before[part];
+            let mut texts = earlier.reader(part, start)?;
+            let mut texts = texts.read_vec(stored.segment.lengths[part])?;
+            unused.clear(part, start, &mut texts);
+            growth.parts[part].append(&mut texts);
         }
         growth.write_full_segment()?;
     }

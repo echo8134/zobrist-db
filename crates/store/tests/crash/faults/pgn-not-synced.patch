@@ -1,0 +1,14 @@
+A PGN file is replaced before the bytes of the new one are synced.
+Noticed by: pgn_add_small pgn_replace_small
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -401,7 +401,6 @@ impl SaveTarget {
+         if nothing_to_keep {
+             return publish_without_history(staged);
+         }
+-        staged.file.sync_all()?;
+         let captured = match &folder {
+             Ok(folder) => old
+                 .and_then(|mut file| folder.capture(&mut file, time, &staged.write))

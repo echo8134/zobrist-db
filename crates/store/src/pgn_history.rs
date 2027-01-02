@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use crc32fast::Hasher;
 
-use crate::pgn_file::{Staged, content_version, list_changed, open, stage_without_game};
+use crate::pgn_file::{
+    Staged, content_version, list_changed, open, resolve_file, stage_without_game,
+};
 use crate::{PendingWrite, PgnWriteConflict, StagingDirectory, read_bytes};
 
 const MAGIC: &[u8; 8] = b"ZPGNHST\x01";
@@ -129,6 +131,10 @@ impl StateFolder {
         let owner = destination.as_os_str().as_encoded_bytes();
         let key = format!("{:08x}", crc32fast::hash(owner));
         let deadline = Instant::now() + Duration::from_secs(5);
+        #[cfg(unix)]
+        let sync = |folder: &Path| File::open(folder)?.sync_all();
+        #[cfg(not(unix))]
+        let sync = |_: &Path| io::Result::Ok(());
         for collision in 0_u64.. {
             let name = if collision == 0 {
                 key.clone()
@@ -150,12 +156,15 @@ impl StateFolder {
                 identity.write_all(owner).map_err(failed)?;
                 identity.sync_all().map_err(failed)?;
                 drop(identity);
+                sync(&staging.0).map_err(failed)?;
                 // Racing creators publish a whole folder, including the immutable owner.
                 if let Err(error) = fs::rename(&staging.0, &path)
                     && !path.is_dir()
                 {
                     return Err(failed(error));
                 }
+                // Each change syncs what is in this folder, but not the names that lead to it.
+                sync(&parent).and_then(|()| sync(root)).map_err(failed)?;
             }
             let owner_path = path.join("owner");
             let unreadable_owner = |reason| HistoryFailure {
@@ -278,16 +287,20 @@ struct Capture {
 }
 
 impl Capture {
-    fn finish(self, publication: io::Result<()>) -> io::Result<()> {
-        if let Err(error) = publication {
-            fs::remove_file(self.path)?;
-            return Err(error);
-        }
+    /// Passes on why the published PGN may not survive a power cut, if that is so.
+    fn finish(self, publication: io::Result<Option<io::Error>>) -> io::Result<Option<io::Error>> {
+        let unsynced = match publication {
+            Err(error) => {
+                fs::remove_file(self.path)?;
+                return Err(error);
+            }
+            Ok(unsynced) => unsynced,
+        };
         // A failed prune can be retried on the next write. The PGN has been published.
         for path in self.obsolete {
             fs::remove_file(path).ok();
         }
-        Ok(())
+        Ok(unsynced)
     }
 }
 
@@ -369,25 +382,24 @@ impl SaveTarget {
     }
 
     pub(super) fn publish(self, staged: Staged) -> io::Result<Option<String>> {
+        let risk =
+            |error| format!("A power cut in the next seconds could still undo this save. {error}");
+        let unsynced = |error| format!("Game saved. {}", risk(error));
         let publish_without_history = |staged: Staged| {
             staged.file.sync_all()?;
-            staged.publish()?;
-            Ok(None)
+            Ok(staged.publish()?.map(unsynced))
         };
         let Some((time, folder)) = self.history else {
             return publish_without_history(staged);
         };
         let old = File::open(&self.path);
-        if old
-            .as_ref()
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-        {
+        let nothing_to_keep = match &old {
+            // The disk may not have the same bytes or their name yet, so they are saved again.
+            Ok(file) => equal_bytes(file, &staged.file).unwrap_or(false),
+            Err(error) => error.kind() == ErrorKind::NotFound,
+        };
+        if nothing_to_keep {
             return publish_without_history(staged);
-        }
-        if let Ok(file) = &old
-            && equal_bytes(file, &staged.file).unwrap_or(false)
-        {
-            return Ok(None);
         }
         staged.file.sync_all()?;
         let captured = match &folder {
@@ -403,14 +415,11 @@ impl SaveTarget {
             Err(failure) => Err(failure.warning()),
         };
         match captured {
-            Ok(capture) => {
-                capture.finish(staged.publish())?;
-                Ok(None)
-            }
-            Err(warning) => {
-                staged.publish()?;
-                Ok(Some(warning))
-            }
+            Ok(capture) => Ok(capture.finish(staged.publish())?.map(unsynced)),
+            Err(warning) => Ok(Some(match staged.publish()?.map(risk) {
+                Some(risk) => format!("{warning} {risk}"),
+                None => warning,
+            })),
         }
     }
 }
@@ -440,7 +449,7 @@ fn equal_bytes(mut left: &File, mut right: &File) -> io::Result<bool> {
 
 /// Lists a PGN's earlier states, newest first. Opening the list never creates a history.
 pub fn pgn_states(target: &Path, root: &Path) -> io::Result<Vec<PgnState>> {
-    let target = target.canonicalize()?;
+    let target = resolve_file(target)?;
     let Some(folder) =
         StateFolder::open(root, &target, false).map_err(HistoryFailure::listing_error)?
     else {
@@ -491,7 +500,7 @@ fn stamp(path: &Path, file: &mut File) -> io::Result<String> {
 
 /// Verifies the chosen state and returns an opaque stamp of the PGN shown for confirmation.
 pub fn prepare_pgn_restore(target: &Path, root: &Path, number: u64) -> io::Result<String> {
-    let target = target.canonicalize()?;
+    let target = resolve_file(target)?;
     let folder = StateFolder::open(root, &target, false)
         .map_err(HistoryFailure::listing_error)?
         .ok_or_else(|| list_error(&root.join("pgn-history")))?;
@@ -531,7 +540,7 @@ impl ProtectedChange {
 
     fn apply(self, path: &Path, history: PgnHistory<'_>, expected: &str) -> io::Result<PathBuf> {
         let deleting = matches!(self, Self::Delete(_));
-        let target = path.canonicalize().map_err(|error| {
+        let target = resolve_file(path).map_err(|error| {
             if deleting && error.kind() == ErrorKind::NotFound {
                 self.changed()
             } else {
@@ -552,41 +561,46 @@ impl ProtectedChange {
             return Err(self.changed());
         }
         let staged = Staged::beside(&target, Some(&current))?;
+        let mut keeps_current = true;
         if let Self::Restore(number) = self {
             read_state(&folder.state(number), &staged.file)?;
-            if equal_bytes(&current, &staged.file)? {
-                return Ok(target);
-            }
+            // The disk may not have the same bytes or their name yet, so they are saved again.
+            keeps_current = !equal_bytes(&current, &staged.file)?;
         }
-        let capture = folder
-            .capture(&mut current, history.captured_at, &staged.write)
-            .map_err(|reason| {
+        let capture = keeps_current.then(|| {
+            let captured = folder.capture(&mut current, history.captured_at, &staged.write);
+            captured.map_err(|reason| {
                 HistoryFailure {
                     path: folder.path.clone(),
                     reason,
                 }
                 .change_error(self)
-            })?;
+            })
+        });
+        let capture = capture.transpose()?;
         let publication = (|| {
-            if let Self::Delete(number) = self {
+            if let (Self::Delete(number), Some(capture)) = (self, &capture) {
                 // Read from the captured file so the list, range and surviving bytes describe one snapshot.
                 let mut snapshot = open_state(&capture.path)?;
                 read_header(&mut snapshot)?;
                 stage_without_game(path, &target, number, expected, snapshot, &staged.file)?;
             }
             staged.file.sync_all()?;
-            staged.publish_if(|| {
-                let version = path
-                    .canonicalize()
-                    .and_then(|resolved| self.version(&resolved, &mut File::open(&resolved)?));
-                if version.is_ok_and(|version| version == expected) {
-                    Ok(())
-                } else {
-                    Err(self.changed())
-                }
-            })
+            let check = |target: &Path, file: Option<&mut File>| {
+                let same = resolve_file(path).is_ok_and(|resolved| resolved == target);
+                let version = file.and_then(|file| self.version(target, file).ok());
+                Ok(same && version.as_deref() == Some(expected))
+            };
+            staged.publish_if(check, || self.changed())
         })();
-        capture.finish(publication)?;
+        let unsynced = match capture {
+            Some(capture) => capture.finish(publication),
+            None => publication,
+        };
+        if let Some(error) = unsynced? {
+            let problem = "The file has changed, but a power cut could still undo it.";
+            return Err(io::Error::new(error.kind(), format!("{problem} {error}")));
+        }
         Ok(target)
     }
 }

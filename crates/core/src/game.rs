@@ -32,6 +32,30 @@ impl Tag {
     }
 }
 
+/// The four-digit year of a PGN date, even if its month or day is unknown. Some organisers write
+/// dashes instead of dots.
+#[must_use]
+pub fn pgn_year(date: &str) -> Option<u16> {
+    date.split(['.', '-'])
+        .next()
+        .filter(|year| year.len() == 4 && year.bytes().all(|digit| digit.is_ascii_digit()))
+        .and_then(|year| year.parse().ok())
+}
+
+/// The date of a game with these tags: `Date`, or `UTCDate` if only that one names a year.
+/// Lichess wrote only `UTCDate` for years.
+#[must_use]
+pub fn played_on(tags: &[Tag]) -> Option<&str> {
+    let value = |name| {
+        let tag = tags.iter().find(|tag| tag.name == name);
+        tag.map(|tag| tag.value.as_str())
+    };
+    let dated = |name| value(name).filter(|date| pgn_year(date).is_some());
+    dated("Date")
+        .or_else(|| dated("UTCDate"))
+        .or_else(|| value("Date"))
+}
+
 /// A numeric annotation glyph as stored in PGN, such as `$1` for a good move.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AnnotationSymbol(pub u8);
@@ -258,12 +282,13 @@ impl Game {
     /// empty for a game without such tags and can stand in a PGN comment.
     #[must_use]
     pub fn citation(&self) -> String {
-        let known = |name| {
+        let clean = |value: &str| {
             // These characters would end the comment or start a command in it.
-            let value = self.tag(name)?.replace(['{', '}', '[', ']'], " ");
+            let value = value.replace(['{', '}', '[', ']'], " ");
             let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
             (!matches!(value.as_str(), "" | "?" | "-")).then_some(value)
         };
+        let known = |name| self.tag(name).and_then(clean);
         let players = match (known("White"), known("Black")) {
             (None, None) => None,
             (white, black) => {
@@ -278,9 +303,10 @@ impl Game {
             .filter_map(known)
             .find(|address| address.starts_with("https://") && !address.contains(' '));
         // Without a round and an address, only the day tells the games of a match apart.
-        let day = known("Date").filter(|date| {
+        let date = played_on(&self.tags).and_then(clean);
+        let day = date.clone().filter(|date| {
             let is_day = |(index, byte): (usize, u8)| match index {
-                4 | 7 => byte == b'.',
+                4 | 7 => matches!(byte, b'.' | b'-'),
                 _ => byte.is_ascii_digit(),
             };
             round.is_none()
@@ -288,10 +314,10 @@ impl Game {
                 && date.len() == 10
                 && date.bytes().enumerate().all(is_day)
         });
-        let year = known("Date")
+        let year = date
             .filter(|_| day.is_none())
-            .and_then(|date| date.split('.').next().map(str::to_owned))
-            .filter(|year| year.len() == 4 && year.bytes().all(|byte| byte.is_ascii_digit()));
+            .and_then(|date| pgn_year(&date))
+            .map(|year| format!("{year:04}"));
         let tournament = match (event, year) {
             (Some(event), Some(year)) if !event.contains(&year) => Some(format!("{event} {year}")),
             (event, year) => event.or(year),

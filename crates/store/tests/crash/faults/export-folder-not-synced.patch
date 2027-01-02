@@ -1,0 +1,15 @@
+An exported PGN is reported before its name is synced.
+Noticed by: export_small
+
+diff --git a/crates/store/src/pgn_export.rs b/crates/store/src/pgn_export.rs
+--- a/crates/store/src/pgn_export.rs
++++ b/crates/store/src/pgn_export.rs
+@@ -105,7 +105,7 @@ pub fn export_pgn(
+     output.into_inner()?.sync_all()?;
+     task.begin_publication()?;
+     publish_new(&directory.file(&target)?, &target)?;
+-    let synced = Folder::of(&target).and_then(|folder| folder.sync());
++    let synced = Folder::of(&target);
+     synced.map_err(|error| {
+         let problem = "The PGN file is complete, but a power cut could still undo it.";
+         io::Error::new(error.kind(), format!("{problem} {error}"))
