@@ -4,7 +4,7 @@ Noticed by: interrupted_linked
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -209,11 +209,6 @@ impl Addition {
+@@ -212,11 +212,6 @@ impl Addition {
          exchange: impl Fn(&Database) -> io::Result<Option<Exchange>>,
      ) -> io::Result<Self> {
          // The file is written in its own folder, so a link to it stays one.
@@ -14,5 +14,5 @@ diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 -            .transpose()?;
 -        let path = linked.as_deref().unwrap_or(path);
          let mut alone = open_alone(path)?;
-         if let Some(target) = &alone
-             // Another append can have replaced the file before this one could lock it.
+         let (source, earlier, mut exchange, unused) = loop {
+             let (source, can_grow) = match alone.take() {
