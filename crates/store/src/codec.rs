@@ -1354,10 +1354,9 @@ mod tests {
         )
         .unwrap();
         let pgn = format!("{{{text}}} *");
-        assert_eq!(
-            Some(builder.finish(Outcome::Unknown)),
-            read_single_game(pgn.as_bytes())
-        );
+        let parsed = read_single_game(pgn.as_bytes()).unwrap();
+        assert!(parsed.left_out.is_empty());
+        assert_eq!(builder.finish(Outcome::Unknown), parsed.game);
     }
 
     #[test]
