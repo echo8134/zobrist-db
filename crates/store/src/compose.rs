@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, Seek as _};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,12 +12,13 @@ use zobrist_core::game::Game;
 use zobrist_core::pgn::Entry;
 
 use crate::codec::{self, Decoder, Dictionary, Location};
+use crate::query::PAGE_SIZE;
 use crate::storage::{BLOCK, NEWEST, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
 use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
-    Condition, Database, DatabaseId, DatabaseWriter, Folder, Locked, Name, OpenError, PendingWrite,
-    PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
+    Condition, Database, DatabaseId, DatabaseWriter, Folder, GameQuery, Locked, Name, OpenError,
+    PendingWrite, PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
 };
 
 impl Database {
@@ -468,14 +469,9 @@ fn verify_growth(
     let dictionary = Dictionary::of_added(written, earlier.state.values, lengths[VALUES])?;
     let decoder =
         |number, location| Decoder::with_dictionary(written, &dictionary, number, location);
-    // Growth::finish opened this state with Database::at, just as open will once the header
-    // names it. A reader must also find each game without the writer's offsets or dictionary.
-    let mut reader = written.clone();
+    let mut rows = Vec::new();
     let mut check = |index, game: &Game| -> io::Result<()> {
-        let number = NonZeroU64::MIN.saturating_add(index);
-        if reader.game(number).map_err(OpenError::into_io)?.as_ref() != Some(game) {
-            return Err(codec::damaged());
-        }
+        verify_saved(written, index, game, &mut rows)?;
         if !expected(game) {
             return Err(unexpected("The new game did not read back unchanged."));
         }
@@ -502,6 +498,41 @@ fn verify_growth(
         return Err(unexpected("The new game did not read back unchanged."));
     }
     unused.verify(written)
+}
+
+/// `Growth::finish` opened this state with `Database::at`, just as `open` will once the header
+/// names it. Look up the game and its row without the writer's offsets or dictionary.
+fn verify_saved(
+    written: &Database,
+    index: u64,
+    game: &Game,
+    rows: &mut Vec<PgnGameRow>,
+) -> io::Result<()> {
+    let number = NonZeroU64::MIN.saturating_add(index);
+    let reader = || Database {
+        indexes: Arc::default(),
+        ..written.clone()
+    };
+    if reader().game(number).map_err(OpenError::into_io)?.as_ref() != Some(game) {
+        return Err(codec::damaged());
+    }
+    // Games in a batch share a page. Its rows can depend on other games on the same page.
+    let index = usize::try_from(index).map_err(|_| codec::damaged())?;
+    let offset = index % PAGE_SIZE;
+    if rows
+        .get(offset)
+        .is_none_or(|row| row.number != number.get())
+    {
+        let page = NonZeroUsize::new(index / PAGE_SIZE + 1);
+        *rows = reader()
+            .query(&GameQuery::default(), page)
+            .map_err(OpenError::into_io)?
+            .rows;
+    }
+    if rows.get(offset) != Some(&PgnGameRow::new(number.get(), game)) {
+        return Err(codec::damaged());
+    }
+    Ok(())
 }
 
 /// Whether the copy of a segment holds the same blocks. Those with an unused text have to hold zeros
