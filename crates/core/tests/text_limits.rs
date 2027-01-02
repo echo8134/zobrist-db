@@ -48,11 +48,18 @@ fn written(game: &Game) -> Option<String> {
     Some(String::from_utf8(pgn).unwrap())
 }
 
+#[track_caller]
+fn read_written(pgn: &str) -> Game {
+    let read = read_single_game(pgn.as_bytes()).unwrap();
+    assert!(read.left_out.is_empty());
+    read.game
+}
+
 /// The game can be written, and is the same when it is read again.
 #[track_caller]
 fn assert_kept(game: &Game) {
     let pgn = written(game).unwrap();
-    let again = read_single_game(pgn.as_bytes()).unwrap();
+    let again = read_written(&pgn);
     assert!(again == *game, "another game of {} bytes", pgn.len());
 }
 
@@ -127,7 +134,7 @@ fn a_comment_holds_two_mebibytes_of_any_letters_and_no_byte_more() {
             let pgn = written(&with_comment);
             assert_eq!(pgn.is_some(), fits, "{letter} {length}");
             if let Some(pgn) = pgn {
-                let again = read_single_game(pgn.as_bytes()).unwrap();
+                let again = read_written(&pgn);
                 assert!(again == with_comment, "{letter} {length}");
             }
             let source = format!("1. e4 {{{text}}} e5 *\n\n1. d4 *");
@@ -156,7 +163,7 @@ fn a_mark_takes_no_room_from_a_comment() {
                     GameEditor::set_comment_before_at,
                 ];
                 for (number, edit) in edits.into_iter().enumerate() {
-                    let mut editor = GameEditor::new(read_single_game(b"1. e4 e5 *").unwrap());
+                    let mut editor = GameEditor::new(read_single_game(b"1. e4 e5 *").unwrap().game);
                     editor.go_to(first.clone()).unwrap();
                     let answer = edit(&mut editor, &second, &text);
                     assert_eq!(answer.is_ok(), fits, "{number} {start}{letter}");
@@ -181,7 +188,7 @@ fn a_comment_that_needs_a_mark_later_can_still_be_written() {
         let edits: [fn(&mut GameEditor, &Place) -> _; 2] =
             [GameEditor::delete_variation_at, GameEditor::promote_at];
         for edit in edits {
-            let mut editor = GameEditor::new(read_single_game(source.as_bytes()).unwrap());
+            let mut editor = GameEditor::new(read_single_game(source.as_bytes()).unwrap().game);
             edit(&mut editor, &Place(vec![1])).unwrap();
             assert_eq!(editor.game().counts().comments, 1);
             assert!(written(editor.game()).is_some_and(|pgn| pgn.contains(&text)));
@@ -384,7 +391,7 @@ fn a_byte_order_mark_begins_the_next_file_wherever_the_first_one_ends() {
 }
 
 #[test]
-fn what_is_written_is_read_again_unchanged() {
+fn only_tag_line_breaks_change_when_written() {
     let spaces = [
         " ", "\t", "\n", "\r", "\u{a0}", "\u{85}", "\u{2003}", "\u{3000}",
     ];
@@ -405,15 +412,16 @@ fn what_is_written_is_read_again_unchanged() {
                 let blank = |letter: Option<char>| letter.is_some_and(char::is_whitespace);
                 let trimmed = blank(text.chars().next()) || blank(text.chars().last());
                 for (tag, comment, is_refused) in [
-                    (text.as_str(), "", has_mark || text.contains('\n')),
+                    (text.as_str(), "", has_mark),
                     ("", text.as_str(), has_mark || trimmed),
                 ] {
-                    let game = game(tag, comment);
-                    let pgn = written(&game);
+                    let original = game(tag, comment);
+                    let pgn = written(&original);
                     assert_eq!(pgn.is_none(), is_refused, "{tag:?} {comment:?}");
                     if let Some(pgn) = pgn {
-                        let again = read_single_game(pgn.as_bytes());
-                        assert_eq!(again.as_ref(), Some(&game), "{tag:?} {comment:?}");
+                        let again = read_written(&pgn);
+                        let expected = game(&tag.replace("\r\n", " ").replace('\n', " "), comment);
+                        assert_eq!(again, expected, "{tag:?} {comment:?}");
                     }
                     refused.insert((tag.is_empty(), is_refused));
                 }
@@ -430,8 +438,8 @@ fn what_is_written_is_read_again_unchanged() {
                 };
                 assert_eq!(comments(editor.game()), expected, "{text:?}");
                 let pgn = written(editor.game()).unwrap();
-                let again = read_single_game(pgn.as_bytes());
-                assert_eq!(again.as_ref(), Some(editor.game()), "{text:?}");
+                let again = read_written(&pgn);
+                assert_eq!(&again, editor.game(), "{text:?}");
             }
         }
     }

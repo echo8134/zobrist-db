@@ -109,8 +109,8 @@ checks that the runner rejects invalid inputs. Linux system call traces
 cannot establish how a particular drive behaves in a power cut.
 
 Add `--full` to read all 157,255 valid games in the three files, check the
-17 invalid Chess960 starts and exercise the 50,000-ply and 256 MiB parser
-limits. The weekly run uses this option.
+17 invalid Chess960 starts and exercise the 256 MiB parser limit with
+moves and tags. The weekly run uses this option.
 
 ## Prove the checker catches faults
 

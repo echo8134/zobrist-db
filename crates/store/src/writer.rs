@@ -423,7 +423,7 @@ impl Growth {
         file: File,
         task: &PendingWrite,
     ) -> io::Result<Database> {
-        let saves = earlier.all_saves(VERSION)?;
+        let saves = earlier.kept_saves(VERSION)?;
         let mut growth = Self::with_saves(earlier.id(), &saves[1..], file)?;
         for place in 0..earlier.state.segments.len() {
             growth.copy_packed(earlier, place, unused, task)?;
