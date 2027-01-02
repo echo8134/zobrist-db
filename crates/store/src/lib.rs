@@ -343,7 +343,7 @@ pub struct StateName {
 impl Database {
     /// Opens a database.
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        Self::from_file(File::open(path).map_err(OpenError::Read)?)
+        Self::from_file(look_twice(|| File::open(path)).map_err(OpenError::Read)?)
     }
 
     /// Opens the database in a file that the caller has opened or locked.
@@ -408,7 +408,7 @@ impl Database {
 
     /// The newest state of the file at this path. This reads only the header and the end of the file.
     pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
-        let source = Source::new(File::open(path).map_err(OpenError::Read)?);
+        let source = Source::new(look_twice(|| File::open(path)).map_err(OpenError::Read)?);
         Ok(StateName {
             file: compose::file_identity(&source.file)?,
             place: Place::newest(&source, VERSION)?,
@@ -560,6 +560,17 @@ fn remaining_games(
         finished = !matches!(next, Ok(Some(_)));
         next.map_err(OpenError::from).transpose()
     })
+}
+
+/// Looks for a file of the player, and once more if it is not there. While a save exchanges two
+/// files, macOS can miss both names for an instant.
+fn look_twice<T>(look: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    match look() {
+        Err(error) if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::NotFound => {
+            look()
+        }
+        found => found,
+    }
 }
 
 fn read_bytes<const N: usize>(source: &mut impl Read) -> io::Result<[u8; N]> {

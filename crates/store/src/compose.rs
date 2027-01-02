@@ -17,7 +17,7 @@ use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
     Condition, Database, DatabaseId, DatabaseWriter, Folder, Name, OpenError, PendingWrite,
-    PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
+    PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION, look_twice,
 };
 
 impl Database {
@@ -352,7 +352,7 @@ fn open_alone(path: &Path) -> io::Result<Option<File>> {
     #[cfg(unix)]
     let (file, links) = {
         use std::os::unix::fs::MetadataExt as _;
-        let file = options.open(path)?;
+        let file = look_twice(|| options.open(path))?;
         file.try_lock()?;
         let links = file.metadata()?.nlink();
         (file, links)

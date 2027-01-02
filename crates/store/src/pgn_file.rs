@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::compose::take_place;
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::{Folder, PendingWrite, StagingDirectory, publish_new};
+use crate::{Folder, PendingWrite, StagingDirectory, look_twice, publish_new};
 
 /// A PGN change refused before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -439,7 +439,7 @@ pub fn replace_pgn_game(
 pub fn read_pgn_game(source: &Path, number: NonZeroU64) -> io::Result<Option<Game>> {
     let mut games = 0;
     let mut found = None;
-    pgn::read_games(File::open(source)?, |entry| {
+    pgn::read_games(look_twice(|| File::open(source))?, |entry| {
         if let Entry::Game { game, .. } = entry {
             games += 1;
             if games == number.get() {
@@ -459,7 +459,7 @@ pub fn read_listed_pgn_games(
     numbers: &[NonZeroU64],
 ) -> io::Result<Vec<Option<Game>>> {
     let destination = resolve_file(path)?;
-    let mut source = VersionReader::new(&destination, File::open(&destination)?);
+    let mut source = VersionReader::new(&destination, look_twice(|| File::open(&destination))?);
     let mut places: HashMap<u64, Vec<usize>> = HashMap::new();
     for (place, number) in numbers.iter().enumerate() {
         places.entry(number.get()).or_default().push(place);
@@ -484,7 +484,7 @@ pub fn read_listed_pgn_games(
 /// same PGN byte stream.
 pub fn list_pgn_games(path: &Path) -> io::Result<(Vec<PgnGameRow>, usize, String)> {
     let destination = resolve_file(path)?;
-    let mut source = VersionReader::new(&destination, File::open(&destination)?);
+    let mut source = VersionReader::new(&destination, look_twice(|| File::open(&destination))?);
     let mut rows = Vec::new();
     let mut problems = 0;
     pgn::read_games(&mut source, |entry| {
@@ -834,7 +834,7 @@ fn destination(target: &Path) -> io::Result<PathBuf> {
 
 // Write access makes a target that must not be written fail here. A rename over it would pass.
 pub(super) fn open(destination: &Path) -> io::Result<File> {
-    File::options().read(true).write(true).open(destination)
+    look_twice(|| File::options().read(true).write(true).open(destination))
 }
 
 /// The next version of a PGN file, written beside its destination and published whole.
