@@ -675,9 +675,10 @@ impl StagingDirectory {
         Ok(())
     }
 
-    /// Makes macOS look up a file again that has just been exchanged for another one. If something
-    /// opens the other name during the exchange, macOS can go on opening this file there until this
-    /// one is renamed or removed.
+    /// Makes macOS look up both names again after two files were exchanged. If something opens the
+    /// target during the exchange, macOS can otherwise go on opening the earlier file there until
+    /// that one is renamed or removed. If this program is stopped before that, the next save does it
+    /// with [`Self::sweep`].
     #[cfg(target_os = "macos")]
     fn forget_name(&self, exchanged: &Path) {
         let aside = self.0.join("exchanged");

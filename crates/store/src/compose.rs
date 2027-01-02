@@ -214,6 +214,8 @@ impl Addition {
             .then(|| crate::pgn_file::resolve_file(path))
             .transpose()?;
         let path = linked.as_deref().unwrap_or(path);
+        // Before the file is opened, see `StagingDirectory::forget_name`.
+        StagingDirectory::sweep(path);
         let mut alone = open_alone(path)?;
         if let Some(target) = &alone
             // Another append can have replaced the file before this one could lock it.
@@ -258,11 +260,6 @@ impl Addition {
                 Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
                 folder => folder?.sync()?,
             }
-            // A save that writes a new file does this when it makes its own folder.
-            StagingDirectory::sweep(path);
-            // If that save was killed right after the exchange, macOS can have opened the file that
-            // was there before, until the sweep removed it.
-            check_place(&earlier, path)?;
             let end = earlier.end()?;
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
