@@ -1161,8 +1161,9 @@ fn in_the_way(lock: &Path) -> io::Error {
 }
 
 /// Stops other replacements of this file while the result exists, or fails with
-/// [`io::ErrorKind::WouldBlock`] during another one. A lock on the file itself would end before the
-/// new one is in its place, and on Windows it would refuse the readers.
+/// [`io::ErrorKind::WouldBlock`] during another one. Whatever gives a PGN file its
+/// name takes this lock. One on the file itself would end before the new one is in its place, and on
+/// Windows it would refuse the readers.
 ///
 /// A file that a stopped program has left is free, because its lock has ended. On a drive without
 /// locks nobody can tell, so the player has to remove what is left there. It is a folder, which

@@ -35,20 +35,20 @@ pub struct Refusal {
 /// Instead of an error: the program ends before the call.
 pub const KILLED: &str = "EIO:signal=SIGKILL";
 
-/// Writes the calls of a program to the log.
-fn strace(log: &Path, signal: &str) -> Command {
+/// Writes these calls of a program to the log.
+fn strace(log: &Path, calls: &str, signal: &str) -> Command {
     let mut strace = Command::new("strace");
     strace
         .args(["-f", "-qq", "-xx", "-a", "1", "-s", "67108864"])
         .args(["-e", signal, "-e", "raw=read,readv,pread64"])
-        .args(["-e", &format!("trace={CALLS}"), "-o"])
+        .args(["-e", &format!("trace={calls}"), "-o"])
         .arg(log);
     strace
 }
 
 /// Runs a command and writes its calls to the log.
 pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()> {
-    let mut strace = strace(log, "signal=none");
+    let mut strace = strace(log, CALLS, "signal=none");
     // That is faster, but then strace does not send the signal that kills a program.
     if !refusals.iter().any(|refusal| refusal.error == KILLED) {
         strace.arg("--seccomp-bpf");
@@ -82,7 +82,7 @@ impl<'a> Stopped<'a> {
         fs::write(log, "")?;
         let stop = format!("inject={call}:signal=SIGSTOP:when={number}");
         // With `--seccomp-bpf` strace does not send the signal.
-        let mut strace = strace(log, "signal=SIGSTOP");
+        let mut strace = strace(log, &format!("{CALLS},{call}"), "signal=SIGSTOP");
         strace.args(["-e", &stop]);
         refuse(&mut strace, refusals);
         let strace = wrap(strace, command).stdout(Stdio::null()).spawn()?;

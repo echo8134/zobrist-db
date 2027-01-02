@@ -40,6 +40,8 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 const PLAN: &str = "ZOBRIST_CRASH_PLAN";
 const ROOT: &str = "ZOBRIST_CRASH_ROOT";
 const REPORT: &str = "ZOBRIST_CRASH_REPORT";
+/// So many calls of each kind does a saving program make before it starts to save.
+const UNCOUNTED: u64 = 200;
 /// The file for the counts of each test.
 const RESULTS: &str = "ZOBRIST_CRASH_RESULTS";
 /// Set for the full run.
@@ -221,7 +223,7 @@ fn saves() -> Result<()> {
     let expected = plan.expected()?;
     // A refusal names a call by its number in any thread. The first ones of the main thread belong
     // to the start of the program, so this thread leaves their numbers behind.
-    for _ in 0..200 {
+    for _ in 0..UNCOUNTED {
         let mut nothing = OpenOptions::new()
             .read(true)
             .write(true)
@@ -436,6 +438,10 @@ tests! {
         stopped_pgn_no_locks "stopped/pgn-no-locks"
         stopped_pgn_locks_for_first "stopped/pgn-locks-for-first"
         stopped_pgn_locks_for_other "stopped/pgn-locks-for-other"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::export_meanwhile {
+        stopped_pgn_export "stopped/pgn-export"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::kill_without_locks {
