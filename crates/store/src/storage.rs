@@ -185,12 +185,50 @@ impl Place {
     fn at(source: &Source, offset: u64) -> Result<Self, OpenError> {
         let mut place = [0; 16];
         source.read(&mut place, offset)?;
-        let mut place = place.as_slice();
+        Ok(Self::from_bytes(&place)?)
+    }
+
+    fn from_bytes(mut place: &[u8]) -> io::Result<Self> {
+        let place = &mut place;
         Ok(Self {
-            offset: u64::from_le_bytes(read_bytes(&mut place)?),
-            length: u32::from_le_bytes(read_bytes(&mut place)?),
-            checksum: u32::from_le_bytes(read_bytes(&mut place)?),
+            offset: u64::from_le_bytes(read_bytes(place)?),
+            length: u32::from_le_bytes(read_bytes(place)?),
+            checksum: u32::from_le_bytes(read_bytes(place)?),
         })
+    }
+
+    /// Whether the file names this place also behind the state there.
+    pub(super) fn is_confirmed(self, source: &Source) -> bool {
+        let end = self.offset.checked_add(u64::from(self.length) + PLACE);
+        end.is_some_and(|end| Self::at(source, end).is_ok_and(|named| named == self))
+    }
+
+    /// The last state before this byte of the file that can still be read. Each state has its own
+    /// place behind it, which has to fit where it lies. Only a rescue looks for states like this.
+    pub(super) fn last_before(source: &Source, mut end: u64) -> Option<(Self, State)> {
+        const AT_ONCE: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        while end > HEADER + PLACE {
+            // A place can begin in these bytes and end in those read before.
+            let start = end.saturating_sub(AT_ONCE).max(HEADER);
+            bytes.resize(usize::try_from(end - start).ok()?, 0);
+            if source.read(&mut bytes, start).is_ok() {
+                for (at, place) in bytes.array_windows::<16>().enumerate().rev() {
+                    let place = Self::from_bytes(place).ok()?;
+                    let own = place.offset.checked_add(u64::from(place.length) + PLACE);
+                    if own == Some(start + at as u64)
+                        && let Ok(state) = State::of_rescue(source, place)
+                    {
+                        return Some((place, state));
+                    }
+                }
+            }
+            if start == HEADER {
+                break;
+            }
+            end = start + PLACE - 1;
+        }
+        None
     }
 
     pub(super) fn bytes(self) -> [u8; 16] {
@@ -537,6 +575,21 @@ impl State {
         source: &Source,
         place: Place,
     ) -> Result<Self, OpenError> {
+        Self::with_tables(version, source, place, true)
+    }
+
+    /// Reads a state also if the table of a segment is damaged. Each block still has to fit its own
+    /// checksum there, so this loses only the blocks whose entries are damaged.
+    pub(super) fn of_rescue(source: &Source, place: Place) -> Result<Self, OpenError> {
+        Self::with_tables(VERSION, source, place, false)
+    }
+
+    fn with_tables(
+        version: u32,
+        source: &Source,
+        place: Place,
+        sound: bool,
+    ) -> Result<Self, OpenError> {
         let packed = version >= 4;
         let (segment_entry, block_entry) = if packed {
             (SEGMENT_ENTRY, 8)
@@ -607,16 +660,19 @@ impl State {
             }
             let table_length = usize::try_from(table_length).map_err(|_| OpenError::Damaged)?;
             let mut table = vec![0; table_length];
-            source.read(&mut table, segment.offset + segment.packed)?;
-            if crc32fast::hash(&table) != segment.checksum {
-                return Err(OpenError::Damaged);
+            let read = source.read(&mut table, segment.offset + segment.packed);
+            if sound {
+                read?;
+                if crc32fast::hash(&table) != segment.checksum {
+                    return Err(OpenError::Damaged);
+                }
             }
             let blocks = if packed {
                 Blocks::from_table(&table)
             } else {
                 Blocks::from_checksums(&table, length)?
             };
-            if u64::from(blocks.end()) != segment.packed {
+            if sound && u64::from(blocks.end()) != segment.packed {
                 return Err(OpenError::Damaged);
             }
             state.add(segment, Arc::new(blocks));
