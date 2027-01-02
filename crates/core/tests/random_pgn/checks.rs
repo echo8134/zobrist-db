@@ -316,7 +316,7 @@ fn same_games(text: &[u8], all: &[Entry], complete: &[Entry], listed: &[&Entry])
             return false;
         };
         let end = |range: &Option<std::ops::Range<u64>>| range.as_ref().map(|r| r.end);
-        if left_out.is_empty()
+        if !left_out.to_string().starts_with("skipped text \"[")
             || !matches!(file,
             Entry::Game { game: kept, number: n, problem: p, range: other, .. }
                 if (game, number, problem, end(range)) == (kept, n, p, end(other)))
