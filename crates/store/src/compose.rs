@@ -455,12 +455,26 @@ fn verify_growth(
     let dictionary = Dictionary::of_added(written, earlier.state.values, lengths[VALUES])?;
     let decoder =
         |number, location| Decoder::with_dictionary(written, &dictionary, number, location);
+    // Growth::finish opened this state with Database::at, just as open will once the header
+    // names it. A reader must also find each game without the writer's offsets or dictionary.
+    let mut reader = written.clone();
+    let mut check = |index, game: &Game| -> io::Result<()> {
+        let number = NonZeroU64::MIN.saturating_add(index);
+        if reader.game(number).map_err(OpenError::into_io)?.as_ref() != Some(game) {
+            return Err(codec::damaged());
+        }
+        if !expected(game) {
+            return Err(unexpected("The new game did not read back unchanged."));
+        }
+        Ok(())
+    };
     if let Some(exchange) = exchange {
         let starts = std::array::from_fn(|part| exchange.earlier[part].start);
         let end = std::array::from_fn(|part| starts[part] + exchange.bytes[part].len() as u64);
         let mut decoder = decoder(exchange.game, Location::after(starts))?;
-        let game = decoder.next_game()?;
-        if !game.is_some_and(|game| expected(&game)) || decoder.location() != Location::after(end) {
+        let game = decoder.next_game()?.ok_or_else(codec::damaged)?;
+        check(exchange.game, &game)?;
+        if decoder.location() != Location::after(end) {
             return Err(unexpected("The new game did not read back unchanged."));
         }
     }
@@ -468,10 +482,8 @@ fn verify_growth(
     let mut decoder = decoder(count, Location::after(ends))?;
     let mut read = 0;
     while let Some(game) = decoder.next_game()? {
+        check(count + read, &game)?;
         read += 1;
-        if !expected(&game) {
-            return Err(unexpected("The new game did not read back unchanged."));
-        }
     }
     if read != added || dictionary.values() as u64 != written.state.values {
         return Err(unexpected("The new game did not read back unchanged."));
