@@ -1199,6 +1199,11 @@ fn in_the_way(lock: &Path) -> io::Error {
         {
             return io::ErrorKind::WouldBlock.into();
         }
+        // So has Windows if it denies the look and the folder lists its files. Otherwise the look would
+        // have found the name there.
+        Err(error) if is_denied_by_windows(&error) && lists_its_files(lock) => {
+            return io::ErrorKind::WouldBlock.into();
+        }
         Ok(true) => {
             "Another program is saving this file, or a stopped one has left it. If no other program \
              is saving, delete it and try again."
@@ -1212,6 +1217,61 @@ fn in_the_way(lock: &Path) -> io::Error {
          name begins with a dot. {advice}",
         lock.display()
     ))
+}
+
+/// When a save has just ended, Windows denies all access to its lock until it has deleted it. It says
+/// the same about a file or folder for which this user has no right.
+fn is_denied_by_windows(error: &io::Error) -> bool {
+    cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn lists_its_files(file: &Path) -> bool {
+    file.parent()
+        .is_some_and(|folder| folder.read_dir().is_ok())
+}
+
+/// Creates the file of a lock.
+fn create_lock(new: &fs::OpenOptions, lock: &Path) -> io::Result<File> {
+    let created = new.open(lock);
+    if !created.as_ref().is_err_and(is_denied_by_windows) || lock.is_dir() {
+        return created;
+    }
+    // Other saves create and delete the lock all the time. Only a name that none of them uses tells
+    // for certain whether this user may create files here.
+    let own = lock.with_extension(format!("zobrist-{:x}", getrandom::u64()?));
+    new.open(own).and(Err(io::ErrorKind::WouldBlock.into()))
+}
+
+/// Opens the file of a lock that is there already.
+fn take_over_lock(
+    options: &fs::OpenOptions,
+    new: &fs::OpenOptions,
+    lock: &Path,
+) -> io::Result<File> {
+    let opened = is_empty_file(lock).and_then(|is_empty| {
+        if is_empty {
+            options.open(lock)
+        } else {
+            // A file with content belongs to somebody else.
+            Err(in_the_way(lock))
+        }
+    });
+    let opened = match opened {
+        Err(error) if is_denied_by_windows(&error) => create_lock(new, lock),
+        opened => opened,
+    };
+    opened.map_err(|error| {
+        use io::ErrorKind::{AlreadyExists, IsADirectory, PermissionDenied};
+        // Another user can have left it, or a folder has taken its place since.
+        if matches!(
+            error.kind(),
+            AlreadyExists | IsADirectory | PermissionDenied
+        ) {
+            in_the_way(lock)
+        } else {
+            error
+        }
+    })
 }
 
 /// Stops other replacements of this file while the result exists, or fails with
@@ -1263,24 +1323,9 @@ pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceL
         // Not for a file that is there, because it can get content before it is open.
         new.share_mode(0).custom_flags(DELETE_ON_CLOSE);
     }
-    let opened = match new.open(&path_of_lock) {
+    let opened = match create_lock(&new, &path_of_lock) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            // A file with content belongs to somebody else.
-            is_empty_file(&path_of_lock).and_then(|is_empty| {
-                if is_empty {
-                    // Another user can have left it, or a folder has taken its place since.
-                    options.open(&path_of_lock).map_err(|error| {
-                        use io::ErrorKind::{IsADirectory, PermissionDenied};
-                        if matches!(error.kind(), IsADirectory | PermissionDenied) {
-                            in_the_way(&path_of_lock)
-                        } else {
-                            error
-                        }
-                    })
-                } else {
-                    Err(in_the_way(&path_of_lock))
-                }
-            })
+            take_over_lock(&options, &new, &path_of_lock)
         }
         #[cfg(unix)]
         Ok(created) => {
