@@ -431,12 +431,10 @@ impl<R: Read> Scanner<R> {
                             name: decode_utf8_or_latin1(line[1..open].trim_ascii()),
                             value: tag_value(&line[open + 1..index]),
                         };
-                        if byte == b'"' {
-                            self.line = if self.tag_bracket()? {
-                                Line::Tag
-                            } else {
-                                Line::OpenTag
-                            };
+                        if self.tag_bracket()? || self.bracket_on_next_line()? {
+                            self.line = Line::Tag;
+                        } else if byte == b'"' {
+                            self.line = Line::OpenTag;
                         }
                         let fits =
                             written_tag_length(&tag.name, &tag.value) <= SUPPORTED_TAG_LINE_LENGTH;
@@ -479,6 +477,24 @@ impl<R: Read> Scanner<R> {
             self.take(1);
         }
         Ok(closed)
+    }
+
+    /// Takes the bracket that ends a tag if the next line starts with it. A blank line separates.
+    fn bracket_on_next_line(&mut self) -> io::Result<bool> {
+        if !self.peek(1)?.starts_with(b"\n") {
+            return Ok(false);
+        }
+        for index in 1..SUPPORTED_TAG_LINE_LENGTH {
+            match self.peek(index + 1)?.get(index) {
+                Some(b' ' | b'\t' | b'\r') => {}
+                Some(b']') => {
+                    self.take(index + 1);
+                    return Ok(true);
+                }
+                _ => break,
+            }
+        }
+        Ok(false)
     }
 
     /// Looks for the bracket that ends the text behind the value of a tag. Without one on the
