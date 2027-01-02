@@ -302,7 +302,7 @@ pub fn add_pgn_game(
 }
 
 /// Only a tag value can differ, and only where the writer replaced a line break.
-/// The expected old game in a replacement still has to match exactly.
+/// The caller can keep the original game after saving and supply it on the next save.
 fn reads_back_as(original: &Game, read: &Game) -> bool {
     original.tags().len() == read.tags().len()
         && original
@@ -347,7 +347,7 @@ fn stage_with_added<E: From<io::Error>>(
 
 /// Replaces game `number` of a PGN file, counting from 1, and keeps every other byte of the
 /// file. Returns any warning about capturing the previous state. If supplied, the expected
-/// game must still occupy that row. A mismatch returns [`PgnWriteConflict::GameChanged`]. A
+/// game must still occupy that row as written by [`pgn::write_game`]. A mismatch returns [`PgnWriteConflict::GameChanged`]. A
 /// row with text that the reader did not keep returns [`PgnWriteConflict::PartlyRead`], because
 /// whoever supplies the game that they read there does not know of that text.
 /// The new game stands where the old one stood, written as [`pgn::write_game`] writes it.
@@ -387,7 +387,7 @@ pub fn replace_pgn_game(
             games += 1;
             if games == number.get() {
                 found = Some(range);
-                expected_matches = expected_game.is_none_or(|game| *held == *game);
+                expected_matches = expected_game.is_none_or(|game| reads_back_as(game, &held));
                 unread = match problem {
                     Some(problem) => Some(format!("Problem: {}.", problem.reason)),
                     None => (!left_out.is_empty()).then(|| format!("Problem: {left_out}.")),

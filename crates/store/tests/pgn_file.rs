@@ -301,17 +301,17 @@ fn adding_through_a_symbolic_link_preserves_it_and_updates_its_destination() -> 
 #[test]
 fn only_a_tag_line_break_can_change_on_append_and_replacement() -> io::Result<()> {
     let path = target("line-break");
-    let with_tag = |value: &str| {
-        let tag = Tag {
-            name: "Event".to_owned(),
+    let with_tag = |value: &str, white: &str| {
+        let tags = [("Event", value), ("White", white)].map(|(name, value)| Tag {
+            name: name.to_owned(),
             value: value.to_owned(),
-        };
-        let mut builder = GameBuilder::new(vec![tag], ChessPosition::default());
+        });
+        let mut builder = GameBuilder::new(tags.to_vec(), ChessPosition::default());
         builder.play("d4".parse().unwrap()).unwrap();
         builder.finish(Outcome::Draw)
     };
-    let stored = with_tag("two\nlines");
-    let expected = with_tag("two lines");
+    let stored = with_tag("two\nlines", "A");
+    let expected = with_tag("two lines", "A");
     fs::write(&path, OLD_GAME)?;
     assert_eq!(add_pgn_game(&path, &stored, None)?.0, number(2)?);
     assert_eq!(add_pgn_games(&path, None, |add| add(&stored))?.0, 1);
@@ -323,10 +323,22 @@ fn only_a_tag_line_break_can_change_on_append_and_replacement() -> io::Result<()
         );
     }
 
-    // Only the new game is written this way. The expected old game must match exactly.
+    // The caller remembers the game it supplied, including the line break.
+    let mut held = stored.clone();
+    for white in ["B", "C"] {
+        let edited = with_tag("two\nlines", white);
+        replace_pgn_game(&path, number(2)?, &edited, Some(&held), None)?;
+        assert_eq!(
+            read_pgn_game(&path, number(2)?)?,
+            Some(with_tag("two lines", white))
+        );
+        held = edited;
+    }
+
+    // The same result and Event cannot hide another change to White.
     let before = fs::read(&path)?;
     let error =
-        replace_pgn_game(&path, number(1)?, &game(NEW_GAME)?, Some(&stored), None).unwrap_err();
+        replace_pgn_game(&path, number(2)?, &game(NEW_GAME)?, Some(&stored), None).unwrap_err();
     assert_eq!(
         zobrist_store::PgnWriteConflict::from_io_error(&error),
         Some(zobrist_store::PgnWriteConflict::GameChanged)
