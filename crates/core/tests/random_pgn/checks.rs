@@ -245,10 +245,20 @@ fn check_written(game: &Game, before: Option<&Reason>) -> Result<(), Fault> {
     Ok(())
 }
 
-/// The stricter readers can refuse a text, but not read another game in it.
+/// The stricter readers can refuse a text, but not read another game in it. A text is a single
+/// game exactly if the reader of complete games finds one game without a problem in it and
+/// nothing else. These texts are too short for the limit of plies in a single game.
 fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<(), Fault> {
     let listed = games(all);
-    if let Some(single) = read_single_game(text) {
+    let mut complete = Vec::new();
+    let is_complete = read_complete_games(text, |entry| complete.push(entry)).is_ok();
+    let single = read_single_game(text);
+    let is_one = is_complete && matches!(&complete[..], [Entry::Game { problem: None, .. }]);
+    if single.is_some() != is_one {
+        let details = format!("single: {single:?}\ncomplete ({is_complete}): {complete:?}");
+        return Err(("a single game for one strict reader only", details));
+    }
+    if let Some(single) = single {
         let is_listed = matches!(&listed[..],
             [Entry::Game { game, problem: None, .. }] if **game == single);
         if !is_listed {
@@ -257,8 +267,7 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
         }
         *tally.entry("a text that is one complete game").or_default() += 1;
     }
-    let mut complete = Vec::new();
-    if read_complete_games(text, |entry| complete.push(entry)).is_ok() {
+    if is_complete {
         if games(&complete) != listed {
             let details = format!("{complete:?}\nlist: {all:?}");
             return Err(("other games from the reader of complete games", details));
