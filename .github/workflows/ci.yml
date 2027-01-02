@@ -6,12 +6,6 @@ permissions:
   contents: read
 jobs:
   exfat:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {commit: 940cfbd, name: only the test}
-          - {commit: 7ed087a, name: with the fix}
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
@@ -19,14 +13,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - run: git checkout -q ${{ matrix.commit }} && git log --oneline -1
+      - run: git checkout -q 9a5245e && git log --oneline -1
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           components: clippy
-      - run: cargo test --locked -p zobrist-store --test exfat
-      - name: again, ten times
-        if: matrix.commit == '7ed087a'
-        run: for i in $(seq 10); do cargo test --locked -q -p zobrist-store --test exfat 2>&1 | grep -E "test result|^[0-9a-z.-]*, |panicked|left behind" ; done
-      - name: clippy and all tests of the store
-        if: matrix.commit == '7ed087a'
-        run: cargo clippy --locked -p zobrist-store --all-targets --all-features -- -D warnings; cargo test --locked --no-fail-fast -p zobrist-store
+      - run: cargo test --locked --no-fail-fast -p zobrist-store
+      - if: always()
+        run: cargo clippy --locked -p zobrist-store --all-targets --all-features -- -D warnings
