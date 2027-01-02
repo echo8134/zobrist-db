@@ -1839,6 +1839,15 @@ fn keeps_a_backslash_that_escapes_nothing() {
 }
 
 #[test]
+fn a_tag_ends_with_its_line_also_behind_a_backslash() {
+    for end in ["\n", "\u{feff}"] {
+        let source = format!("[White \"A\\{end}[Black \"B\"]\n\n1. e4 *\n");
+        let written = "[White \"A\\\\\"]\n[Black \"B\"]\n\n1. e4 *\n";
+        assert_written(source.as_bytes(), written).unwrap();
+    }
+}
+
+#[test]
 fn writes_comments_variations_and_glyphs_in_their_lines() {
     assert_written(
         b"{start} e4!? $42 {after} (d4 {side} (c4) d5) (Nf3) {before} Z0 *",

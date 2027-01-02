@@ -375,11 +375,19 @@ fn reads_one_game_by_its_number_and_none_behind_the_last_game() -> io::Result<()
 }
 
 #[test]
-fn a_row_holds_the_number_and_each_tag_in_one_field() -> io::Result<()> {
-    let game = game(
-        b"[White \"First\tLast\"]\n[Event \"two\\\nlines\"]\n[Result \"1-0\"]\n\
-          [ECO \"D00\"]\n[WhiteElo \"2120\"]\n\n1. d4 1/2-1/2\n",
-    )?;
+fn a_row_holds_the_number_and_each_tag_in_one_field() {
+    let tags = [
+        ("White", "First\tLast"),
+        ("Event", "two\\\nlines"),
+        ("Result", "1-0"),
+        ("ECO", "D00"),
+        ("WhiteElo", "2120"),
+    ];
+    let tags = tags.map(|(name, value)| Tag {
+        name: name.to_owned(),
+        value: value.to_owned(),
+    });
+    let game = GameBuilder::new(tags.to_vec(), ChessPosition::default()).finish(Outcome::Draw);
     assert_eq!(
         PgnGameRow::new(7, &game),
         PgnGameRow {
@@ -394,7 +402,6 @@ fn a_row_holds_the_number_and_each_tag_in_one_field() -> io::Result<()> {
             black_elo: None,
         }
     );
-    Ok(())
 }
 
 #[test]

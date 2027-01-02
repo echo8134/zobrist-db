@@ -401,7 +401,7 @@ impl<R: Read> Scanner<R> {
                         return Ok(Some(TagToken::Skipped(self.skipped())));
                     }
                     (None, b'"') => quote = Some(index),
-                    (Some(_), _) if escaped => escaped = false,
+                    (Some(_), _) if escaped && byte != b'\n' => escaped = false,
                     (Some(_), b'\\') => escaped = true,
                     (Some(open), b'"' | b'\n') => {
                         let line = self.take(index + usize::from(byte == b'"'));
