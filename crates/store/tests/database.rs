@@ -3228,6 +3228,32 @@ fn a_replacement_or_backup_that_the_system_refuses_leaves_the_earlier_files() {
     }
 }
 
+/// On Windows a file of this name keeps others away while a database is replaced, and goes in the
+/// end.
+#[test]
+fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() {
+    let directory = Directory::new("name-of-the-lock").unwrap();
+    let path = directory.0.join("games");
+    let games: Vec<_> = (0..2).map(|number| small_game(number).unwrap()).collect();
+    store(&path, &games[..1]).unwrap();
+    let lock = directory.0.join(".games.zobrist-lock");
+    fs::write(&lock, "my notes").unwrap();
+    // With a second name the file is replaced and not changed in place.
+    fs::hard_link(&path, directory.0.join("second name")).unwrap();
+    let appended = append_database_game(&path, &games[1]);
+    assert_eq!(fs::read(&lock).unwrap(), b"my notes");
+    if cfg!(windows) {
+        let refused = appended.unwrap_err().to_string();
+        assert!(refused.contains(".games.zobrist-lock"), "{refused}");
+        assert_eq!(read(&path).unwrap(), games[..1]);
+        fs::remove_file(&lock).unwrap();
+        append_database_game(&path, &games[1]).unwrap();
+    } else {
+        appended.unwrap();
+    }
+    assert_eq!(read(&path).unwrap(), games);
+}
+
 /// Most network folders answer like this.
 #[cfg(target_os = "linux")]
 #[test]

@@ -1195,7 +1195,69 @@ fn refuses_a_changed_payload_and_a_timestamp_outside_the_displayed_calendar() ->
     fs::remove_dir_all(root)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Nothing that a save creates beside the file may have a name that is too long.
+#[cfg(unix)]
+#[test]
+fn a_file_with_the_longest_name_takes_a_game() -> io::Result<()> {
+    let root = target("longest-name");
+    fs::create_dir(&root)?;
+    for letter in ["x", "ж"] {
+        let path = root.join(format!("{}.pgn", letter.repeat(251 / letter.len())));
+        fs::write(&path, OLD_GAME)?;
+        assert_eq!(add_pgn_game(&path, &game(NEW_GAME)?, None)?.0, number(2)?);
+    }
+    assert_eq!(fs::read_dir(&root)?.count(), 2);
+    fs::remove_dir_all(root)
+}
+
+/// A save keeps others away with a file of this name, and removes it in the end.
+#[test]
+fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() -> io::Result<()> {
+    let root = target("name-of-the-lock");
+    fs::create_dir(&root)?;
+    let (path, lock) = (root.join("two.pgn"), root.join(".two.pgn.zobrist-lock"));
+    fs::write(&path, OLD_GAME)?;
+    // Only what a save can have left may be deleted.
+    let assert_refused = |advice: &str| -> io::Result<()> {
+        let refused = add_pgn_game(&path, &game(NEW_GAME)?, None).unwrap_err();
+        let refused = refused.to_string();
+        assert!(refused.contains(".two.pgn.zobrist-lock"), "{refused}");
+        assert!(refused.contains(advice), "{refused}");
+        assert_eq!(fs::read(&path)?, OLD_GAME);
+        Ok(())
+    };
+    fs::write(&lock, "my notes")?;
+    assert_refused("Move or rename")?;
+    assert_eq!(fs::read(&lock)?, b"my notes");
+    fs::remove_file(&lock)?;
+    fs::create_dir(&lock)?;
+    assert_refused("delete it")?;
+    fs::create_dir(lock.join("left"))?;
+    assert_refused("delete it")?;
+    fs::write(lock.join("left/notes"), "")?;
+    assert_refused("Move or rename")?;
+    fs::remove_dir_all(&lock)?;
+    #[cfg(unix)]
+    {
+        let (file, folder) = (root.join("file"), root.join("folder"));
+        fs::write(&file, "")?;
+        fs::create_dir(&folder)?;
+        for empty in [&file, &folder] {
+            std::os::unix::fs::symlink(empty, &lock)?;
+            assert_refused("Move or rename")?;
+            assert_eq!(fs::read_link(&lock)?, *empty);
+            fs::remove_file(&lock)?;
+        }
+        fs::remove_file(&file)?;
+        fs::remove_dir(&folder)?;
+    }
+    // A program that was stopped during its save leaves an empty file.
+    fs::write(&lock, "")?;
+    assert_eq!(add_pgn_game(&path, &game(NEW_GAME)?, None)?.0, number(2)?);
+    assert_eq!(fs::read_dir(&root)?.count(), 1);
+    fs::remove_dir_all(root)
+}
+
 #[test]
 fn simultaneous_saves_without_history_keep_every_confirmed_game() -> io::Result<()> {
     let path = target("simultaneous-saves");

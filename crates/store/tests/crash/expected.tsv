@@ -70,15 +70,22 @@ stopped/replace-no-exchange	stops=85 saves-of-others=15	stops=85 saves-of-others
 stopped/copy	stops=16 saves-of-others=15	stops=16 saves-of-others=14
 stopped/open	stops=14 saves-of-others=14	stops=14 saves-of-others=14
 stopped/open-torn	stops=15 saves-of-others=15	stops=15 saves-of-others=15
-stopped/pgn-create	stops=47 saves-of-others=44	stops=47 saves-of-others=44
-stopped/pgn-add	stops=56 saves-of-others=49	stops=56 saves-of-others=49
-stopped/pgn-replace	stops=58 saves-of-others=51	stops=58 saves-of-others=51
-stopped/pgn-delete	stops=67 saves-of-others=60	stops=67 saves-of-others=60
+stopped/pgn-create	stops=288 saves-of-others=272 refused-saves=145	stops=288 saves-of-others=272 refused-saves=145
+stopped/pgn-add	stops=344 saves-of-others=318 refused-saves=222	stops=344 saves-of-others=318 refused-saves=222
+stopped/pgn-no-exchange	stops=170 saves-of-others=140	stops=170 saves-of-others=140
+stopped/pgn-replace	stops=356 saves-of-others=330 refused-saves=230	stops=356 saves-of-others=330 refused-saves=230
+stopped/pgn-delete	stops=394 saves-of-others=368 refused-saves=280	stops=394 saves-of-others=368 refused-saves=280
+stopped/pgn-no-locks	stops=130 saves-of-others=107 refused-others=22	stops=130 saves-of-others=107 refused-others=22
+stopped/pgn-locks-for-first	stops=164 saves-of-others=128 refused-others=35	stops=164 saves-of-others=128 refused-others=35
+stopped/pgn-locks-for-other	stops=131 saves-of-others=108 refused-others=22	stops=131 saves-of-others=108 refused-others=22
+killed/pgn-no-locks	kills=130 left-locks=22	kills=130 left-locks=22
+failed-lock/all	operations=3 refusals=20	operations=3 refusals=20
 killed/database	kills=40 saves=11	kills=10000 saves=10000
 killed/pgn	kills=40 saves=8	kills=10000 saves=6300
 killed/large	kills=1	kills=1000 saves=4400
 several/database	kills=30 saves=22 openings=1000	kills=10000 saves=12000 openings=1000000
 several/pgn	kills=30 saves=29	kills=10000 saves=17000
+several/pgn-no-exchange	kills=30 saves=29	kills=10000 saves=17000
 full-disk/all	full-disks=1	operations=16 full-disks=39
 changed-byte/small	changes=2500 opened-saves=100 refused-saves=100	changes=210000 opened-saves=100 refused-saves=100
 changed-byte/unindexed	changes=150 opened-saves=1 refused-saves=60	changes=15000 opened-saves=50 refused-saves=7000

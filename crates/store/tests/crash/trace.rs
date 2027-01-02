@@ -26,7 +26,8 @@ const CALLS: &str = "open,openat,openat2,creat,close,dup,dup2,dup3,fcntl,lseek,\
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Refusal {
     pub call: String,
-    /// Only the call with this number in its thread, counted from one, or each of them.
+    /// Only the call with this number in its thread, counted from one, or each of them. A drive that
+    /// does not know a lock does not know the later ones either.
     pub number: Option<u64>,
     pub error: &'static str,
 }
@@ -95,6 +96,17 @@ impl<'a> Stopped<'a> {
         Ok(Some(stopped))
     }
 
+    /// Ends the program where it stands.
+    pub fn kill(mut self) -> Result<()> {
+        let stops = self.stops()?;
+        let kill = ["-c", "kill -KILL \"$1\"", "sh", &stops[0]];
+        if !Command::new("sh").args(kill).status()?.success() {
+            return Err("the program had already ended".into());
+        }
+        self.strace.wait()?;
+        Ok(())
+    }
+
     /// The threads that have stopped so far.
     fn stops(&self) -> Result<Vec<String>> {
         let log = fs::read_to_string(self.log)?;
@@ -132,7 +144,9 @@ fn refuse(strace: &mut Command, refusals: &[Refusal]) {
         error,
     } in refusals
     {
-        let when = number.map_or(String::new(), |number| format!(":when={number}"));
+        let has_no_locks = call == "flock" && *error == "EOPNOTSUPP";
+        let later = if has_no_locks { "+" } else { "" };
+        let when = number.map_or(String::new(), |number| format!(":when={number}{later}"));
         strace.args(["-e", &format!("inject={call}:error={error}{when}")]);
     }
 }

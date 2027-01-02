@@ -169,6 +169,36 @@ fn saver(plan: &str, root: &Path, report: &Path) -> Result<Command> {
     Ok(command)
 }
 
+/// From here on this program can neither exchange two files nor give one a name that is free only, as
+/// in the simplest network folders. `strace` would slow several programs down that save at once.
+#[cfg(target_os = "linux")]
+fn refuse_exchanges() -> Result<()> {
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule,
+    };
+
+    let with_flags = SeccompCondition::new(4, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)?;
+    let with_flags = SeccompRule::new(vec![with_flags])?;
+    let filter = SeccompFilter::new(
+        [
+            (libc::SYS_linkat, vec![]),
+            (libc::SYS_renameat2, vec![with_flags]),
+        ]
+        .into(),
+        SeccompAction::Allow,
+        SeccompAction::Errno(libc::EINVAL.unsigned_abs()),
+        env::consts::ARCH.try_into()?,
+    )?;
+    seccompiler::apply_filter(&BpfProgram::try_from(filter)?)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn refuse_exchanges() -> Result<()> {
+    Err("only Linux can refuse a call".into())
+}
+
 /// Adds a line for the test that waits for this program.
 fn report(line: &str) -> Result<()> {
     let path = env::var_os(REPORT).ok_or("no report")?;
@@ -397,8 +427,23 @@ tests! {
         stopped_open_torn "stopped/open-torn"
         stopped_pgn_create "stopped/pgn-create"
         stopped_pgn_add "stopped/pgn-add"
+        stopped_pgn_no_exchange "stopped/pgn-no-exchange"
         stopped_pgn_replace "stopped/pgn-replace"
         stopped_pgn_delete "stopped/pgn-delete"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::stop_without_locks {
+        stopped_pgn_no_locks "stopped/pgn-no-locks"
+        stopped_pgn_locks_for_first "stopped/pgn-locks-for-first"
+        stopped_pgn_locks_for_other "stopped/pgn-locks-for-other"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::kill_without_locks {
+        killed_pgn_no_locks "killed/pgn-no-locks"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::refuse_locks {
+        failed_lock_all "failed-lock/all"
     }
     #[cfg(unix)]
     killed::kill {
@@ -413,6 +458,10 @@ tests! {
     killed::kill_one_of_several {
         several_database "several/database"
         several_pgn "several/pgn"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "refuses calls as only Linux can")]
+    killed::kill_one_of_several {
+        several_pgn_no_exchange "several/pgn-no-exchange"
     }
     #[ignore = "only in the full run"]
     killed::fill_disk {
