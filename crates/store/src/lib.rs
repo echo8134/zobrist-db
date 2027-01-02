@@ -3,14 +3,14 @@
 //! # Two saves at once
 //!
 //! Every save of a PGN file, and some of a database, write a new file that takes the place of the
-//! old one. Before that, the save looks whether the old one has changed, and then it refuses. If
-//! another save with this library comes right then, it waits or is refused.
+//! old one. Right before that, the save looks whether the old one has changed, and then it refuses.
+//! If another save with this library comes meanwhile, it waits or is refused.
 //!
 //! A program without this library does not know of that. What it saves between the last look and
 //! the moment when the new file takes its place stays only where two files can be exchanged, which
 //! is on most drives of Linux. Elsewhere, such as on macOS and Windows, it is overwritten, and the
-//! history of the PGN file does not have it either. This takes a fraction of a second, but it is
-//! not impossible.
+//! history of the PGN file does not have it either. That moment is as short for a large file as for
+//! a small one, but it is not impossible.
 //!
 //! # File format, version 6
 //!

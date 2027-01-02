@@ -91,7 +91,10 @@ def checker_revision():
     return rev
 
 
-def snapshot(rev, root, tests=None):
+def snapshot(rev, root, tests=None, own_probe=False):
+    """Unpacks a revision with the probe of this checker or with its own. If a change lets a function
+    return something else, no single probe builds with both sides of it."""
+    home = root / HERE.relative_to(REPO) if own_probe else HERE
     root.mkdir()
     with sp.Popen(["git", "archive", rev], cwd=REPO, stdout=sp.PIPE) as archive:
         sp.run(["tar", "-xf", "-", "-C", root], stdin=archive.stdout, check=True)
@@ -123,9 +126,9 @@ def snapshot(rev, root, tests=None):
         sources.update({p: p.read_bytes() for p in folder.rglob("*") if p.is_file()})
     probe = root / "crates/store/examples/safety_probe.rs"
     require(not probe.exists(), "probe already present in library")
-    shutil.copyfile(HERE / "probe.rs", probe)
+    shutil.copyfile(home / "probe.rs", probe)
     sources[probe] = probe.read_bytes()
-    for module in HERE.glob("probe/*.rs"):
+    for module in home.glob("probe/*.rs"):
         dest = probe.parent / "probe" / module.name
         dest.parent.mkdir(exist_ok=True)
         require(not dest.exists(), "probe module already present")
@@ -585,7 +588,7 @@ def compatibility(current, baseline, files):
     directory = current.path / "baseline"
     directory.mkdir()
     root = directory / "source"
-    probe, _ = build(root, directory, baseline, snapshot(baseline, root), release=True)
+    probe, _ = build(root, directory, baseline, snapshot(baseline, root, own_probe=True), release=True)
     other = Trial(directory, probe, current.oracle)
     other.samples(files)
     other.legacy(root)
