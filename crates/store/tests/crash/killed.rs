@@ -241,7 +241,13 @@ fn save_beside_others(kind: &str, writer: u64, from: u64, root: &Path) -> Result
             let found = read(root, name)?;
             let at = usize::try_from(place.get() - 1)?;
             if found.get(at) != Some(&new) {
-                return report(&format!("missing {number} {version}"));
+                let first = which(root, name);
+                thread::sleep(Duration::from_millis(100));
+                let again = read(root, name)?.get(at) == Some(&new);
+                return report(&format!(
+                    "missing {number} {version} LOOK {first}; after 100 ms {} there: {again}",
+                    which(root, name)
+                ));
             }
             if let Err(error) = check_folder(root, name) {
                 return report(&format!("stray {error}"));
@@ -249,6 +255,72 @@ fn save_beside_others(kind: &str, writer: u64, from: u64, root: &Path) -> Result
         }
     }
     Ok(())
+}
+
+/// Which file opens under this name, and which one the folder lists.
+fn which(root: &Path, name: &str) -> String {
+    use std::os::unix::fs::{DirEntryExt as _, MetadataExt as _};
+    let opened = fs::File::open(root.join(name)).and_then(|file| file.metadata());
+    let listed = fs::read_dir(root).ok().and_then(|mut entries| {
+        entries.find_map(|entry| {
+            entry
+                .ok()
+                .filter(|entry| entry.file_name() == name)
+                .map(|entry| entry.ino())
+        })
+    });
+    format!(
+        "opens {:?} listed {listed:?}",
+        opened.map(|file| file.ino())
+    )
+}
+
+/// Says for every file here whether it holds what the programs reported.
+fn look(root: &Path, name: &str, start: usize, texts: &[String]) -> String {
+    let judge = |games: &[Game]| -> String {
+        let mut others = games.get(start..).unwrap_or_default().to_vec();
+        for (at, text) in texts.iter().enumerate() {
+            if let Err(problem) =
+                take_games_of(at as u64 + 1, text, &mut others, &mut Counts::new())
+            {
+                return format!("{} games, {problem}", games.len());
+            }
+        }
+        format!("{} games, FITS", games.len())
+    };
+    let of = |folder: &Path, name: &str| match read(folder, name) {
+        Ok(games) => judge(&games),
+        Err(error) => error.to_string(),
+    };
+    let mut said = format!("LOOK at once: {} {}", which(root, name), of(root, name));
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let here = entry.file_name().to_string_lossy().into_owned();
+        said += &format!("\nLOOK beside: {here}");
+        for inner in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+            use std::os::unix::fs::DirEntryExt as _;
+            let inner_name = inner.file_name().to_string_lossy().into_owned();
+            let copy = root.join("tmp").join(name);
+            let games = fs::copy(inner.path(), &copy)
+                .map_or_else(|error| error.to_string(), |_| of(&root.join("tmp"), name));
+            fs::remove_file(copy).ok();
+            said += &format!("\nLOOK inside {here}: {inner_name} {} {games}", inner.ino());
+        }
+    }
+    thread::sleep(Duration::from_millis(300));
+    said += &format!(
+        "\nLOOK after 300 ms: {} {}",
+        which(root, name),
+        of(root, name)
+    );
+    let moved = root.join("moved");
+    fs::create_dir(&moved).ok();
+    fs::rename(root.join(name), moved.join(name)).ok();
+    said += &format!(
+        "\nLOOK renamed: {} {}",
+        which(&moved, name),
+        of(&moved, name)
+    );
+    said
 }
 
 /// Lets several programs save in the same file and kills them one after the other.
@@ -316,8 +388,21 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
         let mut others = games[start.len()..].to_vec();
         for writer in 1..=writers {
             let text = fs::read_to_string(folder.beside(&format!("report-{writer}")))?;
-            take_games_of(writer, &text, &mut others, &mut counts)
-                .map_err(|problem| fault(format!("{name}: {problem}. {text}")))?;
+            take_games_of(writer, &text, &mut others, &mut counts).map_err(|problem| {
+                let texts: Vec<_> = (1..=writers)
+                    .map(|writer| {
+                        fs::read_to_string(folder.beside(&format!("report-{writer}")))
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                for line in look(&root, file, start.len(), &texts).lines() {
+                    println!("{line}");
+                }
+                for (at, text) in texts.iter().enumerate() {
+                    println!("LOOK program {}: {}", at + 1, text.replace('\n', " | "));
+                }
+                fault(format!("{name}: {problem}. {text}"))
+            })?;
         }
         if !others.is_empty() {
             return Err(fault(format!(
