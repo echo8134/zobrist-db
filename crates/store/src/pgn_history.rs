@@ -272,6 +272,9 @@ impl StateFolder {
         Ok(())
     }
 
+    /// Keeps the current bytes of the PGN file as its newest state. A save that was stopped before it
+    /// changed the file has left the same bytes there. Then this state takes its place, or many such
+    /// saves would push the other states out.
     fn capture(
         &self,
         old: &mut File,
@@ -287,18 +290,12 @@ impl StateFolder {
         if previous.is_empty() {
             self.sync_name()?;
         }
-        let number = previous
-            .first()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("No state number is available."))?;
-        let path = self.state(number);
-        let (_staging, temporary, mut state) = write.stage(&path, |staging| {
-            let temporary = staging.0.join("state");
-            let state = File::create_new(&temporary)?;
-            Ok((staging, temporary, state))
-        })?;
+        let (_staging, temporary, mut state) =
+            write.stage(&self.path.join("state"), |staging| {
+                let temporary = staging.0.join("state");
+                let state = File::create_new(&temporary)?;
+                Ok((staging, temporary, state))
+            })?;
         state.write_all(MAGIC)?;
         state.write_all(&captured_at.to_le_bytes())?;
         state.write_all(&[0; 12])?;
@@ -308,20 +305,33 @@ impl StateFolder {
         state.write_all(&length.to_le_bytes())?;
         state.write_all(&checksum.to_le_bytes())?;
         state.sync_all()?;
+        let is_same = |number: &&u64| {
+            open_state(&self.state(**number))
+                .and_then(|kept| equal_bytes(&kept, &state, HEADER_BYTES))
+                .unwrap_or(false)
+        };
+        let (same, others) = previous.split_at(previous.iter().take_while(is_same).count());
         drop(state);
+        let number = match same.first() {
+            Some(number) => *number,
+            None => others
+                .first()
+                .unwrap_or(&0)
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("No state number is available."))?,
+        };
+        let path = self.state(number);
         write.begin_publication()?;
         fs::rename(temporary, &path)?;
+        let obsolete = same.iter().skip(1).chain(others.iter().skip(LIMIT - 1));
         let capture = Capture {
             path,
-            obsolete: previous
-                .into_iter()
-                .skip(LIMIT - 1)
-                .map(|n| self.state(n))
-                .collect(),
+            was_there: !same.is_empty(),
+            obsolete: obsolete.map(|number| self.state(*number)).collect(),
         };
         #[cfg(unix)]
         if let Err(error) = File::open(&self.path).and_then(|folder| folder.sync_all()) {
-            fs::remove_file(&capture.path)?;
+            capture.undo()?;
             return Err(error);
         }
         Ok(capture)
@@ -428,15 +438,24 @@ fn create_folder(folder: &Path) -> io::Result<()> {
 
 struct Capture {
     path: PathBuf,
+    /// Whether the history had a state with these bytes before. It stays whatever happens.
+    was_there: bool,
     obsolete: Vec<PathBuf>,
 }
 
 impl Capture {
+    fn undo(&self) -> io::Result<()> {
+        if self.was_there {
+            return Ok(());
+        }
+        fs::remove_file(&self.path)
+    }
+
     /// Passes on why the published PGN may not survive a power cut, if that is so.
     fn finish(self, publication: io::Result<Option<io::Error>>) -> io::Result<Option<io::Error>> {
         let unsynced = match publication {
             Err(error) => {
-                fs::remove_file(self.path)?;
+                self.undo()?;
                 return Err(error);
             }
             Ok(unsynced) => unsynced,
@@ -540,7 +559,7 @@ impl SaveTarget {
         let old = File::open(&self.path);
         let nothing_to_keep = match &old {
             // The disk may not have the same bytes or their name yet, so they are saved again.
-            Ok(file) => equal_bytes(file, &staged.file).unwrap_or(false),
+            Ok(file) => equal_bytes(file, &staged.file, 0).unwrap_or(false),
             Err(error) => error.kind() == ErrorKind::NotFound,
         };
         if nothing_to_keep {
@@ -569,13 +588,15 @@ impl SaveTarget {
     }
 }
 
-fn equal_bytes(mut left: &File, mut right: &File) -> io::Result<bool> {
-    let mut remaining = left.metadata()?.len();
-    if remaining != right.metadata()?.len() {
+/// Whether two files have the same length, and the same bytes from this place on.
+fn equal_bytes(mut left: &File, mut right: &File, start: u64) -> io::Result<bool> {
+    let length = left.metadata()?.len();
+    if length != right.metadata()?.len() {
         return Ok(false);
     }
-    left.rewind()?;
-    right.rewind()?;
+    let mut remaining = length.saturating_sub(start);
+    left.seek(io::SeekFrom::Start(start))?;
+    right.seek(io::SeekFrom::Start(start))?;
     let mut first = [0; 8192];
     let mut second = [0; 8192];
     while remaining > 0 {
@@ -710,7 +731,7 @@ impl ProtectedChange {
         if let Self::Restore(number) = self {
             read_state(&folder.state(number), &staged.file)?;
             // The disk may not have the same bytes or their name yet, so they are saved again.
-            keeps_current = !equal_bytes(&current, &staged.file)?;
+            keeps_current = !equal_bytes(&current, &staged.file, 0)?;
         }
         let capture = keeps_current.then(|| {
             let captured = folder.capture(&mut current, history.captured_at, &staged.write);
