@@ -5,7 +5,8 @@ use zobrist_core::rules::{ChessPosition, WrittenMove, WrittenPosition};
 
 use crate::model::{Content, Line, Node, after};
 
-/// Reads one game that is written without mistakes. Only the rules of chess come from the library.
+/// Reads one game that is written without mistakes, except that a game with only tags can have a
+/// `FEN` tag that nobody can read. Only the rules of chess come from the library.
 pub fn read(text: &str) -> Content {
     let mut tags = Vec::new();
     let mut rest = text;
@@ -26,13 +27,14 @@ pub fn read(text: &str) -> Content {
         rest = further;
     }
     let start = tags.iter().find(|(name, _)| name == "FEN");
-    let start = start.map_or_else(ChessPosition::default, |(_, fen)| {
-        let written: WrittenPosition = fen.parse().unwrap();
-        written.check(written.castling_rules(), &[]).unwrap()
-    });
+    let start = start.map_or(Ok(WrittenPosition::start()), |(_, fen)| fen.parse());
+    let is_refused = start.is_err();
+    let start: WrittenPosition = start.unwrap_or(WrittenPosition::start());
+    let start = start.check(start.castling_rules(), &[]).unwrap();
     let mut words = words(rest).into_iter();
     let (moves, comments, end) = read_line(&mut words, start.clone());
     assert_eq!(words.next(), None);
+    assert!(!is_refused || moves.is_empty() && comments.is_empty());
     let result = match end.as_str() {
         "1-0" => Outcome::WhiteWin,
         "0-1" => Outcome::BlackWin,

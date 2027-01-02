@@ -16,8 +16,9 @@
 use std::env;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use zobrist_core::game::Game;
-use zobrist_core::pgn::read_single_game;
+use zobrist_core::game::{Game, GameBuilder};
+use zobrist_core::pgn::{Entry, Reason, read_games, read_single_game};
+use zobrist_core::rules::ChessPosition;
 
 use edits::{EDITS, Edit};
 use model::Content;
@@ -41,8 +42,9 @@ const EDITS_OF_A_DEEP_GAME: usize = 40;
 /// which the one with a late comment meets in its deepest line. None has an empty comment behind a
 /// variation, because such a comment moves to the move before it once the variation is deleted
 /// and the game is written and read.
-const SOURCES: [&str; 11] = [
+const SOURCES: [&str; 12] = [
     "*\n",
+    "[White \"Ada\"]\n[FEN \"nowhere\"]\n[Result \"*\"]\n\n*\n",
     "[Event \"Open\"]\n[Site \"?\"]\n[Site \"Home\"]\n[Date \"2024.02.29\"]\n[Round \"1\"]\n[White \"Ada\"]\n\
      [Black \"Zoë\"]\n[Result \"1-0\"]\n[ECO \"C20\"]\n\n\
      {Before [%csl Ge4]} 1. e4 $1 {[%clk 1:02:03] good [%eval 0.50,20]} {second} ({other} 1. c4 \
@@ -66,6 +68,10 @@ const SOURCES: [&str; 11] = [
      80. Qf1 $1 $3 $146 $18 Kg7 (80... Kh7 {[%eval #-3,12] x [%eval 1]}) 1/2-1/2\n",
 ];
 
+/// A game that an earlier version stored. It had refused the `FEN` tag, and then somebody played
+/// these moves from the usual start. No reader gives them back.
+const STORED: &str = "[White \"Ada\"]\n[FEN \"nowhere\"]\n\n1. e4 e5 *\n";
+
 /// A game whose variations are nested as deeply as possible. The last one begins with a move that
 /// no other line has, and the first one can only be promoted if the others get no deeper.
 fn deep_source() -> String {
@@ -78,8 +84,30 @@ fn deep_source() -> String {
     )
 }
 
+/// Reads one game without mistakes, or the tags of one whose `FEN` tag was refused.
+fn read(source: &str) -> Option<Game> {
+    let mut refused = None;
+    read_games(source.as_bytes(), |entry| {
+        if let Entry::Game { game, problem, .. } = entry
+            && problem.is_some_and(|problem| problem.reason == Reason::InvalidFen)
+        {
+            refused = Some(*game);
+        }
+    })
+    .unwrap();
+    refused.or_else(|| read_single_game(source.as_bytes()))
+}
+
 fn game(source: &str) -> Game {
-    read_single_game(source.as_bytes()).unwrap()
+    let game = read(source).unwrap();
+    if source != STORED {
+        return game;
+    }
+    let mut stored = GameBuilder::new(game.tags().to_vec(), ChessPosition::default());
+    for played in ["e4", "e5"] {
+        stored.play(played.parse().unwrap()).unwrap();
+    }
+    stored.finish(game.result())
 }
 
 /// An edit and the seed of all that it chooses. Edits can be left out of a story without a change
@@ -176,7 +204,8 @@ fn the_plain_reader_and_the_library_read_the_same_games() {
 #[test]
 fn random_edits_give_the_same_game_as_a_simple_model() {
     let deep = deep_source();
-    let sources: Vec<&str> = SOURCES.into_iter().chain([deep.as_str()]).collect();
+    let sources = [STORED].into_iter().chain(SOURCES).chain([deep.as_str()]);
+    let sources: Vec<&str> = sources.collect();
     let others: Vec<Game> = sources.iter().map(|source| game(source)).collect();
     let first = number("RANDOM_EDITS_SEED", 1);
     let games = number("RANDOM_EDITS_GAMES", GAMES);
@@ -188,7 +217,7 @@ fn random_edits_give_the_same_game_as_a_simple_model() {
             let met = &others[others.len() - 3..];
             (deep.as_str(), met, EDITS_OF_A_DEEP_GAME)
         } else {
-            (SOURCES[random.below(11)], &others[..], EDITS_OF_A_GAME)
+            (sources[random.below(13)], &others[..], EDITS_OF_A_GAME)
         };
         let steps: Vec<_> = (0..edits)
             .map(|_| Step::choose(&mut random, is_deep))
