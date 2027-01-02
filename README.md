@@ -87,6 +87,10 @@ The Actions artifact keeps the summary, JSON, checks, samples and log for 14 day
 
 For a local collection, add `--pgn /path/to/clean.pgn` and set `--games` to its exact game count. Use a trusted pair of revisions and keep the output private. The script reads plain PGN and removes its temporary databases and builds on exit. Checking every page of common positions can be expensive on large collections.
 
+## Working on the library
+
+[AGENTS.md](AGENTS.md) says what comes first, what counts as evidence and how a change lands. [CONTRIBUTING.md](CONTRIBUTING.md) says how to report a bug and who can send code right now.
+
 ## License
 
 [GPL-3.0-or-later](LICENSE)
