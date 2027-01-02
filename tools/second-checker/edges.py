@@ -94,7 +94,7 @@ def limits(t):
     data = []
     errors = []
     for group, limit, text, reason in [
-        ("comment", 1 << 20, lambda n: b'1. e4 {' + b"x"*n + b'} *', "CommentTooLong"),
+        ("comment", 1 << 21, lambda n: b'1. e4 {' + b"x"*n + b'} *', "CommentTooLong"),
         ("tag", 1 << 17, lambda n: b'[Tag "' + b"x"*(n-7) + b'"]\n\n1. e4 *', "UnreadableTagLine"),
         ("depth", 255, lambda n: b'1. e4 ' + b'(1. d4 '*n + b')'*n + b' *', "VariationTooDeep"),
     ]:

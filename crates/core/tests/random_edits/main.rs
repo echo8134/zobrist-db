@@ -19,10 +19,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use zobrist_core::game::Game;
 use zobrist_core::pgn::read_single_game;
 
-use edits::{EDITS, Edit};
+use comments::LIMIT;
+use edits::{EDITS, EDITS_OF_A_LONG_GAME, Edit, long_text};
 use model::Content;
 use random::Random;
-use session::{Session, Tally, WRITTEN};
+use session::{FULL, Session, Tally, WRITTEN, shortened};
 
 mod comments;
 mod edits;
@@ -36,6 +37,9 @@ mod session;
 const GAMES: u64 = 200;
 const EDITS_OF_A_GAME: usize = 120;
 const EDITS_OF_A_DEEP_GAME: usize = 40;
+/// The games with comments as long as possible, which take much longer still.
+const LONG_GAMES: u64 = 24;
+const MOST_EDITS_OF_A_LONG_GAME: usize = 10;
 
 /// The games that the edits start from and take notes and lines from. A very deep one is added,
 /// which the one with a late comment meets in its deepest line. None has an empty comment behind a
@@ -78,6 +82,16 @@ fn deep_source() -> String {
     )
 }
 
+/// Games with a comment as long as possible. Without the variation beside it, or as the main line,
+/// it needs a mark, and the evaluation in the other one can become longer.
+fn long_sources() -> [String; 2] {
+    let fill = long_text("", "é", LIMIT - 20);
+    [
+        format!("1. e4 (1. d4 d5) {{{fill}[%eval 1] is enough. }} 1... e5 2. Nf3 *\n"),
+        format!("1. e4 {{[%eval 1] {fill}an edge. }} 1... e5 (1... c5 2. c3) 2. Nf3 *\n"),
+    ]
+}
+
 fn game(source: &str) -> Game {
     read_single_game(source.as_bytes()).unwrap()
 }
@@ -90,17 +104,27 @@ struct Step {
     seed: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Usual,
+    Deep,
+    Long,
+}
+
 impl Step {
     /// Any edit, or in a deep game one that depends on the depth.
-    fn choose(random: &mut Random, is_deep: bool) -> Self {
+    fn choose(random: &mut Random, kind: Kind) -> Self {
         let of_depth = |edit: Edit, outcomes: &str| {
             edit == Edit::GoTo || edit.is_navigation() || outcomes.contains("TooDeep")
         };
         let all = EDITS.iter();
-        let all = all.filter(|(edit, _, outcomes)| !is_deep || of_depth(*edit, outcomes));
-        let all: Vec<Edit> = all
+        let all = all.filter(|(edit, _, outcomes)| kind != Kind::Deep || of_depth(*edit, outcomes));
+        let mut all: Vec<Edit> = all
             .flat_map(|(edit, count, _)| vec![*edit; *count])
             .collect();
+        if kind == Kind::Long {
+            all = EDITS_OF_A_LONG_GAME.to_vec();
+        }
         Self {
             edit: all[random.below(u16::try_from(all.len()).unwrap())],
             seed: random.number(),
@@ -109,8 +133,8 @@ impl Step {
 }
 
 /// Plays a story from the start. Returns what was tried, or the story up to the first difference.
-fn tell(source: &str, others: &[Game], steps: &[Step]) -> Result<Tally, String> {
-    let mut session = Session::new(game(source), others.to_vec());
+fn tell(source: &str, others: &[Game], steps: &[Step], kind: Kind) -> Result<Tally, String> {
+    let mut session = Session::new(game(source), others.to_vec(), kind);
     let told = catch_unwind(AssertUnwindSafe(|| {
         session.compare()?;
         session.compare_written()?;
@@ -125,16 +149,17 @@ fn tell(source: &str, others: &[Game], steps: &[Step]) -> Result<Tally, String> 
         Err(_) => "a panic, which is printed above".to_owned(),
     };
     Err(format!(
-        "{source}\n{}\n\n{difference}",
+        "{}\n{}\n\n{difference}",
+        shortened(source),
         session.story.join("\n")
     ))
 }
 
 /// Leaves out edits as long as the story still shows a difference. Returns nothing if the
 /// difference does not come up again.
-fn reduced(source: &str, others: &[Game], mut steps: Vec<Step>) -> Option<String> {
+fn reduced(source: &str, others: &[Game], mut steps: Vec<Step>, kind: Kind) -> Option<String> {
     let mut source = source;
-    if tell(SOURCES[0], others, &steps).is_err() {
+    if tell(SOURCES[0], others, &steps, kind).is_err() {
         source = SOURCES[0];
     }
     let mut length = steps.len().div_ceil(2);
@@ -143,7 +168,7 @@ fn reduced(source: &str, others: &[Game], mut steps: Vec<Step>) -> Option<String
         while start < steps.len() {
             let mut fewer = steps.clone();
             fewer.drain(start..steps.len().min(start + length));
-            if tell(source, others, &fewer).is_err() {
+            if tell(source, others, &fewer, kind).is_err() {
                 steps = fewer;
             } else {
                 start += length;
@@ -151,7 +176,7 @@ fn reduced(source: &str, others: &[Game], mut steps: Vec<Step>) -> Option<String
         }
         length /= 2;
     }
-    tell(source, others, &steps).err()
+    tell(source, others, &steps, kind).err()
 }
 
 fn number(name: &str, usual: u64) -> u64 {
@@ -173,51 +198,83 @@ fn the_plain_reader_and_the_library_read_the_same_games() {
     }
 }
 
-#[test]
-fn random_edits_give_the_same_game_as_a_simple_model() {
-    let deep = deep_source();
-    let sources: Vec<&str> = SOURCES.into_iter().chain([deep.as_str()]).collect();
-    let others: Vec<Game> = sources.iter().map(|source| game(source)).collect();
+/// Tells a story for each seed and adds up what happened. Returns nothing if only some of the usual
+/// stories were asked for, in which something can be missing.
+fn tell_all<'source>(
+    usual: u64,
+    story: impl Fn(&mut Random, u64) -> (&'source str, &'source [Game], usize, Kind),
+) -> Option<Tally> {
     let first = number("RANDOM_EDITS_SEED", 1);
-    let games = number("RANDOM_EDITS_GAMES", GAMES);
+    let games = number("RANDOM_EDITS_GAMES", usual);
     let mut tally = Tally::new();
     for seed in first..first + games {
         let mut random = Random(seed);
-        let is_deep = seed % 8 == 0;
-        let (source, others, edits) = if is_deep {
-            let met = &others[others.len() - 3..];
-            (deep.as_str(), met, EDITS_OF_A_DEEP_GAME)
-        } else {
-            (SOURCES[random.below(11)], &others[..], EDITS_OF_A_GAME)
-        };
+        let (source, others, edits, kind) = story(&mut random, seed);
         let steps: Vec<_> = (0..edits)
-            .map(|_| Step::choose(&mut random, is_deep))
+            .map(|_| Step::choose(&mut random, kind))
             .collect();
-        let difference = match tell(source, others, &steps) {
+        let difference = match tell(source, others, &steps, kind) {
             Ok(seen) => {
                 for (key, count) in seen {
                     *tally.entry(key).or_default() += count;
                 }
                 String::new()
             }
-            Err(whole) => reduced(source, others, steps).unwrap_or(whole),
+            Err(whole) => reduced(source, others, steps, kind).unwrap_or(whole),
         };
         assert!(
             difference.is_empty(),
             "seed {seed}, repeat it with RANDOM_EDITS_SEED={seed} RANDOM_EDITS_GAMES=1\n{difference}"
         );
     }
-    if games < GAMES {
-        return;
-    }
-    let edits = EDITS.iter().flat_map(|(edit, _, outcomes)| {
-        let outcomes = outcomes.split(' ');
-        outcomes.map(move |outcome| (format!("{edit:?}"), outcome.to_owned()))
-    });
-    let expected = edits.chain(WRITTEN.map(|what| ("written".to_owned(), what.to_owned())));
+    (games >= usual).then_some(tally)
+}
+
+fn assert_seen(tally: &Tally, expected: impl Iterator<Item = (String, String)>) {
     let missing: Vec<_> = expected.filter(|key| !tally.contains_key(key)).collect();
     assert!(
         missing.is_empty(),
         "{missing:?} never came up in {tally:#?}"
     );
+}
+
+#[test]
+fn random_edits_give_the_same_game_as_a_simple_model() {
+    let deep = deep_source();
+    let sources: Vec<&str> = SOURCES.into_iter().chain([deep.as_str()]).collect();
+    let others: Vec<Game> = sources.iter().map(|source| game(source)).collect();
+    let tally = tell_all(GAMES, |random, seed| {
+        if seed % 8 == 0 {
+            let met = &others[others.len() - 3..];
+            (deep.as_str(), met, EDITS_OF_A_DEEP_GAME, Kind::Deep)
+        } else {
+            let source = SOURCES[random.below(11)];
+            (source, &others[..], EDITS_OF_A_GAME, Kind::Usual)
+        }
+    });
+    let edits = EDITS.iter().flat_map(|(edit, _, outcomes)| {
+        let outcomes = outcomes.split(' ');
+        outcomes.map(move |outcome| (format!("{edit:?}"), outcome.to_owned()))
+    });
+    let written = WRITTEN.map(|what| ("written".to_owned(), what.to_owned()));
+    if let Some(tally) = tally {
+        assert_seen(&tally, edits.chain(written));
+    }
+}
+
+/// Whatever an edit leaves behind can be written and is read again unchanged, also if the text of a
+/// comment has no byte to spare.
+#[test]
+fn random_edits_of_the_longest_comments_can_be_written() {
+    let sources = long_sources();
+    let others = sources.each_ref().map(|source| game(source));
+    let tally = tell_all(LONG_GAMES, |random, _| {
+        let source = &sources[random.below(2)];
+        let edits = 1 + random.below(u16::try_from(MOST_EDITS_OF_A_LONG_GAME).unwrap());
+        (source, &others, edits, Kind::Long)
+    });
+    if let Some(tally) = tally {
+        let full = FULL.map(|(what, _)| ("written".to_owned(), what.to_owned()));
+        assert_seen(&tally, full.into_iter());
+    }
 }

@@ -12,7 +12,7 @@ use zobrist_core::editor::{
 use zobrist_core::game::{Game, MAX_VARIATION_DEPTH, MainLine, Move, Outcome};
 use zobrist_core::rules::{ChessPosition, Coordinates, WrittenPosition};
 
-use crate::comments::{self, Kind};
+use crate::comments::{self, Kind, LIMIT};
 
 /// The tags that the editor can set, in the order of the PGN roster.
 pub const ROSTER: [&str; 6] = ["Event", "Site", "Date", "Round", "White", "Black"];
@@ -732,7 +732,7 @@ impl Model {
     }
 
     pub fn set_comment(&mut self, text: &str) -> Result<bool, AnnotationError> {
-        if text.contains(['}', '\u{feff}']) {
+        if !is_writable(text.trim()) {
             return Err(AnnotationError::InvalidComment);
         }
         self.edit(|state| {
@@ -746,7 +746,7 @@ impl Model {
                 comments::shape_commands(&comments::shapes(&all)),
             ];
             *comments = comments::joined(&parts.concat());
-            Ok(())
+            refuse_unwritable(comments)
         })
     }
 
@@ -756,7 +756,7 @@ impl Model {
             let text = comments::without(comments, Kind::is_shape);
             let parts = [vec![text], comments::shape_commands(shapes)];
             *comments = comments::joined(&parts.concat());
-            Ok(())
+            refuse_unwritable(comments)
         })
     }
 
@@ -769,7 +769,7 @@ impl Model {
     ) -> Result<bool, AnnotationError> {
         let text = text.trim().to_owned();
         let is_plain = comments::hidden(slice::from_ref(&text), |_| true).is_empty();
-        if text.contains(['}', '\u{feff}']) || !is_plain {
+        if !is_writable(&text) || !is_plain {
             return Err(AnnotationError::InvalidComment);
         }
         self.edit(|state| {
@@ -801,7 +801,7 @@ impl Model {
             for comment in comments::joined(&parts) {
                 comments.insert(first, comment);
             }
-            Ok(())
+            refuse_unwritable(comments)
         })
     }
 
@@ -825,7 +825,7 @@ impl Model {
 
     pub fn mark_novelty(&mut self, ply: usize, comment: &str) -> Result<bool, AnnotationError> {
         let comment = comment.trim().to_owned();
-        if comment.contains(['}', '\u{feff}']) {
+        if !is_writable(&comment) {
             return Err(AnnotationError::InvalidComment);
         }
         self.edit(|state| {
@@ -1048,6 +1048,16 @@ impl Model {
             result: Outcome::Unknown,
         }
     }
+}
+
+/// Whether PGN can hold the comment. No other text of these tests has a byte order mark.
+fn is_writable(comment: &str) -> bool {
+    !comment.contains(['}', '\u{feff}']) && comment.len() <= LIMIT
+}
+
+fn refuse_unwritable(comments: &[String]) -> Result<(), AnnotationError> {
+    let all = comments.iter().all(|comment| is_writable(comment));
+    all.then_some(()).ok_or(AnnotationError::InvalidComment)
 }
 
 fn bare(played: Move) -> Node {

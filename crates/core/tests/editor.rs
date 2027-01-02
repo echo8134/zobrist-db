@@ -1209,7 +1209,7 @@ fn refused_annotations_preserve_the_place_and_the_game() -> io::Result<()> {
     assert_state(&editor, &[], original)?;
 
     editor.go_to(Place(vec![0])).unwrap();
-    let too_long = "x".repeat((1 << 20) + 1);
+    let too_long = "x".repeat((1 << 21) + 1);
     for text in ["contains }", "contains \u{feff}[", &too_long] {
         assert_eq!(
             editor.set_comment(text),
@@ -1700,7 +1700,7 @@ fn typed_shape_commands_extend_the_shapes_in_order_without_duplicates() -> io::R
 
 #[test]
 fn refuses_shape_and_text_edits_when_the_combined_comment_is_too_long() -> io::Result<()> {
-    let text = "x".repeat(1 << 20);
+    let text = "x".repeat(1 << 21);
     let mut shapes = Shapes::default();
     shapes.add_square(square(Green, at("d4")));
     let mut editor = open("1. e4 *")?;

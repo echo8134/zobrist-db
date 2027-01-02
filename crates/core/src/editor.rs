@@ -777,8 +777,7 @@ impl GameEditor {
                 0..comments.len()
             };
             let comment = crate::comment::with_recorded_commands(text, &comments[range.clone()]);
-            validate_comment(&crate::comment::movetext(&comment, before))
-                .map_err(|_| AnnotationError::InvalidComment)?;
+            validate_comment(&comment).map_err(|_| AnnotationError::InvalidComment)?;
             comments.splice(range, (!comment.is_empty()).then_some(comment));
             Ok(())
         })
@@ -798,8 +797,7 @@ impl GameEditor {
                 .ok_or(AnnotationError::InvalidComment)?;
         }
         for comment in comments {
-            validate_comment(&crate::comment::movetext(comment, false))
-                .map_err(|_| AnnotationError::InvalidComment)?;
+            validate_comment(comment).map_err(|_| AnnotationError::InvalidComment)?;
         }
         self.replace_state(next);
         Ok(())

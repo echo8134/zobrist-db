@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 
-use zobrist_core::comment::MoveReadings;
+use zobrist_core::comment::{Evaluation, MoveReadings};
 use zobrist_core::editor::{AnnotationError, EditableTag, GameEditor, Place, TagError};
 use zobrist_core::game::{Game, GameBuilder, MainLine, Outcome, Tag, pgn_year};
 use zobrist_core::pgn::{Entry, Reason, read_games, read_single_game, write_game};
@@ -21,8 +21,9 @@ mod letters;
 
 use letters::{Cuts, LETTERS, ending_with, with_another_letter};
 
-/// The most bytes of a comment, and of a tag from its bracket to the closing quote.
-const COMMENT: usize = 1_048_576;
+/// The most bytes of a comment in UTF-8 without a mark, and of a tag from its bracket to the closing
+/// quote.
+const COMMENT: usize = 2_097_152;
 const TAG: usize = 131_072;
 /// What the reader takes from its source at once.
 const BUFFER: usize = 8192;
@@ -45,6 +46,14 @@ fn written(game: &Game) -> Option<String> {
     let mut pgn = Vec::new();
     write_game(game, &mut pgn).ok()?;
     Some(String::from_utf8(pgn).unwrap())
+}
+
+/// The game can be written, and is the same when it is read again.
+#[track_caller]
+fn assert_kept(game: &Game) {
+    let pgn = written(game).unwrap();
+    let again = read_single_game(pgn.as_bytes()).unwrap();
+    assert!(again == *game, "another game of {} bytes", pgn.len());
 }
 
 /// The games with their first problem and the text that the reader passed over.
@@ -86,7 +95,7 @@ impl Read for Pieces<'_> {
 }
 
 #[test]
-fn a_comment_holds_a_mebibyte_of_any_letters_and_no_byte_more() {
+fn a_comment_holds_two_mebibytes_of_any_letters_and_no_byte_more() {
     let first = Place(vec![0]);
     let mut cuts = Cuts::default();
     for letter in ['x', 'é', '棋', '🙂'] {
@@ -133,22 +142,96 @@ fn a_comment_holds_a_mebibyte_of_any_letters_and_no_byte_more() {
 }
 
 #[test]
-fn a_comment_before_a_move_leaves_room_for_its_mark() {
-    let room = COMMENT - "[%zobrist before] ".len();
-    for letter in ['x', 'é', '棋', '🙂'] {
-        for (length, accepted) in [
-            (room, Ok(())),
-            (room + 1, Err(AnnotationError::InvalidComment)),
-        ] {
-            let text = ending_with(letter, length);
-            let mut editor = GameEditor::new(read_single_game(b"1. e4 e5 *").unwrap());
-            let place = Place(vec![0, 0]);
-            assert_eq!(editor.set_comment_before_at(&place, &text), accepted);
-            let pgn = written(editor.game()).unwrap();
-            let again = read_single_game(pgn.as_bytes()).unwrap();
-            assert!(again == *editor.game(), "{letter} {length}");
-            assert_eq!(pgn.len() > length, accepted.is_ok());
+fn a_mark_takes_no_room_from_a_comment() {
+    let (first, second) = (Place(vec![0]), Place(vec![0, 0]));
+    for start in ["", "[%zobrist before] ", "[%zobrist literal] "] {
+        for letter in ['x', 'é', '棋', '🙂'] {
+            for fits in [true, false] {
+                let length = COMMENT + usize::from(!fits) - start.len();
+                let text = format!("{start}{}", ending_with(letter, length));
+                let edits: [Edit; 4] = [
+                    |editor, _, text| editor.set_comment(text),
+                    |editor, _, text| editor.mark_novelty(0, text),
+                    GameEditor::set_move_comment_at,
+                    GameEditor::set_comment_before_at,
+                ];
+                for (number, edit) in edits.into_iter().enumerate() {
+                    let mut editor = GameEditor::new(read_single_game(b"1. e4 e5 *").unwrap());
+                    editor.go_to(first.clone()).unwrap();
+                    let answer = edit(&mut editor, &second, &text);
+                    assert_eq!(answer.is_ok(), fits, "{number} {start}{letter}");
+                    assert_eq!(editor.game().counts().comments, usize::from(fits));
+                    assert_kept(editor.game());
+                }
+            }
         }
+    }
+}
+
+#[test]
+fn a_comment_that_needs_a_mark_later_can_still_be_written() {
+    for start in ["", "[%zobrist before] ", "[%zobrist literal] "] {
+        let text = format!("{start}{}", ending_with('é', COMMENT - start.len()));
+        let mark = if start.is_empty() {
+            ""
+        } else {
+            "[%zobrist literal] "
+        };
+        let source = format!("1. e4 (1. d4) {{{mark}{text}}} 1... e5 *");
+        let edits: [fn(&mut GameEditor, &Place) -> _; 2] =
+            [GameEditor::delete_variation_at, GameEditor::promote_at];
+        for edit in edits {
+            let mut editor = GameEditor::new(read_single_game(source.as_bytes()).unwrap());
+            edit(&mut editor, &Place(vec![1])).unwrap();
+            assert_eq!(editor.game().counts().comments, 1);
+            assert!(written(editor.game()).is_some_and(|pgn| pgn.contains(&text)));
+            assert_kept(editor.game());
+        }
+    }
+}
+
+#[test]
+fn a_comment_of_another_encoding_counts_as_it_is_written_later() {
+    // Each letter takes one byte in the file and two bytes in UTF-8.
+    for (count, fits) in [(COMMENT / 2, true), (COMMENT / 2 + 1, false)] {
+        for (end, reason) in [("} e5 *", None), ("", Some(Reason::UnclosedComment))] {
+            let source = [b"1. e4 {", &vec![0xe9; count][..], end.as_bytes()].concat();
+            let (read, problem, _) = read(&source[..]).remove(0);
+            let too_long = (!fits).then_some(Reason::CommentTooLong);
+            assert_eq!(problem, too_long.or(reason));
+            assert_eq!(read.counts().comments, usize::from(fits));
+            assert_kept(&read);
+        }
+    }
+}
+
+#[test]
+fn a_comment_that_an_evaluation_makes_too_long_is_divided() {
+    let longer = Evaluation::Centipawns(-1040);
+    for (before, behind) in [("", "é"), ("é", ""), ("é ", " é"), ("é", "é")] {
+        let room = COMMENT - before.len() - behind.len() - "[%eval 0.3]".len();
+        let fill = ending_with('é', room);
+        let (before, behind) = if behind.is_empty() {
+            (format!("{before}{fill}"), behind.to_owned())
+        } else {
+            (before.to_owned(), format!("{behind}{fill}"))
+        };
+        let text = format!("{before}[%eval 0.3]{behind}");
+        assert_eq!(text.len(), COMMENT);
+        let mut editor = GameEditor::new(game("", &text));
+        editor.record_evaluations(&[Some(longer)]);
+        let pieces = [before.trim(), "[%eval -10.40]", behind.trim()];
+        let pieces: Vec<&str> = pieces
+            .into_iter()
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        assert!(
+            comments(editor.game()) == pieces,
+            "{} {}",
+            before.len(),
+            behind.len()
+        );
+        assert_kept(editor.game());
     }
 }
 
