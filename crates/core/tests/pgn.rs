@@ -436,6 +436,54 @@ fn reads_a_tag_value_of_40000_bytes() {
 }
 
 #[test]
+fn a_comment_reads_the_same_with_both_line_ends() {
+    let longest = "x\n".repeat(1 << 20);
+    let longest = longest.trim_end();
+    let comments = [
+        ("{one\ntwo}", "one\ntwo"),
+        ("{one\n\n\ntwo\n three}", "one\n\n\ntwo\n three"),
+        ("{\none\n}", "one"),
+        ("{one \n two}", "one \n two"),
+        (
+            "{[%zobrist literal] \n[%zobrist before] one\ntwo}",
+            "[%zobrist before] one\ntwo",
+        ),
+        ("{one\n\u{feff}[two}", "one\n[two"),
+        ("{one\ntwo", "one\ntwo"),
+        ("; one\n", "one"),
+        (&format!("{{{longest}}}"), longest),
+        // A carriage return that ends no line is text.
+        ("{one\rtwo\r\rthree}", "one\rtwo\r\rthree"),
+        ("; one\rtwo\n", "one\rtwo"),
+        // Some programs put a second one before a line end. Kept, it would end a line in the
+        // written game.
+        ("{one\r\ntwo\r\r\nthree}", "one\ntwo\nthree"),
+        ("{one\r\u{feff}[two}", "one\n[two"),
+    ];
+    let comments = comments.map(|(written, text)| (written.to_owned(), text.to_owned()));
+    // The reader takes a comment in pieces, so a line end can fall between two of them.
+    let shifted = (1..=8).map(|length| {
+        let shift = "a".repeat(length);
+        (format!("{{{shift}\n\nb}}"), format!("{shift}\n\nb"))
+    });
+    for (written, text) in comments.into_iter().chain(shifted) {
+        let source = format!("1. e4 {written}");
+        let shown = &source[..source.len().min(60)];
+        for source in [source.clone(), source.replace('\n', "\r\n")] {
+            let entries = read(source.as_bytes()).unwrap();
+            let (game, _) = split(&entries[0]).unwrap();
+            let e4 = game.steps().next().unwrap();
+            assert!(e4.node().comments_after() == [text.as_str()], "{shown:?}");
+
+            let mut bytes = Vec::new();
+            pgn::write_game(game, &mut bytes).unwrap();
+            let again = read(&bytes).unwrap();
+            assert!(split(&again[0]) == Some((game, None)), "{shown:?}");
+        }
+    }
+}
+
+#[test]
 fn keeps_a_comment_of_exactly_the_length_limit_whole() {
     let long = "a".repeat(1 << 21);
     let entries = read(format!("1. e4 {{{long}}} *\n").as_bytes()).unwrap();

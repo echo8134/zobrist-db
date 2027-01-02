@@ -231,7 +231,7 @@ impl Database {
         if numbers.is_empty() {
             return Ok(Vec::new());
         }
-        match index.find(target)? {
+        match index.find(self, target)? {
             Games::Candidates(candidates) => {
                 let mut numbers = numbers.to_vec();
                 numbers.retain(|number| candidates.binary_search(&(number - 1)).is_ok());

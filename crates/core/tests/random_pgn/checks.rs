@@ -281,7 +281,7 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
         *tally.entry("a text that is one complete game").or_default() += 1;
     }
     if is_complete {
-        if !same_games(text, all, &complete, &listed) {
+        if !agree(text, &complete, all) {
             let details = format!("{complete:?}\nlist: {all:?}");
             return Err(("other games from the reader of complete games", details));
         }
@@ -292,66 +292,62 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
     Ok(())
 }
 
-// A file keeps an unfinished tag in front of a game as separate stray text. The
-// complete reader reports it with the game. Compare the game even then, and check
-// the exact ranges and reports again with just those fragments blanked out.
-fn same_games(text: &[u8], all: &[Entry], complete: &[Entry], listed: &[&Entry]) -> bool {
-    let strict = games(complete);
-    if strict == listed {
-        return true;
-    }
-    let mut blanked = text.to_vec();
-    for (entry, file) in strict.iter().zip(listed) {
-        if entry == file {
-            continue;
-        }
-        let Entry::Game {
+/// Whether the reader of complete games finds what the reader of a file lists. Only one thing may
+/// differ: a piece that begins with `[` in front of a game, such as a tag that is cut off. The
+/// reader of a file can list it as text between games, so that it stays when the game is replaced.
+/// The other one then has to report it with the game. With empty lines in its place, both agree on
+/// everything.
+fn agree(text: &[u8], complete: &[Entry], all: &[Entry]) -> bool {
+    let (found, listed) = (games(complete), games(all));
+    let mut without_pieces = text.to_vec();
+    let mut games_before = Vec::new();
+    for entry in all {
+        if let Entry::StrayText {
+            after_game,
             range,
-            left_out,
-            game,
-            number,
-            problem,
+            escaped: false,
         } = entry
-        else {
-            return false;
-        };
-        let end = |range: &Option<std::ops::Range<u64>>| range.as_ref().map(|r| r.end);
-        if !left_out.to_string().starts_with("skipped text \"[")
-            || !matches!(file,
-            Entry::Game { game: kept, number: n, problem: p, range: other, .. }
-                if (game, number, problem, end(range)) == (kept, n, p, end(other)))
         {
-            return false;
-        }
-        let mut found = false;
-        for item in all {
-            if let Entry::StrayText {
-                range: part,
-                escaped: false,
-                after_game,
-            } = item
-                && after_game + 1 == *number
-            {
-                let [a, b] = [part.start, part.end].map(|i| usize::try_from(i).unwrap());
-                if blanked[a] == b'[' {
-                    found |= range.as_ref().is_none_or(|r| part.start == r.start);
-                    // Preserve a game boundary even when only a byte order mark
-                    // before the bracket separated the two games.
-                    let start = text[..a]
-                        .strip_suffix(b"\xef\xbb\xbf")
-                        .map_or(a, <[u8]>::len);
-                    blanked[start..b].fill(b'\n');
-                }
+            let range = usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap();
+            if text[range.clone()].starts_with(b"[") {
+                // A byte order mark in front of it belongs to it.
+                let before = &text[..range.start];
+                let start = before.strip_suffix(b"\xef\xbb\xbf").unwrap_or(before).len();
+                without_pieces[start..range.end].fill(b'\n');
+                games_before.push(*after_game);
             }
         }
-        if !found {
-            return false;
-        }
+    }
+    if games_before.is_empty() {
+        return found == listed;
     }
     let mut again = Vec::new();
-    strict.len() == listed.len()
-        && read_complete_games(&blanked[..], |entry| again.push(entry)).is_ok()
-        && games(&again) == listed
+    let is_complete = read_complete_games(&without_pieces[..], |entry| again.push(entry)).is_ok();
+    let mut expected: Vec<_> = listed.iter().map(|entry| (*entry).clone()).collect();
+    for (expected, found) in expected.iter_mut().zip(&found) {
+        if let (
+            Entry::Game {
+                range, left_out, ..
+            },
+            Entry::Game {
+                number,
+                range: reported_range,
+                left_out: reported,
+                ..
+            },
+        ) = (expected, *found)
+            && games_before.contains(&(number - 1))
+        {
+            if reported.is_empty() {
+                return false;
+            }
+            left_out.clone_from(reported);
+            if let (Some(range), Some(reported)) = (range, reported_range) {
+                range.start = reported.start;
+            }
+        }
+    }
+    is_complete && games(&again) == listed && found.into_iter().eq(&expected)
 }
 
 fn note(all: &[Entry], tally: &mut Tally) {

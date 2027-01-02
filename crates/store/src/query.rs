@@ -780,7 +780,7 @@ impl Database {
             if chosen.is_some() {
                 matches = Some(Selection::none(usize::try_from(piece.games()).ok()?));
             }
-            let found = match piece.find(request.target).ok()? {
+            let found = match piece.find(self, request.target).ok()? {
                 Games::Common(list) => self.compare_listed(piece, &list, request, matches.as_mut()),
                 Games::Candidates(games) => {
                     self.compare_candidates(piece, &games, request, matches.as_mut())

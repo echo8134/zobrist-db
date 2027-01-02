@@ -103,7 +103,7 @@ impl Database {
         parent: &mut Parent,
     ) -> Result<(), OpenError> {
         let mut replayed = Vec::new();
-        let common = match index.find(position)? {
+        let common = match index.find(self, position)? {
             Games::Candidates(games) => {
                 replayed = games;
                 false
@@ -113,7 +113,7 @@ impl Database {
                 // one of these moves after a later one has the position after that move too.
                 let next = list.played(position)?;
                 let next: Vec<_> = next.into_iter().map(|next| Some(next?.0)).collect();
-                parent.reached.total += list.count;
+                parent.reached.total += list.total;
                 for (next, [games, ..]) in next.iter().zip(&list.counts) {
                     if let Some(game::Move::Legal(played)) = next {
                         parent.continued.total += games;
@@ -125,7 +125,7 @@ impl Database {
                 for played in parent.moves.keys() {
                     let mut child = position.clone();
                     child.play(*played);
-                    let mut children = index.games_with(&child)?.into_iter().peekable();
+                    let mut children = index.games_with(self, &child)?.into_iter().peekable();
                     let played = Some(game::Move::Legal(*played));
                     index.visit_all(&list, |game| {
                         while children.next_if(|number| *number < game.number).is_some() {}
