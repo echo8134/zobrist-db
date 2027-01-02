@@ -1,0 +1,23 @@
+name: Test gap
+description: A kind of fault that our tests do not notice, or a check that claims more than it does.
+labels: ["test gap"]
+body:
+  - type: textarea
+    id: gap
+    attributes:
+      label: What slips through
+      description: The kind of fault, in general. Never the patch of a planted fault from a round that is still running.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: How we know
+      description: The commit, which sets of tests ran (tests beside the code, crash tests, second checker) and what each reported.
+    validations:
+      required: true
+  - type: textarea
+    id: closing
+    attributes:
+      label: What would notice it
+      description: The test or check that should exist. It counts once it fails on a fault of this kind and passes on the clean code.
