@@ -2,6 +2,7 @@
 
 use std::{borrow::Cow, fmt, ops::Range};
 
+use crate::pgn::MAX_COMMENT_LENGTH;
 use crate::shapes::Shapes;
 
 pub(crate) const BEFORE: &str = "[%zobrist before] ";
@@ -254,17 +255,25 @@ pub(crate) fn set_evaluation(comments: &mut Vec<String>, evaluation: Evaluation)
 }
 
 /// Replaces the first command of the same kind, which is the one that readers show, or adds one.
-/// `is_current` answers for a command of that kind whether it already holds the value.
+/// `is_current` answers for a command of that kind whether it already holds the value. A comment
+/// that gets too long is divided at the command.
 fn set_command(
     comments: &mut Vec<String>,
     replacement: String,
     is_current: impl Fn(&str) -> Option<bool>,
 ) {
-    for comment in &mut *comments {
+    for (slot, comment) in comments.iter_mut().enumerate() {
         let first = commands(comment).find_map(|(range, body)| Some((range, is_current(body)?)));
         if let Some((range, current)) = first {
-            if !current {
+            if current {
+                // Nothing changes.
+            } else if comment.len() - range.len() + replacement.len() <= MAX_COMMENT_LENGTH {
                 comment.replace_range(range, &replacement);
+            } else {
+                let before = comment[..range.start].trim().to_owned();
+                let behind = comment[range.end..].trim().to_owned();
+                let pieces = [before, replacement, behind].into_iter();
+                comments.splice(slot..=slot, pieces.filter(|piece| !piece.is_empty()));
             }
             return;
         }

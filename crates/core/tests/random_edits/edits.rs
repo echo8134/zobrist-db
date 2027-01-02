@@ -8,11 +8,11 @@ use zobrist_core::pgn::write_game;
 use zobrist_core::rules::{CastlingRules, Coordinates, WrittenPosition};
 use zobrist_core::shapes::split;
 
-use crate::comments::without;
+use crate::comments::{LIMIT, without};
 use crate::model::{Content, EVALUATIONS, Model, Node, ROSTER};
 use crate::random::Random;
-use crate::session::{Session, shape_names};
-use crate::{SOURCES, Step, game};
+use crate::session::{Session, shape_names, shortened};
+use crate::{Kind, SOURCES, Step, game};
 
 const COMMENTS: [&str; 20] = [
     "",
@@ -35,6 +35,16 @@ const COMMENTS: [&str; 20] = [
     "[%clk 0:05:07] [%eval 1] x [%clk 1:02:03] [%eval #3]",
     "[ %clk 1:02:03] ]",
     "[%unknown 3] [%csl]",
+];
+
+/// How a comment of the longest kind begins. Some of these starts are marks or commands.
+const STARTS_OF_LONG_COMMENTS: [&str; 6] = [
+    "",
+    "",
+    "[%zobrist before] ",
+    "[%zobrist literal] ",
+    "[%eval 0.50,20] ",
+    "[%clk 1:02:03] [%csl Ge4] ",
 ];
 
 /// What a player types as a time, and how PGN writes it. An empty time takes it away.
@@ -207,6 +217,30 @@ pub const EDITS: [(Edit, usize, &str); 32] = [
     (Edit::Reopen, 1, "kept"),
 ];
 
+/// The edits that write comments, or that change what stands around one.
+pub const EDITS_OF_A_LONG_GAME: [Edit; 20] = [
+    Edit::Play,
+    Edit::AddNotes,
+    Edit::SetComment,
+    Edit::SetComment,
+    Edit::SetShapes,
+    Edit::SetCommentAt,
+    Edit::SetCommentBefore,
+    Edit::SetCommentBefore,
+    Edit::ChangeOneComment,
+    Edit::SetTimes,
+    Edit::MarkNovelty,
+    Edit::MarkMistake,
+    Edit::TakeBackMistakes,
+    Edit::RecordEvaluations,
+    Edit::RecordEvaluations,
+    Edit::Promote,
+    Edit::DeleteVariation,
+    Edit::DeleteVariation,
+    Edit::Undo,
+    Edit::GoTo,
+];
+
 impl Edit {
     /// Whether the edit is a step in the history or the game, which answers whether there was one.
     pub fn is_navigation(self) -> bool {
@@ -244,9 +278,16 @@ fn names(line: &[Coordinates]) -> String {
 fn written(game: &Game) -> String {
     let mut pgn = Vec::new();
     match write_game(game, &mut pgn) {
-        Ok(()) => String::from_utf8(pgn).unwrap(),
-        Err(_) => format!("{game:?}"),
+        Ok(()) => shortened(&String::from_utf8(pgn).unwrap()),
+        Err(_) => shortened(&format!("{game:?}")),
     }
+}
+
+/// A text with this start and as many bytes, most of them in letters like this one.
+pub fn long_text(start: &str, letter: &str, length: usize) -> String {
+    let room = length - start.len();
+    let fill = "x".repeat(room % letter.len());
+    format!("{start}{fill}{}", letter.repeat(room / letter.len()))
 }
 
 impl Session {
@@ -282,6 +323,18 @@ impl Session {
             }
             Edit::Reopen => self.reopen(),
         })
+    }
+
+    /// The text of a comment. In a long game it is often as long as a comment may be, a little
+    /// shorter or one byte longer.
+    fn choose_text(&self, random: &mut Random) -> String {
+        if !self.is_long || random.below(3) == 0 {
+            return COMMENTS[random.below(20)].to_owned();
+        }
+        let start = STARTS_OF_LONG_COMMENTS[random.below(6)];
+        let letter = ["x", "é", "棋", "🙂"][random.below(4)];
+        let length = [LIMIT, LIMIT, LIMIT - 1, LIMIT - 12, LIMIT + 1][random.below(5)];
+        long_text(start, letter, length)
     }
 
     fn step(&mut self, edit: Edit) -> Answers {
@@ -358,13 +411,13 @@ impl Session {
     }
 
     fn comment_here(&mut self, edit: Edit, random: &mut Random) -> Answers {
-        let text = COMMENTS[random.below(20)];
-        self.story.push(format!("{edit:?} {text:?}"));
+        let text = self.choose_text(random);
+        self.story.push(format!("{edit:?} {:?}", shortened(&text)));
         if edit == Edit::SetComment {
-            let editor = self.editor.set_comment(text);
-            answers(&editor, &self.model.set_comment(text).map(|_| ()))
+            let editor = self.editor.set_comment(&text);
+            answers(&editor, &self.model.set_comment(&text).map(|_| ()))
         } else {
-            let (_, shapes) = split(text);
+            let (_, shapes) = split(&text);
             let editor = self.editor.set_shapes(&shapes);
             let model = self.model.set_shapes(&shape_names(&shapes));
             answers(&editor, &model.map(|_| ()))
@@ -374,12 +427,13 @@ impl Session {
     fn comment_at(&mut self, edit: Edit, random: &mut Random) -> Answers {
         let has_several = |node: &Node| node.before.len().max(node.after.len()) > 1;
         let place = self.choose_place_with(random, |_, node| has_several(node));
-        let text = COMMENTS[random.below(20)];
+        let text = self.choose_text(random);
         let is_one = edit == Edit::ChangeOneComment;
         let number = random.below(4).checked_sub(1).filter(|_| is_one);
         let is_before = edit == Edit::SetCommentBefore || is_one && random.below(2) == 0;
         self.story.push(format!(
-            "{edit:?} {place:?}, before {is_before}, number {number:?}, {text:?}"
+            "{edit:?} {place:?}, before {is_before}, number {number:?}, {:?}",
+            shortened(&text)
         ));
         let node = self.model.now.game.node_at(&place);
         let is_behind_hidden = node
@@ -387,15 +441,15 @@ impl Session {
             .is_some_and(|(node, number)| is_behind_hidden(node, is_before, number));
         let (at, editor) = (Place(place.clone()), &mut self.editor);
         let editor = if is_one {
-            editor.edit_move_comment(&at, text, is_before, number)
+            editor.edit_move_comment(&at, &text, is_before, number)
         } else if is_before {
-            editor.set_comment_before_at(&at, text)
+            editor.set_comment_before_at(&at, &text)
         } else {
-            editor.set_move_comment_at(&at, text)
+            editor.set_move_comment_at(&at, &text)
         };
         let model = self
             .model
-            .edit_move_comment(&place, text, is_before, number);
+            .edit_move_comment(&place, &text, is_before, number);
         if is_behind_hidden && model.is_ok() {
             self.count("ChangeOneComment", "behind-hidden");
         }
@@ -420,12 +474,13 @@ impl Session {
     }
 
     fn mark_novelty(&mut self, random: &mut Random) -> Answers {
-        let (ply, text) = (random.below(3), COMMENTS[random.below(20)]);
+        let (ply, text) = (random.below(3), self.choose_text(random));
         let node = self.model.now.game.moves.get(ply);
         let known = node.and_then(|node| node.after.first());
         let known = known.filter(|_| random.below(3) == 0).cloned();
-        let text = known.unwrap_or_else(|| text.to_owned());
-        self.story.push(format!("mark novelty {ply} {text:?}"));
+        let text = known.unwrap_or(text);
+        let story = format!("mark novelty {ply} {:?}", shortened(&text));
+        self.story.push(story);
         let editor = self.editor.mark_novelty(ply, &text);
         answers(&editor, &self.model.mark_novelty(ply, &text).map(|_| ()))
     }
@@ -578,11 +633,11 @@ impl Session {
         let is_refused = random.below(4) == 0;
         let end = || if is_refused { Err("refused") } else { Ok(()) };
         let steps: Vec<_> = (0..random.below(4))
-            .map(|_| Step::choose(random, false))
+            .map(|_| Step::choose(random, Kind::Usual))
             .collect();
         let steps = steps.into_iter().filter(|step| step.edit != Edit::Reopen);
         // The inner session borrows all but the editor, which the real editor lends it.
-        let mut inner = Session::new(game(SOURCES[0]), mem::take(&mut self.others));
+        let mut inner = Session::new(game(SOURCES[0]), mem::take(&mut self.others), Kind::Usual);
         inner.model = Model::new(self.model.now.game.clone(), 0);
         inner.model.now = self.model.now.clone();
         mem::swap(&mut inner.story, &mut self.story);

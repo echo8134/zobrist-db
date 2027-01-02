@@ -487,7 +487,7 @@ fn an_export_goes_on_behind_a_game_that_pgn_cannot_hold() -> io::Result<()> {
     games.push(game(
         "3\n4",
         ChessPosition::default(),
-        &"x".repeat((1 << 20) + 1),
+        &"x".repeat((1 << 21) + 1),
     ));
     games.push(game("5", ChessPosition::default(), "last"));
     store(&path, &games)?;
@@ -516,7 +516,7 @@ fn an_export_goes_on_behind_a_game_that_pgn_cannot_hold() -> io::Result<()> {
     let mut export = PgnExport::new(io::sink());
     assert_eq!(
         export.push(&games[2])?.as_deref(),
-        Some("game 1 (A - 3 4): PGN comment exceeds 1 MiB in UTF-8, written without it")
+        Some("game 1 (A - 3 4): PGN comment exceeds 2 MiB in UTF-8, written without it")
     );
     Ok(())
 }
