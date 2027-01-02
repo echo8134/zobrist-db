@@ -184,7 +184,7 @@ impl Place {
         Self::at(source, NEWEST)
     }
 
-    fn at(source: &Source, offset: u64) -> Result<Self, OpenError> {
+    pub(super) fn at(source: &Source, offset: u64) -> Result<Self, OpenError> {
         let mut place = [0; 16];
         source.read(&mut place, offset)?;
         Ok(Self::from_bytes(&place)?)
@@ -206,7 +206,7 @@ impl Place {
         source: &Source,
         range: Range<u64>,
         task: &PendingWrite,
-        mut take: impl FnMut(Self, Save) -> Option<T>,
+        mut take: impl FnMut(Self) -> Option<T>,
     ) -> io::Result<Option<T>> {
         const AT_ONCE: u64 = 1024 * 1024;
         let first = range.start.max(HEADER);
@@ -223,10 +223,10 @@ impl Place {
                     let own = place.offset.checked_add(u64::from(place.length) + PLACE);
                     if own == Some(start + at as u64)
                         && place.offset >= first
-                        && let Ok(save) = Save::read(VERSION, source, place.offset)
+                        && Save::read(VERSION, source, place.offset).is_ok()
                     {
                         task.check()?;
-                        if let Some(taken) = take(place, save) {
+                        if let Some(taken) = take(place) {
                             return Ok(Some(taken));
                         }
                     }

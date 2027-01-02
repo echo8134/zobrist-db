@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::{env, fs, io, process, thread};
 
 use random::Random;
-use zobrist_core::game::{Game, GameBuilder, Outcome};
+use zobrist_core::game::{Game, GameBuilder, Outcome, Tag};
 use zobrist_core::pgn;
 use zobrist_core::rules::ChessPosition;
 use zobrist_store::{
@@ -95,7 +95,9 @@ fn rescued(path: &Path) -> Result<(Rescue, Vec<Game>)> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let copy = path.with_extension("backup");
     if back_up_database(path, &copy, &PendingWrite::default()).is_ok() {
-        assert!(rescue.is_complete(), "a backup of a part: {rescue:?}");
+        // All games of that save, even if something in the file tells of a later one.
+        let whole = rescue.incomplete.is_empty() && rescue.missing.is_empty();
+        assert!(whole && rescue.maybe_wrong.is_empty(), "a part: {rescue:?}");
         let mut copied = Database::open(&copy)?;
         let copied = copied
             .games()?
@@ -185,7 +187,9 @@ fn compare_except(
     }
     assert!(found.next().is_none() && incomplete.next().is_none() && maybe_wrong.next().is_none());
     assert_eq!(rescue.games, new_number);
-    if !matches!(rescue.save, RescuedSave::Earlier { .. }) {
+    if let RescuedSave::Earlier { .. } = rescue.save {
+        assert!(rescue.missing_games().is_none_or(|games| games >= gone));
+    } else {
         assert_eq!(rescue.missing_games(), Some(gone));
     }
     Ok(complete)
@@ -250,6 +254,19 @@ fn change_all_over(name: &str, at_once: usize, count: u64, places: usize) -> Res
                 .flat_map(|games| games.numbers.clone());
             let named: HashSet<_> = marked.chain(missing).collect();
             assert!(behind.into_iter().all(|number| named.contains(&number)));
+        }
+        // Only an index finds comments behind those that cannot be read.
+        let gap = |game: &&IncompleteGame| game.lacks.annotations && game.number <= at_once as u64;
+        if !twice && let Some(gap) = rescue.incomplete.iter().find(gap) {
+            for number in gap.number + 1..=at_once as u64 {
+                let lacking = rescue.incomplete.iter().find(|game| game.number == number);
+                let marked = rescue.maybe_wrong.iter().any(|game| game.number == number);
+                let missing = |games: &MissingGames| games.numbers.contains(&number);
+                let named = lacking.is_some_and(|game| game.lacks.annotations)
+                    || marked
+                    || rescue.missing.iter().any(missing);
+                assert!(named || !moves(&games[usize::try_from(number)? - 1]).1);
+            }
         }
         let misses = |games: fn(&MissingGames) -> bool| rescue.missing.iter().any(games);
         for (seen, now) in seen.iter_mut().zip([
@@ -332,7 +349,7 @@ fn a_damaged_last_save_costs_no_earlier_game() -> Result<()> {
 
     // Only its own place at the end still leads to the lost save.
     let mut bytes = sound;
-    bytes[12..28].fill(1);
+    bytes[12..28].fill(0);
     bytes[state + 60] ^= 1;
     fs::write(&path, &bytes)?;
     let (rescue, found) = rescued(&path)?;
@@ -369,6 +386,176 @@ fn a_rescue_says_that_a_later_save_lies_behind_the_one_that_it_used() -> Result<
     assert_eq!((rescue.games, rescue.save), (5, save));
     assert_eq!(rescue.missing_games(), Some(2));
     assert!(!rescue.is_complete());
+    Ok(())
+}
+
+#[test]
+fn a_report_about_lost_saves_is_never_better_than_the_truth() -> Result<()> {
+    let directory = Directory::new("lost-saves")?;
+    let path = directory.0.join("games.zobrist");
+    let games: Vec<_> = (0..10).map(game).collect::<Result<_>>()?;
+    let mut files = vec![saved(&path, 6, &games[..6])?];
+    for game in &games[6..] {
+        append_database_game(&path, game)?;
+        files.push(fs::read(&path)?);
+    }
+    let database = Database::open(&path)?;
+    let times = database
+        .saves()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let last = &files[4];
+    let states = [
+        number(&files[2], 12)?,
+        number(&files[3], 12)?,
+        number(last, 12)?,
+    ];
+    let with_start = |mut file: Vec<u8>, start: &[u8]| {
+        file[..28].copy_from_slice(&start[..28]);
+        file
+    };
+    let changed = |mut file: Vec<u8>, places: &[usize]| {
+        for place in places {
+            file[*place] ^= 1;
+        }
+        file
+    };
+    let mut without_end = with_start(last.clone(), &files[3]);
+    let end = without_end.len();
+    without_end[end - 300..].fill(0);
+    let mut wrong = Vec::new();
+    // The first 36 bytes of a state are the record of the save.
+    for (case, bytes, count) in [
+        (
+            "only the start is from the last save",
+            with_start(files[3].clone(), last),
+            9,
+        ),
+        (
+            "the same after three saves",
+            with_start(files[1].clone(), last),
+            7,
+        ),
+        (
+            "cut off where the save before ended",
+            last[..files[3].len()].to_vec(),
+            9,
+        ),
+        (
+            "an old start, and the end is cut off",
+            with_start(last[..end - 10].to_vec(), &files[1]),
+            7,
+        ),
+        (
+            "no record of the last save, the one before damaged",
+            changed(last.clone(), &[states[2] + 20, states[1] + 60]),
+            8,
+        ),
+        (
+            "an old start, no record of the last save",
+            changed(with_start(last.clone(), &files[3]), &[states[2] + 20]),
+            9,
+        ),
+        ("an old start, and zeros at the end", without_end, 9),
+    ] {
+        fs::write(&path, &bytes)?;
+        let (rescue, found) = rescued(&path)?;
+        assert_eq!(
+            compare(&rescue, &found, &games[..count])?,
+            count as u64,
+            "{case}"
+        );
+        let save = RescuedSave::Earlier {
+            saved: times[10 - count].0,
+            games_in_last_save: None,
+        };
+        if (rescue.save, rescue.missing_games()) != (save, None) || rescue.is_complete() {
+            wrong.push((case, rescue.save, rescue.missing_games()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // The start names the save right before the one at the end, so nothing later is lost.
+    let bytes = changed(with_start(last.clone(), &files[3]), &[states[1] + 60]);
+    fs::write(&path, &bytes)?;
+    let (rescue, found) = rescued(&path)?;
+    assert_eq!(compare(&rescue, &found, &games)?, 10);
+    assert_eq!(rescue.save, RescuedSave::AtTheEnd { saved: times[0].0 });
+    Ok(())
+}
+
+#[test]
+fn the_end_of_an_older_longer_file_says_nothing_about_the_last_save() -> Result<()> {
+    let directory = Directory::new("longer")?;
+    let path = directory.0.join("games.zobrist");
+    let older: Vec<_> = (20..31).map(game).collect::<Result<_>>()?;
+    let older = saved(&path, 1, &older)?;
+    fs::remove_file(&path)?;
+    let games: Vec<_> = (0..12).map(game).collect::<Result<_>>()?;
+    let before = saved(&path, 11, &games[..11])?.len();
+    append_database_game(&path, &games[11])?;
+    let newer = fs::read(&path)?;
+    assert!(newer.len() < older.len());
+    let mixed = [&newer, &older[newer.len()..]].concat();
+
+    // One game of the last save is lost, and the older file had fewer games.
+    let mut bytes = mixed.clone();
+    bytes[before + 4] ^= 1;
+    fs::write(&path, &bytes)?;
+    let (rescue, found) = rescued(&path)?;
+    assert_eq!(compare(&rescue, &found, &games)?, 11);
+    assert_eq!((rescue.missing.len(), rescue.missing_games()), (1, None));
+
+    // The last save is lost, and its place lies before that of the older one.
+    let mut bytes = mixed;
+    bytes[number(&newer, 12)? + 60] ^= 1;
+    fs::write(&path, &bytes)?;
+    let target = directory.0.join("target");
+    let rescue = rescue_games(&path, &target, &PendingWrite::default())?;
+    assert_eq!(rescue.missing_games(), None);
+    assert!(!rescue.is_complete());
+    Ok(())
+}
+
+#[test]
+fn a_value_that_is_counted_over_a_damaged_table_is_marked() -> Result<()> {
+    let directory = Directory::new("counted")?;
+    let path = directory.0.join("games.zobrist");
+    let mut random = Random(0);
+    let mut noise = |length| -> String {
+        let letters = (0..length).map(|_| char::from(b'0' + (random.number() >> 58) as u8));
+        letters.collect()
+    };
+    // Each save keeps a segment of its own, because the one before is more than twice as large.
+    let mut games = Vec::new();
+    for (value, comment) in [(120_000, 0), (50_000, 0), (100, 20_000)] {
+        let tag = Tag {
+            name: "Annotator".to_owned(),
+            value: noise(value),
+        };
+        let mut builder = GameBuilder::new(vec![tag], ChessPosition::default());
+        if comment > 0 {
+            builder.comment(noise(comment));
+        }
+        games.push(builder.finish(Outcome::Unknown));
+    }
+    let mut bytes = saved(&path, 1, &games)?;
+    let state = number(&bytes, 12)?;
+    assert_eq!(bytes[state + 44..state + 52], [3, 0, 0, 0, 0, 0, 0, 0]);
+    let table = |segment: usize| -> Result<_> {
+        let entry = state + 68 + 68 * segment;
+        Ok(number(&bytes, entry)? + number(&bytes, entry + 56)?)
+    };
+    let [first, last] = [table(0)?, table(2)?];
+    // The value of the first game is lost, so the others are counted from the end. There the
+    // checksum of the first of two blocks is wrong, which costs the last game but not its value.
+    bytes[first - 1] ^= 1;
+    bytes[last + 8] ^= 1;
+    fs::write(&path, &bytes)?;
+    let (rescue, found) = rescued(&path)?;
+    compare(&rescue, &found, &games)?;
+    assert!(found[1] == games[1], "the value was not found");
+    let marked: Vec<_> = rescue.maybe_wrong.iter().map(|game| game.number).collect();
+    assert_eq!(marked, [2]);
     Ok(())
 }
 
@@ -771,7 +958,6 @@ fn a_damaged_header_costs_no_game() -> Result<()> {
     let games: Vec<_> = (0..5).map(game).collect::<Result<_>>()?;
     let sound = saved(&path, 2, &games)?;
     let (saved, _) = Database::open(&path)?.saves().next().ok_or("no save")??;
-    let mut at_the_end = 0;
     for place in 0..28 {
         let mut bytes = sound.clone();
         bytes[place] ^= 0x10;
@@ -783,25 +969,43 @@ fn a_damaged_header_costs_no_game() -> Result<()> {
         }
         let (rescue, found) = rescued(&path)?;
         assert_eq!(compare(&rescue, &found, &games)?, 5, "byte {place}");
-        // The changed byte can be that of the save before, as after a crash. Then the file opens.
-        if Database::open(&path).is_err() {
-            assert_eq!(rescue.save, RescuedSave::AtTheEnd { saved });
-            assert!(!rescue.is_complete());
-            at_the_end += 1;
-        }
+        // Without its first bytes the file is no database, but the start still names the save.
+        let save = if place < 8 || Database::open(&path).is_ok() {
+            RescuedSave::Last
+        } else {
+            RescuedSave::AtTheEnd { saved }
+        };
+        assert_eq!(rescue.save, save, "byte {place}");
     }
-    assert!(at_the_end > 20, "{at_the_end}");
+    // The offset, the checksum and all of the place. Without one of the first two, the start could
+    // name another save.
+    let unknown = RescuedSave::Earlier {
+        saved,
+        games_in_last_save: None,
+    };
+    let at_the_end = RescuedSave::AtTheEnd { saved };
+    for (zeros, save) in [
+        ([12..20, 0..0], at_the_end),
+        ([24..28, 0..0], at_the_end),
+        ([12..28, 0..0], at_the_end),
+        ([12..20, 24..28], unknown),
+    ] {
+        let mut bytes = sound.clone();
+        for zeros in zeros.clone() {
+            bytes[zeros].fill(0);
+        }
+        fs::write(&path, &bytes)?;
+        let (rescue, found) = rescued(&path)?;
+        assert_eq!(compare(&rescue, &found, &games)?, 5);
+        assert_eq!(rescue.save, save, "{zeros:?}");
+        assert!(!rescue.is_complete());
+    }
 
     // A file without its end still has the saves before that.
     fs::write(&path, &sound[..sound.len() - 40])?;
     let (rescue, found) = rescued(&path)?;
-    assert!(matches!(
-        rescue.save,
-        RescuedSave::Earlier {
-            games_in_last_save: Some(5),
-            ..
-        }
-    ));
+    assert!(matches!(rescue.save, RescuedSave::Earlier { .. }));
+    assert_eq!(rescue.missing_games(), None);
     assert_eq!(compare(&rescue, &found, &games[..4])?, 4);
 
     // The search reads a MiB at once. The place of a save can begin in one and end in the next.

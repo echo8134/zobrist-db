@@ -29,7 +29,8 @@ use crate::codec::{
     Header, MAX_STORED_GAME_SIZE, damaged, read_number, read_texts, skip_annotations,
 };
 use crate::storage::{
-    ANNOTATIONS, GAMES, MOVES, NAMES, PartReader, Place, Save, Source, State, StoredSegment, VALUES,
+    ANNOTATIONS, GAMES, HEADER, MOVES, NAMES, NEWEST, PLACE, PLACES, PartReader, Place, Save,
+    Source, State, StoredSegment, VALUES,
 };
 use crate::{Database, DatabaseWriter, MAGIC, OpenError, PendingWrite, VERSION};
 
@@ -53,7 +54,8 @@ pub struct Rescue {
 }
 
 impl Rescue {
-    /// Whether the new database has every game of the last save without any change.
+    /// Whether the new database has every game of the last save without any change, as far as the
+    /// file tells of its [last save](RescuedSave).
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.incomplete.is_empty()
@@ -63,7 +65,8 @@ impl Rescue {
     }
 
     /// How many games of the last save are not in the new database, also those that an earlier save
-    /// did not have yet. `None` if the file no longer tells how many games the last save had.
+    /// did not have yet. `None` if the file does not tell for certain how many games the last save
+    /// had.
     #[must_use]
     pub fn missing_games(&self) -> Option<u64> {
         if let RescuedSave::Earlier {
@@ -121,24 +124,31 @@ pub struct MissingGames {
     pub known_tags: Vec<Tag>,
 }
 
-/// Which save the rescued games are from. Times are milliseconds since 1970.
+/// Which save the rescued games are from.
+///
+/// This is only as good as what the file still tells. If its start and its end are both from an
+/// older version of the file, nothing in it tells of the newer one.
+///
+/// The times are milliseconds since 1970. They are a hint, because no checksum ties them to the
+/// games.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RescuedSave {
-    /// The last one, as the file names it.
+    /// The last one. The start of the file names it, and nothing lies behind it.
     Last,
-    /// The one at the end of the file. The start of the file is damaged and no longer says that
-    /// this save was finished.
+    /// The one at the end of the file. The start of the file is damaged or names the save before, so
+    /// nothing says that this save was finished. Nothing speaks of a later one either.
     AtTheEnd {
-        /// When it was saved.
+        /// When it was saved, as a hint.
         saved: u64,
     },
-    /// An earlier one. A game that was added later is missing and in none of the lists, and a game
-    /// that was replaced later is as it was before.
+    /// An earlier one, as far as the file tells: its start names a save that cannot be read, or
+    /// something lies behind this one. That can also be a save that was never finished. A game that
+    /// was added later is missing and in none of the lists, and a game that was replaced later is as
+    /// it was before.
     Earlier {
-        /// When it was saved.
+        /// When it was saved, as a hint.
         saved: u64,
-        /// How many games the last save had, if the file still tells. That save can also be one
-        /// that was never finished.
+        /// How many games the last save had. `None` if the file does not tell this for certain.
         games_in_last_save: Option<u64>,
     },
 }
@@ -223,7 +233,7 @@ impl Rescue {
     }
 }
 
-/// Opens the last save that can be read.
+/// Opens the last save that can be read, and says what the file tells of later ones.
 fn last_readable(source: Source, task: &PendingWrite) -> io::Result<(Database, RescuedSave)> {
     let source = Arc::new(source);
     let size = source.file.metadata()?.len();
@@ -233,47 +243,57 @@ fn last_readable(source: Source, task: &PendingWrite) -> io::Result<(Database, R
         Err(error @ OpenError::NotDatabase) if !has_version(&source) => {
             return Err(io::Error::other(error));
         }
-        named => named.ok(),
+        Err(_) => Place::at(&source, NEWEST).ok(),
+        Ok(place) => Some(place),
     };
-    if let Some(place) = named
-        && let Ok(state) = State::of_rescue(&source, place)
-    {
-        let saved = state.saved;
-        let database = open(Arc::clone(&source), place, state)?;
-        let behind = database.end()?..size;
-        let later = Place::search(&source, behind, task, |_, save| Some(save.games))?;
-        let save = later.map_or(RescuedSave::Last, |games| RescuedSave::Earlier {
-            saved,
-            games_in_last_save: Some(games),
-        });
-        return Ok((database, save));
-    }
-    // The records of saves whose games are lost can still tell how many these were.
-    let named = named.and_then(|place| {
-        let save = Save::read(VERSION, &source, place.offset).ok()?;
-        Some((place.offset, save.games))
-    });
-    let mut later = None;
-    let found = Place::search(&source, 0..size, task, |place, save| {
-        let state = State::of_rescue(&source, place);
-        if state.is_err() {
-            later = later.max(Some(save.games));
-        }
-        Some((place, state.ok()?))
-    })?;
+    let sound = |place| Some((place, State::of_rescue(&source, place).ok()?));
+    let first = named.and_then(sound);
+    let is_named = first.is_some();
+    let found = match first {
+        None => Place::search(&source, 0..size, task, sound)?,
+        first => first,
+    };
     let (place, state) = found.ok_or_else(|| io::Error::other(OpenError::Damaged))?;
     let saved = state.saved;
-    let named = named.filter(|(offset, _)| *offset > place.offset);
-    let database = open(source, place, state)?;
-    let save = if database.end()? == size {
+    let database = open(Arc::clone(&source), place, state)?;
+    let is_end = database.end()? == size;
+    let last = last_save(&source, size, named, is_named);
+    let save = if is_end && is_named {
+        RescuedSave::Last
+    } else if is_end && last.is_some() {
         RescuedSave::AtTheEnd { saved }
     } else {
+        // Its record can be whole although its games are lost. If it had fewer games than this
+        // save, it is from an older and longer file that this one was written over.
+        let games = last.and_then(|last| Save::read(VERSION, &source, last.offset).ok());
+        let games = games.map(|save| save.games);
         RescuedSave::Earlier {
             saved,
-            games_in_last_save: later.max(named.map(|(_, games)| games)),
+            games_in_last_save: games.filter(|games| *games >= database.game_count()),
         }
     };
     Ok((database, save))
+}
+
+/// The place of the save that ends the file, unless the header names another one that is lost.
+fn last_save(source: &Source, size: u64, named: Option<Place>, is_sound: bool) -> Option<Place> {
+    let (named, end) = (named?, size.checked_sub(PLACES)?);
+    let ends = |place: &Place| {
+        let behind = place.offset.checked_add(u64::from(place.length));
+        place.offset >= HEADER && behind == Some(end)
+    };
+    let Some(last) = Place::at(source, end + PLACE).ok().filter(ends) else {
+        // Its own place behind it is damaged.
+        return Some(named).filter(ends);
+    };
+    let known = is_sound
+        // Only a part of the header is damaged, or it has no place at all.
+        || named.offset == last.offset
+        || named.checksum == last.checksum
+        || named == Place::default()
+        // The header still names the save before.
+        || Place::at(source, end).is_ok_and(|before| before == named);
+    known.then_some(last)
 }
 
 /// Opens this state, without its index if the drive cannot read that.
@@ -676,7 +696,7 @@ mod tests {
         let (_folder, database) = saved()?;
         let size = database.source.file.metadata()?.len();
         let task = PendingWrite::default();
-        let search = |range| Place::search(&database.source, range, &task, |place, _| Some(place));
+        let search = |range| Place::search(&database.source, range, &task, Some);
         let empty = 0..database.place.offset;
         assert_eq!(search(0..size)?, Some(database.place));
         assert_eq!(search(empty.clone())?, None);
