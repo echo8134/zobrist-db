@@ -766,6 +766,38 @@ fn a_delete_belongs_to_the_path_and_all_bytes_of_the_listed_version() -> io::Res
     fs::remove_dir_all(root)
 }
 
+#[test]
+fn saves_games_with_windows_line_ends_in_their_comments() -> io::Result<()> {
+    const COMMENTED: &[u8] = b"[White \"Dee\"]\r\n\r\n1. e4 {one\r\ntwo} *\r\n";
+    let path = target("comment-line-ends");
+    let original = [ADA, b"\r\n", COMMENTED, b"\r\n", ADA].concat();
+    fs::write(&path, &original)?;
+    let held = read_pgn_game(&path, number(2)?)?.unwrap();
+    assert_eq!(held, game(COMMENTED)?);
+
+    // As the editor of the app saves: twice, each time with the game that it holds.
+    let edited = game(b"[White \"Dee\"]\r\n\r\n1. e4 {one\r\ntwo\r\nthree} *\r\n")?;
+    replace_pgn_game(&path, number(2)?, &edited, Some(&held), None)?;
+    assert_eq!(read_pgn_game(&path, number(2)?)?.unwrap(), edited);
+    replace_pgn_game(&path, number(2)?, &held, Some(&edited), None)?;
+    assert_eq!(read_pgn_game(&path, number(2)?)?.unwrap(), held);
+    let saved = fs::read(&path)?;
+    assert!(saved.starts_with(&[ADA, b"\r\n"].concat()));
+    assert!(saved.ends_with(&[b"\r\n\r\n", ADA].concat()));
+
+    // A caller can build such a game without the reader, as the database does.
+    let mut builder = GameBuilder::new(Vec::new(), ChessPosition::default());
+    builder.comment("one\r\ntwo\r\r\nthree".to_owned());
+    let built = builder.finish(Outcome::Draw);
+    add_pgn_game(&path, &built, None)?;
+    add_pgn_games(&path, None, |add| add(&built))?;
+    replace_pgn_game(&path, number(1)?, &built, None, None)?;
+    for row in [1, 4, 5] {
+        assert_eq!(read_pgn_game(&path, number(row)?)?.unwrap(), built);
+    }
+    fs::remove_file(path)
+}
+
 #[cfg(unix)]
 #[test]
 fn listing_a_pipe_and_its_regular_file_copy_gives_the_same_rows_and_version() -> io::Result<()> {
