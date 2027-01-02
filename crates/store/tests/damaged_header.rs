@@ -221,6 +221,20 @@ fn a_file_that_lost_its_last_saves_never_shows_an_earlier_state() {
     }
 }
 
+/// Something lies behind the last save, and its last bytes are almost the place of that save.
+#[test]
+fn an_end_that_names_no_state_right_before_it_never_decides() -> Result<(), OpenError> {
+    let saved = saved("foreign-end")?;
+    let mut bytes = saved.bytes.clone();
+    bytes.extend([0; 40]);
+    bytes.extend_from_slice(&saved.bytes[NAMED]);
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&saved.path, bytes)?;
+    let mut database = Database::open(&saved.path)?;
+    assert_eq!(players(&mut database)?, names(10));
+    Ok(())
+}
+
 #[test]
 fn a_header_that_names_the_state_before_the_last_save_still_decides() {
     let mut saved = saved("before").unwrap();

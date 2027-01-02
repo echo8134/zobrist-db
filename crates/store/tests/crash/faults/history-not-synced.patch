@@ -4,11 +4,11 @@ Noticed by: pgn_delete_small pgn_replace_small
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -260,7 +260,6 @@ impl StateFolder {
-         state.seek(io::SeekFrom::Start(16))?;
+@@ -306,7 +306,6 @@
+         state.seek(io::SeekFrom::Start(CONTENT_START))?;
          state.write_all(&length.to_le_bytes())?;
          state.write_all(&checksum.to_le_bytes())?;
 -        state.sync_all()?;
-         drop(state);
-         write.begin_publication()?;
-         fs::rename(temporary, &path)?;
+         // With the checksum, because a damaged state can have the bytes of another version.
+         let is_same = |number: &&u64| {
+             open_state(&self.state(**number))

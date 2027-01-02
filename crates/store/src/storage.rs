@@ -869,6 +869,25 @@ mod tests {
         }
     }
 
+    /// The last place has a changed byte, and the header names a sound state. If the drive cannot read
+    /// that state now, nobody knows which of the two is right.
+    #[test]
+    fn a_state_that_the_drive_cannot_read_never_counts_as_damaged() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("unreadable-state.zobrist"))?;
+        let path = root.0.join("games.zobrist");
+        DatabaseWriter::create(&path)?.finish()?;
+        let mut file = fs::read(&path)?;
+        *file.last_mut().unwrap() ^= 1;
+        fs::write(&path, file)?;
+        let source = Source::new(File::open(&path)?);
+        let named = Place::at(&source, NEWEST).unwrap();
+        assert_eq!(Place::newest(&source, VERSION).unwrap(), named);
+        source.unreadable.store(named.offset, Ordering::Relaxed);
+        let refused = Place::newest(&source, VERSION);
+        assert!(matches!(refused, Err(OpenError::Read(_))), "{refused:?}");
+        Ok(())
+    }
+
     #[test]
     fn a_torn_header_never_leads_to_an_older_state_that_it_names_by_chance() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("mixed.zobrist"))?;

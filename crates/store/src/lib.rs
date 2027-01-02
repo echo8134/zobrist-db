@@ -463,6 +463,9 @@ impl Database {
     /// The header and the end of the file have to name the newest state as a finished save leaves
     /// them, or as a crash does. If only they are damaged, all games can still be read too, and
     /// the next save that adds a game writes them again.
+    ///
+    /// The state before the newest one has to be whole too. Only a crash during the newest save needed
+    /// it, so after the next save only its record still counts.
     pub fn verify(&self) -> Result<(), OpenError> {
         self.verify_saves()?;
         self.verify_places()
@@ -480,15 +483,27 @@ impl Database {
     /// Whether the header still names the newest state, and whether the places behind the state
     /// that this database shows are those of its save.
     fn verify_places(&self) -> Result<(), OpenError> {
-        let (newest, header) = Place::found(&self.source, VERSION)?;
-        // A later save can have added a state since this one was opened.
-        if header == HeaderIs::Changed || newest != self.place && !newest.is_sound(&self.source)? {
-            return Err(OpenError::Damaged);
+        let mut found = Place::found(&self.source, VERSION)?;
+        loop {
+            let (newest, header) = found;
+            // A later save can have added a state since this one was opened.
+            if header != HeaderIs::Changed
+                && (newest == self.place || newest.is_sound(&self.source)?)
+            {
+                break;
+            }
+            // A save can replace the place while it is read.
+            let current = Place::found(&self.source, VERSION)?;
+            if current == found {
+                return Err(OpenError::Damaged);
+            }
+            found = current;
         }
         let size = self.source.file.metadata()?.len();
         let end = self.place.end();
         // The first files of this version have no places behind their states. More than the places
-        // is what a later save has written, whether it finished or not.
+        // is what a later save has written, whether it finished or not. If one left no more than them
+        // behind such a first file, that counts as damage, because nothing tells the two apart.
         if size == end || size > end + storage::PLACES {
             return Ok(());
         }
