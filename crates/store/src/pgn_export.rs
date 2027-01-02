@@ -7,7 +7,7 @@ use std::path::{Path, absolute};
 use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
-use crate::compose::replace_alone;
+use crate::compose::{lock_of, replace_alone};
 use crate::pgn_file::has_locks;
 use crate::{Database, Folder, Locked, PendingWrite, PgnGameRow, publish_new};
 
@@ -113,8 +113,13 @@ pub fn export_pgn(
         }
         alone => alone,
     };
-    // What is in the way now would stop the export at its end.
-    drop(lock()?);
+    // What is in the way now would stop the export at its end. Where nothing is, a lock could only
+    // disturb: another save that begins now, or this export, if a virus scanner still has it open at
+    // the end.
+    let found = lock_of(&target)?.symlink_metadata();
+    if !found.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        drop(lock()?);
+    }
     // A PGN file holds only the games.
     database.verify_games().map_err(io::Error::other)?;
     let mut output = BufWriter::new(file);
