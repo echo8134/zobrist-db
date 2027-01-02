@@ -95,7 +95,7 @@ pub enum Saved {
     /// It is done, and the earlier state of a PGN file is kept.
     Done,
     /// It is done, but the earlier state is not kept.
-    Warned,
+    Warned(String),
     /// The games are there, but may not survive a crash yet.
     Unsynced(String),
 }
@@ -112,7 +112,7 @@ impl From<Option<String>> for Saved {
         match warning {
             None => Self::Done,
             Some(warning) if warning.contains("power cut") => Self::Unsynced(warning),
-            Some(_) => Self::Warned,
+            Some(warning) => Self::Warned(warning),
         }
     }
 }

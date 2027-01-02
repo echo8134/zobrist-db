@@ -135,6 +135,14 @@ impl StateFolder {
         let owner = destination.as_os_str().as_encoded_bytes();
         let key = format!("{:08x}", crc32fast::hash(owner));
         let deadline = Instant::now() + Duration::from_secs(5);
+        let wait = || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(PgnWriteConflict::HistoryLocked.into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            Ok(())
+        };
         let (mut collision, mut free) = (0, None);
         loop {
             let name = |collision| match collision {
@@ -201,17 +209,20 @@ impl StateFolder {
                     Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Interrupted => {}
                     Err(TryLockError::Error(error)) => return Err(failed(error)),
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(failed(PgnWriteConflict::HistoryLocked.into()));
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                wait().map_err(failed)?;
             }
             // While this waited for the lock, another program may have put a new folder there.
             #[cfg(unix)]
             {
-                let current = File::open(&owner_path).and_then(|current| file_identity(&current));
-                if current.ok() != Some(file_identity(&identity).map_err(unreadable_owner)?) {
+                use std::os::unix::fs::MetadataExt as _;
+                let current = match fs::metadata(&owner_path) {
+                    Ok(current) => Some([current.dev(), current.ino()]),
+                    Err(error) if error.kind() == ErrorKind::NotFound => None,
+                    Err(error) => return Err(unreadable_owner(error)),
+                };
+                if current != Some(file_identity(&identity).map_err(unreadable_owner)?) {
+                    drop(identity);
+                    wait().map_err(failed)?;
                     continue;
                 }
             }
@@ -251,22 +262,28 @@ impl StateFolder {
         self.path.join(format!("{number}.state"))
     }
 
-    /// Waits until the name of this folder is on the disk, before it gets its first state. If that
-    /// fails, a new folder takes its place, so that the next save syncs a name that was written
-    /// again. It is never missing meanwhile, or another file with the same key could take its place.
-    /// Where two folders cannot be exchanged, the next save only syncs the name again. So it is on
-    /// macOS, where a name can go on opening the earlier file for a moment after an exchange.
+    /// Waits until the name of this folder is on the disk, before it gets its first state.
     #[cfg(unix)]
     fn sync_name(&self) -> io::Result<()> {
         let synced = sync_name(&self.path);
         #[cfg(target_os = "linux")]
         if synced.is_err() {
-            use rustix::fs::{CWD, RenameFlags, renameat_with};
-            let owner = fs::read(self.path.join("owner"))?;
-            let new = staged_folder(&self.path, &owner)?;
-            renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
+            self.write_name_again().ok();
         }
         synced
+    }
+
+    /// Lets a new folder take the place of this one, so that the next save syncs a name that was
+    /// written again. It is never missing meanwhile, or another file with the same key could take
+    /// its place. Where this fails, the next save only syncs the name again. So it is on macOS,
+    /// where a name can go on opening the earlier file for a moment after an exchange.
+    #[cfg(target_os = "linux")]
+    fn write_name_again(&self) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let owner = fs::read(self.path.join("owner"))?;
+        let new = staged_folder(&self.path, &owner)?;
+        renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
+        Ok(())
     }
 
     fn capture(
