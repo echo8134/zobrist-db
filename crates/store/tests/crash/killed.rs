@@ -125,6 +125,13 @@ fn read(root: &Path, name: &str) -> Result<Vec<Game>> {
     Ok(plan::read_database(&path)?)
 }
 
+/// Whether a test kills more programs. On a busy computer most of them can end before their first
+/// save, so it goes on until it has seen enough. After ten times as many it gives up and fails.
+fn goes_on(name: &str, counts: &Counts, kills: u64) -> bool {
+    let killed = counts.get("kills").copied().unwrap_or_default();
+    killed < kills || killed < 10 * kills && crate::enough(name, counts).is_err()
+}
+
 /// Kills a program while it saves, and compares all games each time.
 pub fn kill(name: &str) -> Result<Counts> {
     let (_, kind) = name.split_once('/').ok_or("no kind")?;
@@ -138,14 +145,14 @@ pub fn kill(name: &str) -> Result<Counts> {
     let mut random = Random::new(7);
     let mut counts = Counts::new();
     let mut round = 0;
-    while counts.get("kills").copied().unwrap_or_default() < kills {
+    while goes_on(name, &counts, kills) {
         let folder = Directory::new(name)?;
         let (root, reports) = (folder.root(), folder.beside("report"));
         fs::create_dir(root.join("tmp"))?;
         let (file, action) = first(kind)?;
         action.run(&root, &Files::new())?;
         let mut step = 0;
-        while step < STEPS && counts.get("kills").copied().unwrap_or_default() < kills {
+        while step < STEPS && goes_on(name, &counts, kills) {
             let running = Running::start(&format!("{kind} {round} {step}"), &root, &reports)?;
             thread::sleep(Duration::from_micros(random.below(longest) as u64));
             let killed = running.kill();
@@ -250,7 +257,7 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
     let kills: u64 = if is_full() { 10_000 } else { 30 };
     let mut random = Random::new(11);
     let mut counts = Counts::new();
-    while counts.get("kills").copied().unwrap_or_default() < kills {
+    while goes_on(name, &counts, kills) {
         let folder = Directory::new(name)?;
         let root = folder.root();
         fs::create_dir(root.join("tmp"))?;
