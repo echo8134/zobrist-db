@@ -317,7 +317,7 @@ pub fn kill_without_locks(name: &str) -> Result<Counts> {
                 }
                 pair.check(first, false)
                     .map_err(|problem| wrong(format!("after a refused save, {problem}")))?;
-                fs::remove_dir(&lock)?;
+                fs::remove_dir_all(&lock)?;
                 *counts.entry("left-locks").or_default() += 1;
             }
             if let Some(refused) = pair.save_too()? {
@@ -333,16 +333,15 @@ pub fn kill_without_locks(name: &str) -> Result<Counts> {
 }
 
 /// A save of a PGN file that cannot be sure to be alone has to say that it has failed, unless the
-/// error means that the drive has no locks at all.
+/// error means that the drive has no locks at all. It may not leave a lock for the next one either.
 pub fn refuse_locks(name: &str) -> Result<Counts> {
     let mut counts = Counts::new();
     for size in ["history", "no-history", "new"] {
-        let plan_name = format!("pgn-one/{size}");
-        let plan = Plan::named(&plan_name)?;
-        let (folder, before) = (Directory::new(name)?, &plan.expected()?[0]);
-        let start = plan.start(&folder.root())?;
-        let (calls, _) = save(&plan_name, &folder, &start, &plan.unknown)?;
-        let locks = calls.iter().filter(|call| {
+        // The one that saves next cannot take over a file that was left.
+        let pair = Pair::new(name, size, [true, false])?;
+        let plan_name = &pair.first.plan;
+        let before = &Plan::named(plan_name)?.expected()?[0];
+        let locks = pair.first.calls.iter().filter(|call| {
             let names = [PGN.to_owned(), lock_of(PGN)];
             let ends = names.map(|name| format!("{name} LOCK_EX|LOCK_NB"));
             call.name == "flock" && ends.iter().any(|end| call.text.ends_with(end))
@@ -362,9 +361,9 @@ pub fn refuse_locks(name: &str) -> Result<Counts> {
                 number,
                 error,
             };
-            let refusals = [plan.unknown.clone(), vec![refusal]].concat();
-            let (_, reports) = save(&plan_name, &folder, &start, &refusals)?;
-            let root = folder.root();
+            let refusals = [pair.first.refusals.clone(), vec![refusal]].concat();
+            let (_, reports) = save(plan_name, &pair.folder, &pair.start, &refusals)?;
+            let root = pair.folder.root();
             let right = if number.is_none() {
                 reports == ["done"]
             } else {
@@ -377,6 +376,11 @@ pub fn refuse_locks(name: &str) -> Result<Counts> {
                 let number = number.unwrap_or_default();
                 return Err(fault(format!(
                     "{plan_name}, lock {number} with {error}: the library says {reports:?}"
+                )));
+            }
+            if let (Some(number), Some(refused)) = (number, pair.save_too()?) {
+                return Err(fault(format!(
+                    "{plan_name}, after lock {number} with {error}: the next save {refused}"
                 )));
             }
             *counts.entry("refusals").or_default() += 1;

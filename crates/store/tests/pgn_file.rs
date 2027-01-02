@@ -990,29 +990,39 @@ fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() -> io::Result<()
     fs::create_dir(&root)?;
     let (path, lock) = (root.join("two.pgn"), root.join(".two.pgn.zobrist-lock"));
     fs::write(&path, OLD_GAME)?;
-    let assert_refused = || -> io::Result<()> {
+    // Only what a save can have left may be deleted.
+    let assert_refused = |advice: &str| -> io::Result<()> {
         let refused = add_pgn_game(&path, &game(NEW_GAME)?, None).unwrap_err();
         let refused = refused.to_string();
         assert!(refused.contains(".two.pgn.zobrist-lock"), "{refused}");
+        assert!(refused.contains(advice), "{refused}");
         assert_eq!(fs::read(&path)?, OLD_GAME);
         Ok(())
     };
     fs::write(&lock, "my notes")?;
-    assert_refused()?;
+    assert_refused("Move or rename")?;
     assert_eq!(fs::read(&lock)?, b"my notes");
     fs::remove_file(&lock)?;
     fs::create_dir(&lock)?;
-    assert_refused()?;
-    fs::remove_dir(&lock)?;
+    assert_refused("delete it")?;
+    fs::create_dir(lock.join("left"))?;
+    assert_refused("delete it")?;
+    fs::write(lock.join("left/notes"), "")?;
+    assert_refused("Move or rename")?;
+    fs::remove_dir_all(&lock)?;
     #[cfg(unix)]
     {
-        let empty = root.join("empty");
-        fs::write(&empty, "")?;
-        std::os::unix::fs::symlink(&empty, &lock)?;
-        assert_refused()?;
-        assert_eq!(fs::read_link(&lock)?, empty);
-        fs::remove_file(&lock)?;
-        fs::remove_file(&empty)?;
+        let (file, folder) = (root.join("file"), root.join("folder"));
+        fs::write(&file, "")?;
+        fs::create_dir(&folder)?;
+        for empty in [&file, &folder] {
+            std::os::unix::fs::symlink(empty, &lock)?;
+            assert_refused("Move or rename")?;
+            assert_eq!(fs::read_link(&lock)?, *empty);
+            fs::remove_file(&lock)?;
+        }
+        fs::remove_file(&file)?;
+        fs::remove_dir(&folder)?;
     }
     // A program that was stopped during its save leaves an empty file.
     fs::write(&lock, "")?;

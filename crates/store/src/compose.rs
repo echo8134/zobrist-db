@@ -957,23 +957,74 @@ pub(super) fn take_place(
     Ok(None)
 }
 
-/// Keeps other saves away from a file that is being replaced. It is a file beside that one, or a
-/// folder on a drive without locks, and is removed in the end.
+/// Keeps other saves away from a file that is being replaced. It is an empty file beside that one,
+/// or a folder on a drive without locks, and is removed in the end.
 pub(super) struct ReplaceLock {
-    file: Option<Locked>,
     path: PathBuf,
+    file: Option<Locked>,
+    /// Inside the folder: one whose name only this save knows.
+    own: PathBuf,
 }
 
 impl Drop for ReplaceLock {
+    /// Somebody can have written into the lock by now, or moved it away, so that its name belongs to
+    /// another save. Then it stays. Only what happens right before the removal goes unnoticed.
     fn drop(&mut self) {
-        if self.file.is_none() {
-            fs::remove_dir(&self.path).ok();
-        } else if cfg!(unix) {
-            // Whoever has opened the file by now finds out that it has lost its name. Windows
-            // removes it when it is closed.
+        let Some(file) = self.file.take() else {
+            // The folder of another save does not have this one.
+            if fs::remove_dir(&self.own).is_ok() {
+                fs::remove_dir(&self.path).ok();
+            }
+            return;
+        };
+        // Whoever has opened the file by now finds out that it has lost its name.
+        #[cfg(unix)]
+        let is_own = fs::symlink_metadata(&self.path).and_then(|now| {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(now.len() == 0 && [now.dev(), now.ino()] == file_identity(&file)?)
+        });
+        // Windows has removed a new file when it is closed, but not one that was there before. It does
+        // not remove a file that another save has open.
+        #[cfg(windows)]
+        let is_own = {
+            drop(file);
+            is_empty_file(&self.path)
+        };
+        if is_own.unwrap_or(false) {
             fs::remove_file(&self.path).ok();
         }
     }
+}
+
+fn is_empty_file(path: &Path) -> io::Result<bool> {
+    let found = fs::symlink_metadata(path)?;
+    Ok(found.is_file() && found.len() == 0)
+}
+
+/// Explains why nothing was saved. The player may delete only what a save can have left.
+fn in_the_way(lock: &Path) -> io::Error {
+    let is_empty =
+        |folder: PathBuf| fs::read_dir(folder).is_ok_and(|mut inside| inside.next().is_none());
+    let is_left = match fs::symlink_metadata(lock) {
+        // The other save has just removed it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return io::ErrorKind::WouldBlock.into();
+        }
+        Ok(found) if found.is_dir() => fs::read_dir(lock).is_ok_and(|mut inside| {
+            inside.all(|entry| entry.is_ok_and(|entry| is_empty(entry.path())))
+        }),
+        found => found.is_ok_and(|found| found.is_file() && found.len() == 0),
+    };
+    let advice = if is_left {
+        "Another program is saving this file, or a stopped one has left it. If no other program is \
+         saving, delete it and try again."
+    } else {
+        "A save needs this name for a moment. Move or rename what is there, and try again."
+    };
+    io::Error::other(format!(
+        "Nothing was saved, because {} is in the way. {advice}",
+        lock.display()
+    ))
 }
 
 /// Stops other replacements of this file while the result exists, or fails with
@@ -993,38 +1044,47 @@ pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceL
     // The longest names leave no room for more. Files whose names begin alike can share a lock.
     let name = &name[..name.floor_char_boundary(100)];
     let path_of_lock = path.with_file_name(format!(".{name}.zobrist-lock"));
-    let in_the_way = || {
-        io::Error::other(format!(
-            "Nothing was saved, because {} is in the way. Another program is saving this file, or \
-             a stopped one has left it. If no other program is saving, move it away or delete it, \
-             and try again.",
-            path_of_lock.display()
-        ))
-    };
     if !has_locks {
-        return match fs::create_dir(&path_of_lock) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(in_the_way()),
-            created => created.map(|()| ReplaceLock {
-                file: None,
-                path: path_of_lock,
-            }),
-        };
+        let own = path_of_lock.join(format!("{:x}", getrandom::u64()?));
+        match fs::create_dir(&path_of_lock) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(in_the_way(&path_of_lock));
+            }
+            created => created?,
+        }
+        // If this program stops, everybody who may save the file can remove both.
+        if let Some(Ok(folder)) = path.parent().map(fs::metadata) {
+            fs::set_permissions(&path_of_lock, folder.permissions()).ok();
+        }
+        if let Err(error) = fs::create_dir(&own) {
+            fs::remove_dir(&path_of_lock).ok();
+            return Err(error);
+        }
+        return Ok(ReplaceLock {
+            path: path_of_lock,
+            file: None,
+            own,
+        });
     }
     let mut options = File::options();
     options.write(true);
+    let mut new = options.clone();
+    new.create_new(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        options.share_mode(0).custom_flags(DELETE_ON_CLOSE);
+        options.share_mode(0);
+        // Not for a file that is there, because it can get content before it is open.
+        new.share_mode(0).custom_flags(DELETE_ON_CLOSE);
     }
-    let opened = match options.clone().create_new(true).open(&path_of_lock) {
+    let opened = match new.open(&path_of_lock) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            // A file with content belongs to somebody else. Once it is open, Windows deletes it.
-            fs::symlink_metadata(&path_of_lock).and_then(|found| {
-                if found.is_file() && found.len() == 0 {
+            // A file with content belongs to somebody else.
+            is_empty_file(&path_of_lock).and_then(|is_empty| {
+                if is_empty {
                     options.open(&path_of_lock)
                 } else {
-                    Err(in_the_way())
+                    Err(in_the_way(&path_of_lock))
                 }
             })
         }
@@ -1047,16 +1107,35 @@ pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceL
         Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        // Windows does not say that a folder is there.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && path_of_lock.is_dir() => {
+            return Err(in_the_way(&path_of_lock));
+        }
         opened => Locked(opened?),
     };
+    let found = file.metadata()?;
     #[cfg(unix)]
-    if !is_alone(&file, &file.metadata()?, &path_of_lock)? {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
-    Ok(ReplaceLock {
-        file: Some(file),
+    let failed = match is_alone(&file, &found, &path_of_lock) {
+        Ok(true) => None,
+        Ok(false) => return Err(io::ErrorKind::WouldBlock.into()),
+        // Another save can have taken the new file by now. Only who gets the lock may remove it.
+        Err(error) if is_alone(&file, &found, &path_of_lock)? => Some(error),
+        Err(error) => return Err(error),
+    };
+    let lock = ReplaceLock {
         path: path_of_lock,
-    })
+        file: Some(file),
+        own: PathBuf::new(),
+    };
+    #[cfg(unix)]
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    // Somebody can have written into it since the look at its name.
+    if found.len() != 0 {
+        return Err(in_the_way(&lock.path));
+    }
+    Ok(lock)
 }
 
 /// Another program can have put another file at the path, which does not have these games.
@@ -1554,6 +1633,66 @@ mod tests {
             });
             assert!(saves.swap(0, SeqCst) >= 100);
         }
+        Ok(())
+    }
+
+    /// This is not the ordinary case of two saves at once, which the test above is about. Somebody
+    /// else moves the lock of a running save away. Nothing can prevent that, and then a second save
+    /// does not know of the first. But a third one has to know of the second.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_whose_lock_was_moved_away_leaves_the_lock_of_another_one() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("moved-lock.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let lock = root.0.join(".games.pgn.zobrist-lock");
+        for locks in 0..4 {
+            let [first, second] = [locks & 1 == 0, locks & 2 == 0];
+            let ended = replace_alone(&path, first)?;
+            fs::rename(&lock, root.0.join(format!("moved {locks}")))?;
+            let running = replace_alone(&path, second)?;
+            drop(ended);
+            for third in [true, false] {
+                assert!(
+                    replace_alone(&path, third).is_err(),
+                    "{first} {second} {third}"
+                );
+            }
+            drop(running);
+            assert!(!lock.try_exists()?);
+        }
+        Ok(())
+    }
+
+    /// Windows lets nobody near the lock while it is in use.
+    #[cfg(unix)]
+    #[test]
+    fn what_somebody_puts_at_the_name_of_a_lock_in_use_stays_there() -> io::Result<()> {
+        type Put<'a> = &'a dyn Fn() -> io::Result<()>;
+
+        let root = StagingDirectory::beside(&env::temp_dir().join("lock-in-use.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let lock = root.0.join(".games.pgn.zobrist-lock");
+        let notes = root.0.join("notes");
+        let into_it: Put<'_> = &|| fs::write(&lock, "my notes");
+        let in_its_place: Put<'_> = &|| {
+            fs::write(&notes, "my notes")?;
+            fs::rename(&notes, &lock)
+        };
+        let after_it: Put<'_> = &|| {
+            fs::rename(&lock, root.0.join("moved"))?;
+            in_its_place()
+        };
+        for (has_locks, put) in [(true, into_it), (true, in_its_place), (false, after_it)] {
+            let running = replace_alone(&path, has_locks)?;
+            put()?;
+            drop(running);
+            assert_eq!(fs::read(&lock)?, b"my notes");
+            fs::remove_file(&lock)?;
+        }
+        let running = replace_alone(&path, false)?;
+        fs::write(lock.join("notes"), "my notes")?;
+        drop(running);
+        assert_eq!(fs::read(lock.join("notes"))?, b"my notes");
         Ok(())
     }
 
