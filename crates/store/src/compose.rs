@@ -218,20 +218,13 @@ impl Addition {
             .transpose()?;
         let path = linked.as_deref().unwrap_or(path);
         let mut alone = open_alone(path)?;
-        if let Some(target) = &alone
-            // Another append can have replaced the file before this one could lock it.
-            && file_identity(target)? != file_identity(&File::open(path)?)?
-        {
-            return Err(changed_collection());
-        }
         let (source, earlier, mut exchange, unused) = loop {
-            let can_grow = alone.is_some();
-            // The lock also keeps other appends away while a new file is written. Without it, a
-            // game that is added from here on shows in the metadata.
-            let source = match alone.take() {
-                Some(file) => file.metadata().map(|original| (file, original)),
-                None => open_to_replace(path),
-            }?;
+            let (source, can_grow) = match alone.take() {
+                Some((file, can_grow)) => {
+                    (file.metadata().map(|original| (file, original))?, can_grow)
+                }
+                None => (open_to_replace(path)?, false),
+            };
             let earlier = Database::from_file(source.0.try_clone()?).map_err(io::Error::other)?;
             let exchange = exchange(&earlier)?;
             let earlier = match &exchange {
@@ -336,38 +329,51 @@ impl Addition {
     }
 }
 
-/// Opens the collection for writing, unless its file cannot be changed in place. No other append
-/// can change or replace it while the file is open.
-fn open_alone(path: &Path) -> io::Result<Option<Locked>> {
+/// Opens the collection for writing, and tells whether its file can be changed in place. No other
+/// save can change or replace it while the file is open. Returns nothing if Windows has readers that
+/// prevent this, or if the file there has another name. Then [`open_to_replace`] can open it.
+fn open_alone(path: &Path) -> io::Result<Option<(Locked, bool)>> {
     let mut options = File::options();
     options.read(true).write(true);
     #[cfg(windows)]
-    let (file, links) = {
+    {
         use std::os::windows::fs::OpenOptionsExt as _;
         const READ_AND_DELETE: u32 = 1 | 4;
         const SHARING_VIOLATION: i32 = 32;
         // A lock would stop the readers. Denying write access stops only other appends.
-        let file = match options.share_mode(READ_AND_DELETE).open(path) {
-            Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => return Ok(None),
-            opened => opened?,
-        };
-        let links = winapi_util::file::information(&file)?.number_of_links();
-        (file, links)
-    };
+        match options.share_mode(READ_AND_DELETE).open(path) {
+            Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
+            opened => {
+                keep_alone(path, opened?).map(|(file, can_grow)| can_grow.then_some((file, true)))
+            }
+        }
+    }
     #[cfg(unix)]
-    let (file, links) = {
-        use std::os::unix::fs::MetadataExt as _;
-        let file = options.open(path)?;
-        file.try_lock()?;
-        let links = file.metadata()?.nlink();
-        (file, links)
-    };
+    keep_alone(path, options.open(path)?).map(Some)
+}
+
+/// Keeps other saves away from this file, which was opened at the path. Tells also whether it has
+/// no other name, because the games under that one must stay as they are.
+///
+/// The lock has to be there before anything is read. The system can show the new times of a file
+/// before its new bytes, so what somebody else saves just then need not show in the metadata.
+fn keep_alone(path: &Path, file: File) -> io::Result<(Locked, bool)> {
+    #[cfg(unix)]
+    file.try_lock()?;
     let file = Locked(file);
-    if file.metadata()?.permissions().readonly() {
+    // Another save can have replaced the file before this one could lock it.
+    if file_identity(&file)? != file_identity(&File::open(path)?)? {
+        return Err(changed_collection());
+    }
+    let found = file.metadata()?;
+    if found.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    // The games under a second name of the file must stay as they are.
-    Ok((links == 1).then_some(file))
+    #[cfg(windows)]
+    let names = winapi_util::file::information(&file)?.number_of_links();
+    #[cfg(unix)]
+    let names = std::os::unix::fs::MetadataExt::nlink(&found);
+    Ok((file, names == 1))
 }
 
 /// Opens a collection that a new file will replace. Returns also what it looks like now.
@@ -387,6 +393,8 @@ pub(super) fn open_to_replace(path: &Path) -> io::Result<(Locked, fs::Metadata)>
         options.share_mode(READ_AND_DELETE);
     }
     let source = Locked(options.open(path)?);
+    #[cfg(unix)]
+    source.try_lock()?;
     let original = source.metadata()?;
     if original.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -1104,11 +1112,29 @@ fn copy_verified(
 mod tests {
     use super::*;
     use crate::StagingDirectory;
+    use std::cell::RefCell;
     use std::sync::atomic::Ordering;
     use std::{env, process};
     use zobrist_core::game::{GameBuilder, Outcome, Tag};
     use zobrist_core::pgn::read_single_game;
     use zobrist_core::rules::ChessPosition;
+
+    fn game(white: &str) -> Game {
+        let tag = Tag {
+            name: "White".to_owned(),
+            value: white.to_owned(),
+        };
+        GameBuilder::new(vec![tag], ChessPosition::default()).finish(Outcome::Unknown)
+    }
+
+    /// The white players of all games.
+    fn names(path: &Path) -> io::Result<Vec<String>> {
+        let mut database = Database::open(path).map_err(io::Error::other)?;
+        let games = database.games().map_err(io::Error::other)?;
+        games
+            .map(|game| Ok(game.map_err(io::Error::other)?.tags()[0].value.clone()))
+            .collect()
+    }
 
     #[test]
     fn a_delayed_append_cannot_overwrite_a_completed_append() -> io::Result<()> {
@@ -1271,33 +1297,71 @@ mod tests {
     }
 
     #[test]
-    fn a_game_that_is_added_while_a_new_file_is_begun_stays() -> io::Result<()> {
+    fn only_one_of_two_saves_at_once_replaces_a_file() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("begun.zobrist"))?;
         let [path, second_name] = ["games", "second"].map(|name| root.0.join(name));
-        let game = |white: &str| {
-            let tag = Tag {
-                name: "White".to_owned(),
-                value: white.to_owned(),
-            };
-            GameBuilder::new(vec![tag], ChessPosition::default()).finish(Outcome::Unknown)
-        };
         DatabaseWriter::create(&path)?.finish()?;
-        // A file with two names gets a new file, and one with a single name grows in place.
+        // So that the games under the second name stay as they are, each save writes a new file.
         fs::hard_link(&path, &second_name)?;
         let task = PendingWrite::default();
+        let theirs = RefCell::new(None);
         let mut addition = Addition::begin(&path, &task, |_| {
-            fs::remove_file(&second_name)?;
-            append_database_game(&path, &game("theirs"))?;
+            *theirs.borrow_mut() = Some(append_database_game(&path, &game("theirs")));
             Ok(None)
         })?;
         let ours = game("ours");
         addition.growth.push(&ours)?;
         let saved = addition.finish(&task, 1, |added| *added == ours, |_| Ok(()));
-        assert!(saved.is_err());
-        let mut database = Database::open(&path).map_err(io::Error::other)?;
-        let games = database.games().map_err(io::Error::other)?;
-        let games: Result<Vec<_>, _> = games.collect();
-        assert_eq!(games.map_err(io::Error::other)?, [game("theirs")]);
+        let theirs = theirs.take().unwrap();
+        // On Windows the other save ends first. It cannot change the file that this one reads, but it
+        // can put a new one in its place.
+        let kept = if cfg!(windows) {
+            assert!(theirs.is_ok() && saved.is_err());
+            "theirs"
+        } else {
+            assert_eq!(theirs.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(saved?.is_none());
+            "ours"
+        };
+        assert_eq!(names(&path)?, [kept]);
+        Ok(())
+    }
+
+    /// The other save ends between the two calls that open and lock the file.
+    #[test]
+    fn a_file_that_another_save_has_replaced_is_not_saved_to() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("replaced.zobrist"))?;
+        let [path, second_name] = ["games", "second"].map(|name| root.0.join(name));
+        DatabaseWriter::create(&path)?.finish()?;
+        fs::hard_link(&path, &second_name)?;
+        let opened = File::open(&path)?;
+        append_database_game(&path, &game("theirs"))?;
+        assert!(keep_alone(&path, opened).is_err());
+        let opened = File::open(&path)?;
+        assert!(keep_alone(&path, opened)?.1);
+        // The earlier file has lost its last name.
+        let opened = File::open(&second_name)?;
+        fs::remove_file(&second_name)?;
+        assert!(keep_alone(&path, opened).is_err());
+        assert_eq!(names(&path)?, ["theirs"]);
+        Ok(())
+    }
+
+    /// An earlier version of this library can still add games to a file that is being upgraded.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_locked_before_anything_is_read_to_replace_it() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("locked.zobrist"))?;
+        let path = root.0.join("games");
+        DatabaseWriter::create(&path)?.finish()?;
+        let (source, _) = open_to_replace(&path)?;
+        let other = File::open(&path)?;
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(source);
+        other.try_lock()?;
         Ok(())
     }
 
