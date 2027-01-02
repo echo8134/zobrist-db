@@ -1118,6 +1118,28 @@ fn an_illegal_move_in_a_variation_costs_only_the_rest_of_that_variation() {
             "1. e4 e5 (1... c5) 2. d4 *\n",
             "illegal move \"Ke5\" at White's move 2",
         ),
+        // The comments of a line without a legal move belong to no other move.
+        (
+            "1. e4 e5 ({Only here} 1... {Before the move} Ng1 {after}) (1... c5 {Sibling}) \
+             2. Nf3 {Main} *",
+            "1. e4 e5 (1... c5 {Sibling}) 2. Nf3 {Main} *\n",
+            "illegal move \"Ng1\" at Black's move 1",
+        ),
+        (
+            "1. e4 e5 (1... c5 {Kept} ({Nested} 1... Ng1) 2. Nf3) 2. Nc3 *",
+            "1. e4 e5 (1... c5 {Kept} 2. Nf3) 2. Nc3 *\n",
+            "illegal move \"Ng1\" at Black's move 1",
+        ),
+        (
+            "1. e4 e5 (1... c5) ({Behind a sibling} Cf3) 2. Nf3 *",
+            "1. e4 e5 (1... c5) 2. Nf3 *\n",
+            "cannot read move \"Cf3\" at Black's move 1",
+        ),
+        (
+            "1. e4 e5 {Main} ({Never closed} 1... Ng1 2. Nf3 *",
+            "1. e4 e5 {Main} *\n",
+            "illegal move \"Ng1\" at Black's move 1",
+        ),
     ] {
         let entries = read(source.as_bytes()).unwrap();
         assert_eq!(entries.len(), 1, "{source}");
