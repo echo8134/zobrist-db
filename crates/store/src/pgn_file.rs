@@ -247,7 +247,7 @@ pub fn add_pgn_games<E: From<io::Error>>(
         pgn::read_games(&staged.file, |entry| {
             if let Entry::Game { game, .. } = entry {
                 if games == old_games {
-                    first_reads_back = *game == first;
+                    first_reads_back = reads_back_as(&first, &game);
                 }
                 games += 1;
             }
@@ -290,7 +290,7 @@ pub fn add_pgn_game(
         } = entry
         {
             games += 1;
-            last_is_the_game = *read == *game && is_whole(problem.as_ref(), &left_out);
+            last_is_the_game = reads_back_as(game, &read) && is_whole(problem.as_ref(), &left_out);
         }
     })?;
     let number = NonZeroU64::new(games)
@@ -300,6 +300,27 @@ pub fn add_pgn_game(
         })?;
     let warning = target.publish(staged)?;
     Ok((number, warning))
+}
+
+/// Only a tag value can differ, and only where the writer replaced a line break.
+/// The caller can keep the original game after saving and supply it on the next save.
+fn reads_back_as(original: &Game, read: &Game) -> bool {
+    original.tags().len() == read.tags().len()
+        && original
+            .tags()
+            .iter()
+            .zip(read.tags())
+            .all(|(tag, written)| {
+                tag.name == written.name
+                    && if tag.value.contains('\n') {
+                        tag.value.replace("\r\n", " ").replace('\n', " ") == written.value
+                    } else {
+                        tag.value == written.value
+                    }
+            })
+        && original.start_position() == read.start_position()
+        && original.main_line() == read.main_line()
+        && original.result() == read.result()
 }
 
 /// Whether the reader kept all that [`pgn::write_game`] wrote of a game. It reports a start
@@ -334,7 +355,7 @@ fn stage_with_added<E: From<io::Error>>(
 
 /// Replaces game `number` of a PGN file, counting from 1, and keeps every other byte of the
 /// file. Returns any warning about capturing the previous state. If supplied, the expected
-/// game must still occupy that row. A mismatch returns [`PgnWriteConflict::GameChanged`]. A
+/// game must still occupy that row as written by [`pgn::write_game`]. A mismatch returns [`PgnWriteConflict::GameChanged`]. A
 /// row with text that the reader did not keep returns [`PgnWriteConflict::PartlyRead`], because
 /// whoever supplies the game that they read there does not know of that text.
 /// The new game stands where the old one stood, written as [`pgn::write_game`] writes it.
@@ -374,7 +395,7 @@ pub fn replace_pgn_game(
             games += 1;
             if games == number.get() {
                 found = Some(range);
-                expected_matches = expected_game.is_none_or(|game| *held == *game);
+                expected_matches = expected_game.is_none_or(|game| reads_back_as(game, &held));
                 unread = match problem {
                     Some(problem) => Some(format!("Problem: {}.", problem.reason)),
                     None => (!left_out.is_empty()).then(|| format!("Problem: {left_out}.")),
@@ -430,7 +451,7 @@ pub fn replace_pgn_game(
         {
             staged_games += 1;
             if staged_games == number.get() {
-                reads_back = *read == *game && is_whole(problem.as_ref(), &left_out);
+                reads_back = reads_back_as(game, &read) && is_whole(problem.as_ref(), &left_out);
             }
         }
     })?;
