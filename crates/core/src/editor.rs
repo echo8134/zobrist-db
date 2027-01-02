@@ -380,6 +380,7 @@ impl GameEditor {
             return false;
         };
         self.current = previous;
+        self.undone.clear();
         self.edit_revision = self.edit_revision.strict_sub(1);
         true
     }

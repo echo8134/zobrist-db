@@ -144,6 +144,18 @@ fn a_forgotten_change_leaves_no_trace() -> io::Result<()> {
 }
 
 #[test]
+fn nothing_can_be_redone_once_a_change_is_forgotten() -> io::Result<()> {
+    let mut editor = open("*")?;
+    editor.play(at("e2"), at("e4"), None).unwrap();
+    editor.play(at("e7"), at("e5"), None).unwrap();
+    assert!(editor.undo());
+    assert!(editor.forget_last_change());
+    assert!(!editor.can_redo());
+    assert!(!editor.redo());
+    assert_state(&editor, &[], "*\n")
+}
+
+#[test]
 fn refuses_a_setup_edit_that_would_split_the_game_on_export() -> io::Result<()> {
     let original = "[SetUp \"1\"]\n[Annotator \"A\"]\n[Annotator \"B\"]\n\n1. e4 *\n";
     let mut editor = open(original)?;

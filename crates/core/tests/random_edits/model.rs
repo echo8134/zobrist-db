@@ -591,6 +591,7 @@ impl Model {
             return false;
         };
         self.now = earlier;
+        self.undone.clear();
         self.revision -= 1;
         true
     }
