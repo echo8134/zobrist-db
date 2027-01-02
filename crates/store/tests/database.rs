@@ -734,6 +734,54 @@ fn append_database_game_requires_an_existing_writable_unlocked_database() {
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
 }
 
+/// A new program holds a copy of every file that this one has open until it has found itself. Here
+/// it looks in many folders that are not there.
+#[cfg(unix)]
+#[test]
+fn a_program_that_starts_meanwhile_keeps_no_save_away() {
+    const ROUNDS: usize = 40;
+    let directory = Directory::new("starting").unwrap();
+    let path = directory.0.join("games");
+    let pgn = directory.0.join("games.pgn");
+    let games: Vec<_> = (0..=ROUNDS)
+        .map(|number| small_game(number).unwrap())
+        .collect();
+    store(&path, &games[..1]).unwrap();
+    let database = id(&path).unwrap();
+    let folders = "/nowhere:".repeat(5_000);
+    let started = std::thread::scope(|scope| {
+        // Without room for a message, each one is sent in the moment in which it is received.
+        let (start, starts) = std::sync::mpsc::sync_channel(0);
+        let programs = scope.spawn(move || {
+            let mut started = 0;
+            while start.send(()).is_ok() {
+                let mut program = process::Command::new("zobrist-nowhere");
+                let missing = program.env("PATH", &folders).status().unwrap_err();
+                assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+                started += 1;
+            }
+            started
+        });
+        for number in 1..=ROUNDS {
+            starts.recv().unwrap();
+            let [old, new] = [&games[number - 1], &games[number]];
+            append_database_game(&path, new).unwrap();
+            replace_database_game(&path, database, one_based(0), new, old).unwrap();
+            // A refused save must not keep the next one away either.
+            replace_database_game(&path, database, one_based(number), new, old).unwrap_err();
+            let (place, _) = zobrist_store::add_pgn_game(&pgn, new, None).unwrap();
+            assert_eq!(place, one_based(number - 1));
+        }
+        drop(starts);
+        programs.join().unwrap()
+    });
+    assert_eq!(started, ROUNDS);
+    let stored = [&games[ROUNDS..], &games[1..]].concat();
+    assert_eq!(read(&path).unwrap(), stored);
+    let saves = Database::open(&path).unwrap().saves().count();
+    assert_eq!(saves, 1 + 2 * ROUNDS);
+}
+
 fn small_game(number: usize) -> Result<Game, String> {
     let mut game = GameBuilder::new(
         vec![tag("White", &format!("Player {number}")), tag("Round", "1")],

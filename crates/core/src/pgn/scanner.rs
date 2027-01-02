@@ -176,6 +176,8 @@ struct Scanner<R> {
 /// What stands earlier on the line in the tag section.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Line {
+    /// At most white space, or the bracket of a tag line without quotes.
+    Start,
     NoTag,
     /// A tag whose bracket is still missing.
     OpenTag,
@@ -343,8 +345,8 @@ impl<R: Read> Scanner<R> {
                 return Ok(Some(TagToken::Skipped(self.skipped())));
             }
         }
-        let mut line_start = false;
         loop {
+            let line_start = self.line == Line::Start;
             let behind_tag = self.line == Line::Tag;
             let bytes = self.peek(MARKED_TAG_LINE.len())?;
             match bytes {
@@ -359,8 +361,7 @@ impl<R: Read> Scanner<R> {
                 }
                 [byte, ..] if is_space(*byte) => {
                     if *byte == b'\n' {
-                        line_start = true;
-                        self.line = Line::NoTag;
+                        self.line = Line::Start;
                     }
                     self.take(1);
                     continue;
@@ -394,7 +395,7 @@ impl<R: Read> Scanner<R> {
                             self.take(length);
                         }
                         self.tag_bracket()?;
-                        self.line = if byte == b']' { Line::Tag } else { Line::NoTag };
+                        self.line = if byte == b']' { Line::Tag } else { Line::Start };
                         return Ok(Some(TagToken::Skipped(self.skipped())));
                     }
                     (None, b'"') => quote = Some(index),
