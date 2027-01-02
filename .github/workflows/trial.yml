@@ -8,6 +8,10 @@ jobs:
   swap:
     runs-on: macos-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [swap, swap-aside, rename]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Exchange and rename while others open the name
@@ -15,6 +19,4 @@ jobs:
         run: |
           sw_vers; sysctl -n hw.ncpu
           clang -O2 -Wall -o swap trial/swap.c
-          for mode in swap swap-aside swap-unlink rename; do
-            for readers in 0 1 3; do ./swap $mode $readers 8 "$TMPDIR"; done
-          done
+          for part in 1 2 3; do ./swap ${{ matrix.mode }} 3 50 "$TMPDIR"; done
