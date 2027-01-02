@@ -65,8 +65,7 @@ impl Rescue {
     }
 
     /// How many games of the last save are not in the new database, also those that an earlier save
-    /// did not have yet. `None` if the file does not tell for certain how many games the last save
-    /// had.
+    /// did not have yet. `None` if the file does not tell how many games the last save had.
     #[must_use]
     pub fn missing_games(&self) -> Option<u64> {
         if let RescuedSave::Earlier {
@@ -148,7 +147,8 @@ pub enum RescuedSave {
     Earlier {
         /// When it was saved, as a hint.
         saved: u64,
-        /// How many games the last save had. `None` if the file does not tell this for certain.
+        /// How many games the save at the end of the file had. `None` if that is damaged, or if it
+        /// cannot be the last one.
         games_in_last_save: Option<u64>,
     },
 }

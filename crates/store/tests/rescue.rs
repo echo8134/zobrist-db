@@ -347,18 +347,20 @@ fn a_damaged_last_save_costs_no_earlier_game() -> Result<()> {
     }
     assert!(seen.iter().all(|seen| *seen > 0), "{seen:?}");
 
-    // Only its own place at the end still leads to the lost save.
-    let mut bytes = sound;
-    bytes[12..28].fill(0);
-    bytes[state + 60] ^= 1;
-    fs::write(&path, &bytes)?;
-    let (rescue, found) = rescued(&path)?;
-    let save = RescuedSave::Earlier {
-        saved: saves[1].0,
-        games_in_last_save: Some(61),
-    };
-    assert_eq!((rescue.save, rescue.missing_games()), (save, Some(1)));
-    assert_eq!(compare(&rescue, &found, &games[..60])?, 60);
+    // Only the start of the file or only its end still leads to the lost save.
+    for place in [12..28, sound.len() - 16..sound.len()] {
+        let mut bytes = sound.clone();
+        bytes[place].fill(0);
+        bytes[state + 60] ^= 1;
+        fs::write(&path, &bytes)?;
+        let (rescue, found) = rescued(&path)?;
+        let save = RescuedSave::Earlier {
+            saved: saves[1].0,
+            games_in_last_save: Some(61),
+        };
+        assert_eq!((rescue.save, rescue.missing_games()), (save, Some(1)));
+        assert_eq!(compare(&rescue, &found, &games[..60])?, 60);
+    }
     Ok(())
 }
 
