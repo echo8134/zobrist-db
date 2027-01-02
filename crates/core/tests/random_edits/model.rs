@@ -579,7 +579,9 @@ impl Model {
     pub fn edit<E>(&mut self, edit: impl FnOnce(&mut State) -> Result<(), E>) -> Result<bool, E> {
         let mut next = self.now.clone();
         edit(&mut next)?;
-        next.name_start();
+        if next.game != self.now.game {
+            next.name_start();
+        }
         let before = mem::replace(&mut self.now, next);
         if self.now.game == before.game {
             return Ok(false);

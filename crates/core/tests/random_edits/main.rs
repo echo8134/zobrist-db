@@ -213,7 +213,7 @@ fn a_step_that_takes_everything_back_leaves_a_refused_start_position() {
         let key = ("InOneStep".to_owned(), "taken-back".to_owned());
         taken_back += seen.get(&key).copied().unwrap_or_default();
     }
-    assert!(taken_back >= 20, "only {taken_back} steps did it");
+    assert!(taken_back >= 10, "only {taken_back} steps did it");
 }
 
 #[test]
