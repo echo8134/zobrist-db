@@ -60,6 +60,7 @@ notation associatedconstant core::game::AnnotationSymbol NOVELTY
 games struct core::game Counts
 games structfield core::game::Counts main_line_moves variations comments
 games struct core::game Game
+-indirect method core::game::Game size
 games method core::game::Game tags tag start_position main_line result counts
 editing method core::game::Game citation
 notation method core::game::Game steps
@@ -85,7 +86,8 @@ games variant core::pgn::Entry Game Game.field.number Game.field.game Game.field
 -error variant core::pgn::Reason IllegalMove AmbiguousMove UnreadableMove AnnotationWithoutMove VariationWithoutMove VariationTooDeep InvalidFen UnreadableTagLine UnclosedComment CommentTooLong GameTooLong SkippedText
 notation fn core::pgn is_single_game read_export_record write_game_partly
 games fn core::pgn read_complete_games read_games read_single_game write_game
-games struct core::pgn LeftOut
+games struct core::pgn SingleGame LeftOut
+games structfield core::pgn::SingleGame game left_out
 games method core::pgn::LeftOut is_empty
 -error struct core::pgn MoveText
 -error structfield core::pgn::MoveText text number side
@@ -206,6 +208,7 @@ files method store::Database stopped_by
 questions method store::Database names position_games position_game_page search_position compare_position compare_position_filtered compare_position_with_limits compare_position_by_source query
 studies method store::Database novelties reference_counts
 games method store::Database game open verify verify_index id game_count saves games
+-indirect method store::Database verify_games
 games struct store DatabaseId
 games structfield store::DatabaseId 0
 questions struct store DatabaseMove

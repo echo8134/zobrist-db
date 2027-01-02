@@ -285,7 +285,7 @@ impl Addition {
             });
         };
         let (replacement, file) = Replacement::of(path, source, task)?;
-        let saves = earlier.all_saves(VERSION)?;
+        let saves = earlier.kept_saves(VERSION)?;
         let growth = Growth::rewrite(&earlier, &saves, exchange.as_mut(), &unused, file, task)?;
         Ok(Self {
             path: path.to_owned(),
@@ -1249,6 +1249,30 @@ mod tests {
         Ok(())
     }
 
+    /// A damaged record of an earlier save may be left out of a new file. One that the drive cannot
+    /// read now may be sound, so it must not be dropped.
+    #[test]
+    fn a_record_of_a_save_that_the_drive_cannot_read_is_not_left_out() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("unreadable.zobrist"))?;
+        let path = root.0.join("games.zobrist");
+        DatabaseWriter::create(&path)?.finish()?;
+        let game = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown);
+        append_database_game(&path, &game)?;
+        append_database_game(&path, &game)?;
+        let database = Database::open(&path).unwrap();
+        let saves = database.kept_saves(VERSION)?;
+        assert_eq!(saves.len(), 3);
+        for newer in &saves[..2] {
+            let unreadable = &database.source.unreadable;
+            unreadable.store(newer.previous, Ordering::Relaxed);
+            let refused = database.kept_saves(VERSION).map(|saves| saves.len());
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Other);
+            assert!(matches!(database.verify(), Err(OpenError::Read(_))));
+            database.verify_games().unwrap();
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_wrong_number_of_tag_values_refuses_an_append() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("values.zobrist"))?;
@@ -1768,7 +1792,7 @@ mod tests {
         let whole = games(&whole)?;
         assert_eq!(
             whole,
-            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap())
+            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap().game)
         );
         for first in 1..5 {
             let path = root.0.join(format!("{first}.zobrist"));
