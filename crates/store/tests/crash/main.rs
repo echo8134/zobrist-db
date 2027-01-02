@@ -423,6 +423,7 @@ tests! {
         stopped_create "stopped/create"
         stopped_append "stopped/append"
         stopped_replace "stopped/replace"
+        stopped_replace_no_exchange "stopped/replace-no-exchange"
         stopped_copy "stopped/copy"
         stopped_open "stopped/open"
         stopped_open_torn "stopped/open-torn"
@@ -431,6 +432,10 @@ tests! {
         stopped_pgn_no_exchange "stopped/pgn-no-exchange"
         stopped_pgn_replace "stopped/pgn-replace"
         stopped_pgn_delete "stopped/pgn-delete"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::save_at_the_last_moment {
+        stopped_last_moment "stopped/last-moment"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::stop_without_locks {

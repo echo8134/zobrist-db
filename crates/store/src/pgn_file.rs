@@ -1039,33 +1039,76 @@ fn refusal(reason: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::add_pgn_game;
+    use zobrist_core::game::{GameBuilder, Outcome};
+    use zobrist_core::rules::ChessPosition;
 
+    /// On Linux the two files are exchanged, so what was there comes to light and goes back. Nobody
+    /// else can do that, and then it is gone.
     #[test]
-    fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
+    fn what_a_program_without_this_library_saves_after_the_last_check_stays_on_linux()
+    -> io::Result<()> {
         let root = StagingDirectory::beside(&std::env::temp_dir().join("gap.pgn"))?;
         let path = root.0.join("games.pgn");
-        let save = |theirs: Option<&str>| {
+        let save = |meanwhile: &dyn Fn(&Path) -> io::Result<()>| {
             let mut staged = Staged::beside(&path, None)?;
             staged.file.write_all(b"ours")?;
-            let check = |path: &Path, _: Option<&mut File>| {
-                theirs.map_or(Ok(()), |theirs| fs::write(path, theirs))?;
-                Ok(true)
-            };
+            let check = |path: &Path, _: Option<&mut File>| meanwhile(path).map(|()| true);
             staged.publish_if(check, || io::Error::other("changed"))
         };
-        // First there is no file, then there is one.
-        for theirs in ["theirs", "theirs and more"] {
-            assert!(save(Some(theirs)).is_err());
-            assert_eq!(fs::read(&path)?, theirs.as_bytes());
+        let write = |path: &Path| fs::write(path, "theirs");
+        let replace = |path: &Path| {
+            let new = root.0.join("new");
+            fs::write(&new, "theirs and more")?;
+            fs::rename(new, path)
+        };
+        // A new file never takes the place of one that somebody else has just made.
+        assert!(save(&write).is_err());
+        assert_eq!(fs::read(&path)?, b"theirs");
+        for (change, theirs) in [
+            (
+                &replace as &dyn Fn(&Path) -> io::Result<()>,
+                "theirs and more",
+            ),
+            (&write, "theirs"),
+        ] {
+            let saved = save(change);
+            if cfg!(target_os = "linux") {
+                assert!(saved.is_err());
+                assert_eq!(fs::read(&path)?, theirs.as_bytes());
+            } else {
+                saved?;
+                assert_eq!(fs::read(&path)?, b"ours");
+            }
         }
-        save(None)?;
-        assert_eq!(fs::read(&path)?, b"ours");
-        fs::remove_file(&path)?;
-        save(None)?;
-        assert_eq!(fs::read(&path)?, b"ours");
+        for _ in 0..2 {
+            save(&|_| Ok(()))?;
+            assert_eq!(fs::read(&path)?, b"ours");
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn another_save_with_this_library_after_the_last_check_is_refused() -> io::Result<()> {
+        let root = StagingDirectory::beside(&std::env::temp_dir().join("alone.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let other = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Draw);
+        // First there is no file, then there is one.
+        for ours in ["1. e4 *\n", "1. d4 *\n"] {
+            let mut staged = Staged::beside(&path, None)?;
+            staged.file.write_all(ours.as_bytes())?;
+            let check = |path: &Path, _: Option<&mut File>| {
+                assert!(add_pgn_game(path, &other, None).is_err());
+                Ok(true)
+            };
+            staged.publish_if(check, || io::Error::other("changed"))?;
+            assert_eq!(fs::read(&path)?, ours.as_bytes());
+        }
+        assert_eq!(add_pgn_game(&path, &other, None)?.0.get(), 2);
         Ok(())
     }
 }

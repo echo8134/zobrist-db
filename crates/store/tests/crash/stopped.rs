@@ -1,17 +1,21 @@
 //! Another program saves while one stands still, after each of its calls in turn. Programs that are
 //! killed at random moments meet the few microseconds between two calls only by luck.
 
-use std::fs;
 use std::path::Path;
+use std::time::Duration;
+use std::{fs, thread};
 
 use zobrist_core::game::Game;
+use zobrist_core::pgn;
 use zobrist_store::{
-    Database, DatabaseWriter, PendingWrite, add_pgn_game, append_database_game, export_pgn,
+    Database, DatabaseWriter, PendingWrite, PgnHistory, add_pgn_game, append_database_game,
+    export_pgn,
 };
 
 use crate::killed::lock_of;
 use crate::plan::{
-    self, COPY, Content, DATA, DATABASE, OTHER_DATA, PGN, Plan, game, read_database, read_pgn,
+    self, COPY, Content, DATA, DATABASE, OTHER_DATA, PGN, Plan, earlier_states, game,
+    read_database, read_pgn,
 };
 use crate::refused::save;
 use crate::trace::{Call, Refusal, Stopped, record};
@@ -22,6 +26,7 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
     let (plan_name, file) = match operation {
         "open-torn" => ("open/torn".to_owned(), DATABASE),
         "copy" => ("copy/small".to_owned(), COPY),
+        "replace-no-exchange" => ("replace/no-exchange".to_owned(), DATABASE),
         "pgn-no-exchange" => ("pgn-add/no-exchange".to_owned(), PGN),
         _ if operation.starts_with("pgn-") => (format!("{operation}/small"), PGN),
         _ => (format!("{operation}/small"), DATABASE),
@@ -180,8 +185,7 @@ impl Pair {
 
     /// Lets the first program stand still after each of its calls in turn.
     fn stop(&self, mut then: impl FnMut(&str, Stopped<'_>) -> Result<()>) -> Result<()> {
-        let (root, log) = (self.folder.root(), self.folder.beside("log"));
-        let report = self.folder.beside("report");
+        let log = self.folder.beside("log");
         for call in &self.first.calls {
             // To stop at a call would undo the refusal of others with its name.
             let refused = |refusal: &Refusal| refusal.call == call.name;
@@ -190,18 +194,23 @@ impl Pair {
             {
                 continue;
             }
-            write_tree(&root, &self.start)?;
-            fs::write(&report, "")?;
-            let command = saver(&self.first.plan, &root, &report)?;
-            let refusals = &self.first.refusals;
-            let stopped = Stopped::after(&log, refusals, &call.name, call.number, &command)?;
-            let stopped = stopped.ok_or_else(|| format!("no stop after {}", call.text))?;
             then(
                 &format!("{}, stopped after {}", self.name, call.text),
-                stopped,
+                self.stop_after(call, &log)?,
             )?;
         }
         Ok(())
+    }
+
+    /// Starts the first program in the folder of the start. It stands still after this call.
+    fn stop_after<'a>(&self, call: &Call, log: &'a Path) -> Result<Stopped<'a>> {
+        let (root, report) = (self.folder.root(), self.folder.beside("report"));
+        write_tree(&root, &self.start)?;
+        fs::write(&report, "")?;
+        let command = saver(&self.first.plan, &root, &report)?;
+        let refusals = &self.first.refusals;
+        let stopped = Stopped::after(log, refusals, &call.name, call.number, &command)?;
+        stopped.ok_or_else(|| format!("no stop after {}", call.text).into())
     }
 
     /// Whether the first program has said that its game is saved.
@@ -228,6 +237,61 @@ impl Pair {
         }
     }
 
+    /// The other program saves while the first one stands still, which is refused, and then again.
+    fn save_too_and_again(&self, stopped: Stopped<'_>) -> Result<()> {
+        let refused = self.save_too()?;
+        stopped.go_on()?;
+        match (refused, self.save_too()?) {
+            (Some(_), None) => Ok(()),
+            said => Err(format!("the other program says {said:?}").into()),
+        }
+    }
+
+    /// This program saves the game of the other one and waits until the first one has ended, because
+    /// both have the same history.
+    fn save_too_with_the_same_history(&self, stopped: Stopped<'_>) -> Result<()> {
+        let root = self.folder.root();
+        let (path, data) = (root.join(PGN), root.join(DATA));
+        let history = PgnHistory {
+            root: &data,
+            captured_at: 1_798_800_000,
+        };
+        let game = self.other.games[1].last().ok_or("no game")?;
+        thread::scope(|scope| {
+            let save = scope.spawn(|| add_pgn_game(&path, game, Some(history)));
+            thread::sleep(Duration::from_millis(300));
+            let waits = !save.is_finished();
+            stopped.go_on()?;
+            save.join().map_err(|_| "it has panicked")??;
+            waits.then_some(()).ok_or_else(|| "it did not wait".into())
+        })
+    }
+
+    /// What can be found in the file and in the two histories. A version is named after the games
+    /// that it has besides those of the start.
+    fn versions(&self, foreign: &Game) -> Result<[Vec<String>; 3]> {
+        let root = self.folder.root();
+        let [start, _] = &self.first.games;
+        let name = |version: Vec<Game>| -> Result<String> {
+            let added = version.strip_prefix(&**start).ok_or("a game is gone")?;
+            let names = added.iter().map(|game| {
+                let is_last = |saver: &Saver| saver.games[1].last() == Some(game);
+                match game {
+                    _ if is_last(&self.first) => Ok("first"),
+                    _ if is_last(&self.other) => Ok("other"),
+                    _ if game == foreign => Ok("foreign"),
+                    _ => Err("nobody has saved this game"),
+                }
+            });
+            Ok(names.collect::<Result<Vec<_>, _>>()?.join(" "))
+        };
+        let names =
+            |versions: Vec<Vec<Game>>| versions.into_iter().map(name).collect::<Result<Vec<_>>>();
+        let file = names(vec![read_pgn(&fs::read(root.join(PGN))?)?]);
+        let [first, other] = [DATA, OTHER_DATA].map(|data| earlier_states(&root, PGN, data));
+        Ok([file?, names(first?)?, names(other?)?])
+    }
+
     /// Fails unless the file holds the games of the start and those that were saved.
     fn check(&self, first: Option<bool>, other: bool) -> Result<()> {
         let mut games = match fs::read(self.folder.root().join(PGN)) {
@@ -250,6 +314,63 @@ impl Pair {
         }
         Err(format!("{} other games", games.len()).into())
     }
+}
+
+/// The first program has looked at the file for the last time and renames its new one over it next,
+/// because files cannot be exchanged. Every save ends like that on macOS and Windows. Somebody else
+/// changes the file right then. Another save with this library waits or is refused, and nothing is
+/// lost. What a program without this library has saved is gone, also from the histories.
+pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
+    type Change<'a> = &'a dyn Fn(Stopped<'_>) -> Result<()>;
+    let pair = Pair::new(name, "history", [true, true])?;
+    let (root, log) = (pair.folder.root(), pair.folder.beside("log"));
+    let path = root.join(PGN);
+    let calls = &pair.first.calls;
+    let is_rename = |call: &Call| call.name == "rename" && call.text.ends_with(" -> club.pgn");
+    let rename = calls.iter().position(is_rename).ok_or("no rename")?;
+    let last = &calls[rename - 1];
+
+    let foreign = game(5000, 1, 40)?;
+    let mut theirs = pair.start[PGN].clone().ok_or("no file")?;
+    theirs.extend(b"\n");
+    pgn::write_game(&foreign, &mut theirs)?;
+    let replace: Change<'_> = &|stopped| {
+        let new = root.join("new");
+        fs::write(&new, &theirs)?;
+        fs::rename(new, &path)?;
+        stopped.go_on()
+    };
+    let write: Change<'_> = &|stopped| {
+        fs::write(&path, &theirs)?;
+        stopped.go_on()
+    };
+    let remove: Change<'_> = &|stopped| {
+        fs::remove_file(&path)?;
+        stopped.go_on()
+    };
+    let save: Change<'_> = &|stopped| pair.save_too_and_again(stopped);
+    let save_by: Change<'_> = &|stopped| pair.save_too_with_the_same_history(stopped);
+    // The versions in the file, in the history of the first program and in that of the other one.
+    // Each is named after the games that it has besides those of the start.
+    let cases: [(&str, Change<'_>, [&[&str]; 3]); 5] = [
+        ("saved", save, [&["first other"], &[""], &["first"]]),
+        ("saved by", save_by, [&["first other"], &["first", ""], &[]]),
+        ("replaced", replace, [&["first"], &[""], &[]]),
+        ("written into", write, [&["first"], &[""], &[]]),
+        ("removed", remove, [&["first"], &[""], &[]]),
+    ];
+    let mut counts = Counts::new();
+    for (how, change, expected) in cases {
+        let what = format!("{name}, {how} after {}", last.text);
+        change(pair.stop_after(last, &log)?)
+            .map_err(|problem| fault(format!("{what}: {problem}")))?;
+        let found = pair.versions(&foreign)?;
+        if !pair.first_is_done()? || found != expected {
+            return Err(fault(format!("{what}: {found:?} instead of {expected:?}")));
+        }
+        *counts.entry("stops").or_default() += 1;
+    }
+    Ok(counts)
 }
 
 /// Two programs save at once where files cannot be exchanged and one of them or both cannot lock
