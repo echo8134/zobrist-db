@@ -168,6 +168,26 @@ impl Drop for Stopped<'_> {
     }
 }
 
+/// No signal reaches the one that stopped first once it has ended.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+fn wakes_the_one_that_stopped_last() -> Result<()> {
+    let folder = crate::Directory::new("wakes")?;
+    let (log, root) = (folder.beside("log"), folder.root());
+    let mut command = Command::new("sh");
+    let two = "(echo > \"$1/one\"); (echo > \"$1/two\")";
+    command.args(["-c", two, "sh"]).arg(&root);
+    let stopped = Stopped::after(&log, &[], "write", 1, &command)?;
+    stopped.ok_or("no stop")?.go_on()?;
+    let log = fs::read_to_string(log)?;
+    let stops = log.lines();
+    let stops = stops.filter_map(|line| line.strip_suffix(" --- stopped by SIGSTOP ---"));
+    let stops: Vec<_> = stops.collect();
+    assert!(stops.len() == 2 && stops[0] != stops[1], "{log}");
+    assert!(root.join("two").try_exists()?);
+    Ok(())
+}
+
 /// False if the program has already ended.
 fn signal(name: &str, thread: &str) -> Result<bool> {
     let status = Command::new("sh")
