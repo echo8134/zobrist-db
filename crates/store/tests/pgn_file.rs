@@ -15,6 +15,8 @@ use zobrist_store::{
 
 const OLD_GAME: &[u8] = b"[White \"Old\"]\n\n1. e4 e5 1-0";
 const NEW_GAME: &[u8] = b"[White \"New\"]\n\n1. d4 d5 *";
+/// The reader keeps the tags, and reports that it cannot read the start position.
+const ONLY_TAGS: &[u8] = b"[White \"Ada\"]\n[FEN \"nowhere\"]\n\n*";
 
 fn target(test: &str) -> PathBuf {
     env::temp_dir().join(format!("zobrist-store-pgn-{test}-{}.pgn", process::id()))
@@ -315,19 +317,68 @@ fn adds_one_game_as_the_last_game_and_gives_its_number() -> io::Result<()> {
 }
 
 #[test]
+fn saves_a_game_with_only_tags_and_an_unreadable_start_position() -> io::Result<()> {
+    let path = target("only-tags");
+    let new = game(ONLY_TAGS)?;
+    assert_eq!(add_pgn_game(&path, &new, None)?, (number(1)?, None));
+    assert_eq!(add_pgn_game(&path, &new, None)?, (number(2)?, None));
+    let once = [ONLY_TAGS, b"\n"].concat();
+    assert_eq!(fs::read(&path)?, [&once[..], b"\n", &once].concat());
+
+    fs::write(&path, [OLD_GAME, b"\n\n", OLD_GAME, b"\n"].concat())?;
+    replace_pgn_game(&path, number(1)?, &new, None, None)?;
+    assert_eq!(
+        fs::read(&path)?,
+        [ONLY_TAGS, b"\n\n", OLD_GAME, b"\n"].concat()
+    );
+    assert_eq!(read_pgn_game(&path, number(1)?)?, Some(new));
+    fs::remove_file(path)
+}
+
+#[test]
+fn refuses_to_save_over_a_game_whose_unreadable_start_position_can_hide_text() -> io::Result<()> {
+    let path = target("hidden-text");
+    let held = game(ONLY_TAGS)?;
+    for text in ["*", "1. e4 e5 *", "1. e4", "stray text *", "{cut off"] {
+        let old = format!("[White \"Ada\"]\n[FEN \"nowhere\"]\n\n{text}");
+        fs::write(&path, &old)?;
+        assert_eq!(read_pgn_game(&path, number(1)?)?.as_ref(), Some(&held));
+        for new in [NEW_GAME, ONLY_TAGS] {
+            let error = replace_pgn_game(&path, number(1)?, &game(new)?, Some(&held), None);
+            assert_eq!(
+                error.unwrap_err().to_string(),
+                "Only a part of this game could be read. Save it as a new game. \
+                 Problem: FEN tag is not a legal position."
+            );
+            assert_eq!(fs::read_to_string(&path)?, old);
+        }
+    }
+    fs::remove_file(path)
+}
+
+#[test]
 fn refuses_to_add_a_game_that_the_end_of_the_file_would_take_in() -> io::Result<()> {
     let path = target("add-one-open");
-    let new = game(NEW_GAME)?;
-    let open_ends: [&[u8]; 2] = [b"1. d4 {unfinished", b"1. d4 *\n\n[Black \"Cut"];
+    let open_ends: [&[u8]; 5] = [
+        b"1. d4 {unfinished",
+        b"1. d4 *\n\n[Black \"Cut",
+        // The reader gives the same game for these as for the new one, and reports another problem
+        // first or the same one.
+        b"[White \"New\"]\n\n1. d4 d5 2. Ke5 {unfinished",
+        b"[White \"Ada\"]\n[FEN \"nowhere\"]\n\n{unfinished",
+        b"[White \"Ada\"]\n[FEN \"nowhere\"]\n\n1. e4 stray {unfinished",
+    ];
     for old in open_ends {
-        fs::write(&path, old)?;
-        let error = add_pgn_game(&path, &new, None).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            "the file would not read back with the new game as its last game"
-        );
-        assert_eq!(fs::read(&path)?, old);
+        for new in [NEW_GAME, ONLY_TAGS] {
+            fs::write(&path, old)?;
+            let error = add_pgn_game(&path, &game(new)?, None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "the file would not read back with the new game as its last game"
+            );
+            assert_eq!(fs::read(&path)?, old);
+        }
     }
     fs::remove_file(path)
 }
@@ -764,6 +815,38 @@ fn a_delete_belongs_to_the_path_and_all_bytes_of_the_listed_version() -> io::Res
     assert_eq!(error.to_string(), stale);
     assert!(!file.try_exists()?);
     fs::remove_dir_all(root)
+}
+
+#[test]
+fn saves_games_with_windows_line_ends_in_their_comments() -> io::Result<()> {
+    const COMMENTED: &[u8] = b"[White \"Dee\"]\r\n\r\n1. e4 {one\r\ntwo} *\r\n";
+    let path = target("comment-line-ends");
+    let original = [ADA, b"\r\n", COMMENTED, b"\r\n", ADA].concat();
+    fs::write(&path, &original)?;
+    let held = read_pgn_game(&path, number(2)?)?.unwrap();
+    assert_eq!(held, game(COMMENTED)?);
+
+    // As the editor of the app saves: twice, each time with the game that it holds.
+    let edited = game(b"[White \"Dee\"]\r\n\r\n1. e4 {one\r\ntwo\r\nthree} *\r\n")?;
+    replace_pgn_game(&path, number(2)?, &edited, Some(&held), None)?;
+    assert_eq!(read_pgn_game(&path, number(2)?)?.unwrap(), edited);
+    replace_pgn_game(&path, number(2)?, &held, Some(&edited), None)?;
+    assert_eq!(read_pgn_game(&path, number(2)?)?.unwrap(), held);
+    let saved = fs::read(&path)?;
+    assert!(saved.starts_with(&[ADA, b"\r\n"].concat()));
+    assert!(saved.ends_with(&[b"\r\n\r\n", ADA].concat()));
+
+    // A caller can build such a game without the reader, as the database does.
+    let mut builder = GameBuilder::new(Vec::new(), ChessPosition::default());
+    builder.comment("one\r\ntwo\r\r\nthree".to_owned());
+    let built = builder.finish(Outcome::Draw);
+    add_pgn_game(&path, &built, None)?;
+    add_pgn_games(&path, None, |add| add(&built))?;
+    replace_pgn_game(&path, number(1)?, &built, None, None)?;
+    for row in [1, 4, 5] {
+        assert_eq!(read_pgn_game(&path, number(row)?)?.unwrap(), built);
+    }
+    fs::remove_file(path)
 }
 
 #[cfg(unix)]
