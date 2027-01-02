@@ -5,7 +5,7 @@ diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
 @@ -373,7 +373,7 @@ fn keep_alone(path: &Path, file: File) -> io::Result<(Locked, bool)> {
-     let names = winapi_util::file::information(&file)?.number_of_links();
+     let names = winapi_util::file::information(&*file)?.number_of_links();
      #[cfg(unix)]
      let names = std::os::unix::fs::MetadataExt::nlink(&found);
 -    Ok((file, names == 1))
