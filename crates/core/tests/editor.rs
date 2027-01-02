@@ -370,6 +370,27 @@ fn adding_a_line_extends_an_annotated_variation_and_keeps_the_board_at_its_origi
 }
 
 #[test]
+fn adding_a_line_finds_it_in_any_copy_of_a_repeated_move() -> io::Result<()> {
+    let text = "1. e4 c5 (1... e5 2. Nf3) (1... e5 2. Nc3 Nf6) *\n";
+    let mut editor = open(text)?;
+    assert_eq!(
+        editor.add_variation(&uci_line("e2e4 e7e5 b1c3 g8f6")?),
+        Ok(false)
+    );
+    assert_state(&editor, &[], text)?;
+    assert!(!editor.can_undo());
+    assert_eq!(
+        editor.add_variation(&uci_line("e2e4 e7e5 b1c3 b8c6")?),
+        Ok(true)
+    );
+    assert_state(
+        &editor,
+        &[],
+        "1. e4 c5 (1... e5 2. Nf3) (1... e5 2. Nc3 Nf6 (2... Nc6)) *\n",
+    )
+}
+
+#[test]
 fn following_a_known_line_only_moves_the_board_and_keeps_both_histories() -> io::Result<()> {
     let text = "1. e4 e5 (1... c5 {Sharp} 2. Nf3 (2. Nc3 $1 2... Nc6)) 2. Nf3 *\n";
     let mut editor = open(text)?;
@@ -539,6 +560,25 @@ fn an_inserted_game_shares_known_moves_and_ends_with_its_citation() -> io::Resul
     assert_state(&editor, &[0, 0], before)?;
     assert!(!editor.can_undo());
     Ok(())
+}
+
+#[test]
+fn inserting_a_game_finds_its_moves_in_any_copy_of_a_repeated_move() -> io::Result<()> {
+    let text = "1. e4 c5 (1... e5 2. Nf3) (1... e5 2. Nc3 Nf6) *\n";
+    let mut editor = open(text)?;
+    let known = game("", "1. e4 e5 2. Nc3 Nf6 *")?;
+    assert_eq!(editor.insert_game(&known), Ok(None));
+    assert_state(&editor, &[], text)?;
+    let longer = game("", "1. e4 e5 2. Nc3 Nf6 3. f4 *")?;
+    assert_eq!(
+        editor.insert_game(&longer),
+        Ok(Some(Place(vec![0, 2, 0, 0])))
+    );
+    assert_state(
+        &editor,
+        &[],
+        "1. e4 c5 (1... e5 2. Nf3) (1... e5 2. Nc3 Nf6 3. f4) *\n",
+    )
 }
 
 #[test]
