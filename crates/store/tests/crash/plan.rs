@@ -496,6 +496,8 @@ impl Plan {
         // a game, and then a part of 64 MiB that holds the game decides whether the file grows.
         let many = match size {
             "index" => games(200, 0)?,
+            // A damaged first block can hide later games without hiding the tag dictionary.
+            "unindexed" => games(1, 20_000)?,
             "large" => games(40, 300_000)?,
             _ => games(6, 0)?,
         };

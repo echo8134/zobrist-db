@@ -421,6 +421,7 @@ tests! {
         stopped_create "stopped/create"
         stopped_append "stopped/append"
         stopped_replace "stopped/replace"
+        stopped_replace_no_exchange "stopped/replace-no-exchange"
         stopped_copy "stopped/copy"
         stopped_open "stopped/open"
         stopped_open_torn "stopped/open-torn"
@@ -469,6 +470,7 @@ tests! {
     #[cfg(unix)]
     damaged::change_every_byte {
         changed_byte_small "changed-byte/small"
+        changed_byte_unindexed "changed-byte/unindexed"
         changed_byte_index "changed-byte/index"
         changed_byte_version_1 "changed-byte/version-1"
         changed_byte_version_2 "changed-byte/version-2"
