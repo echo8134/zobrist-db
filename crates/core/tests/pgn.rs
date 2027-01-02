@@ -1356,6 +1356,118 @@ fn only_a_blank_line_separates_a_cut_off_tag_name_from_the_game() {
 }
 
 #[test]
+fn a_bracket_on_the_next_line_ends_its_tag() {
+    for end in ["\n", "\r\n", " \t\n  ", "\r\n\t"] {
+        for (tag, skipped) in [
+            ("[Event \"Cup\"", ""),
+            ("[Event \"Cup", ""),
+            ("[Event \"Cup\\", ""),
+            ("[Event \"", ""),
+            ("[Event Cup", "skipped text \"[Event Cup\""),
+            ("[Event", "skipped text \"[Event\""),
+            ("[", "skipped text \"[\""),
+        ] {
+            // A space in front of the line end belongs to a value that is cut off.
+            let end = if tag.contains("\"Cup\"") {
+                end
+            } else {
+                end.trim_start_matches([' ', '\t'])
+            };
+            for (before, behind) in [
+                ("", "\n[Black \"B\"]\n\n1. e4 *\n"),
+                ("[White \"A\"]\n", "\n[Black \"B\"]\n\n1. e4 *\n"),
+                ("[White \"A\"]\n", " [Black \"B\"] 1. e4 *\n"),
+                ("[Black \"B\"]\n", "\n\n1. e4 *\n"),
+            ] {
+                let source = format!("{before}{tag}{end}]{behind}");
+                let entries = read(source.as_bytes()).unwrap();
+                assert_eq!(entries.len(), 1, "{source:?}");
+                let Entry::Game {
+                    game,
+                    problem: None,
+                    range: Some(range),
+                    left_out,
+                    ..
+                } = &entries[0]
+                else {
+                    unreachable!("{source:?}: {entries:?}");
+                };
+                assert_eq!(*range, 0..source.trim_end().len() as u64, "{source:?}");
+                assert_eq!(left_out.to_string(), skipped, "{source:?}");
+                // The same tags and moves as with the bracket on the line of the tag.
+                let value = tag.strip_prefix("[Event \"").map(|value| {
+                    let value = value.trim_end_matches('"');
+                    format!("[Event \"{}\"]\n", value.replace('\\', "\\\\"))
+                });
+                let usual = format!(
+                    "{before}{}{}",
+                    value.unwrap_or_default(),
+                    behind.trim_start()
+                );
+                let usual = read(usual.as_bytes()).unwrap();
+                assert_eq!(
+                    Some(game.as_ref()),
+                    split(&usual[0]).map(|(game, _)| game),
+                    "{source:?}"
+                );
+
+                let (slow, result) = read_source(OneByteAtATime(source.as_bytes()));
+                result.unwrap();
+                assert_eq!(slow, entries);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bracket_behind_a_blank_line_does_not_take_in_a_tag_fragment() {
+    for end in ["\n", "\r\n"] {
+        for fragment in ["[Event", "["] {
+            let before = format!("{fragment}{end}{end}]{end}");
+            let source = format!("{before}[White \"A\"]\n\n1. e4 *");
+            let entries = read(source.as_bytes()).unwrap();
+            let [
+                Entry::StrayText { range, .. },
+                ..,
+                Entry::Game {
+                    game,
+                    range: Some(place),
+                    left_out,
+                    ..
+                },
+            ] = entries.as_slice()
+            else {
+                unreachable!("{source:?}: {entries:?}");
+            };
+            assert_eq!(*range, 0..fragment.len() as u64, "{source:?}");
+            assert_eq!(
+                *place,
+                before.len() as u64..source.len() as u64,
+                "{source:?}"
+            );
+            assert_eq!(game.tags(), [tag("White", "A")], "{source:?}");
+            assert!(left_out.is_empty(), "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bracket_behind_a_blank_line_does_not_end_a_tag() {
+    for end in ["\n", "\r\n", "\n \t"] {
+        for cut in ["[Event \"Cup\"", "[Event \"Cup"] {
+            let source = format!("{cut}{end}{end}]\n[White \"A\"]\n\n1. e4 *");
+            let entries = read(source.as_bytes()).unwrap();
+            let [Entry::Game { left_out, .. }, Entry::Game { game, .. }] = entries.as_slice()
+            else {
+                unreachable!("{source:?}: {entries:?}");
+            };
+            assert_eq!(left_out.to_string(), "skipped text \"]\"", "{source:?}");
+            assert_eq!(game.tags(), [tag("White", "A")], "{source:?}");
+        }
+    }
+}
+
+#[test]
 fn a_lone_bracket_has_its_own_range_before_the_next_game() {
     let source = b"1. e4 *\n\n[ \t\r\n\r\n[White \"New\"]\n\n*";
     let entries = read(source).unwrap();

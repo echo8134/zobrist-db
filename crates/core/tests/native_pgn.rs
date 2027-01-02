@@ -145,13 +145,13 @@ fn reports_a_drop_with_check_as_illegal() {
 }
 
 #[test]
-fn a_tag_closed_by_a_newline_leaves_a_bracket_on_the_next_line_as_text() {
+fn a_bracket_on_the_next_line_ends_a_tag_without_its_closing_quote() {
     let entries = read(b"[Event \"A\n]\n[White \"B\"]\n\n1. e4 *").unwrap();
     assert!(matches!(entries.as_slice(),
-        [Entry::Game { .. }, Entry::Game { game, .. }]
-        if game.tag("White") == Some("B")
+        [Entry::Game { game, .. }]
+        if game.tag("Event") == Some("A") && game.tag("White") == Some("B")
     ));
-    assert_eq!(left_out(&entries), ["skipped text \"]\"", ""]);
+    assert_eq!(left_out(&entries), [""]);
 }
 
 #[test]
