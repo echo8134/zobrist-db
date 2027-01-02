@@ -254,11 +254,12 @@ impl StateFolder {
     /// Waits until the name of this folder is on the disk, before it gets its first state. If that
     /// fails, a new folder takes its place, so that the next save syncs a name that was written
     /// again. It is never missing meanwhile, or another file with the same key could take its place.
-    /// Where two folders cannot be exchanged, the next save only syncs the name again.
+    /// Where two folders cannot be exchanged, the next save only syncs the name again. So it is on
+    /// macOS, where a name can go on opening the earlier file for a moment after an exchange.
     #[cfg(unix)]
     fn sync_name(&self) -> io::Result<()> {
         let synced = sync_name(&self.path);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         if synced.is_err() {
             use rustix::fs::{CWD, RenameFlags, renameat_with};
             let owner = fs::read(self.path.join("owner"))?;

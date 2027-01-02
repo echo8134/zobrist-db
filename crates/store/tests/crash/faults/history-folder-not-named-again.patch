@@ -5,7 +5,7 @@ Noticed by: unsynced_folder_history
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -263,7 +263,6 @@
+@@ -264,7 +264,6 @@
              use rustix::fs::{CWD, RenameFlags, renameat_with};
              let owner = fs::read(self.path.join("owner"))?;
              let new = staged_folder(&self.path, &owner)?;
