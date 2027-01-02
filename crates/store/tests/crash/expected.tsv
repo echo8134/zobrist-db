@@ -64,6 +64,7 @@ interrupted/pgn-replace-again	crashes=100 states=1 kills=30 saves=1 stops=1	cras
 interrupted/pgn-restore-again	crashes=530 states=1 next-saves=7 kills=30 saves=7 stops=1	crashes=92000 states=1 next-saves=8100 kills=30 saves=7 stops=16
 unsynced-folder/all	operations=18 refusals=40	operations=18 refusals=40
 unsynced-folder/history	crashes=100 refusals=2	crashes=100 refusals=2
+unsynced-folder/others	stops=1 saves-of-others=1	stops=1 saves-of-others=1
 stopped/create	stops=9 saves-of-others=8	stops=9 saves-of-others=8
 stopped/append	stops=43 saves-of-others=1	stops=43 saves-of-others=1
 stopped/replace	stops=85 saves-of-others=15	stops=85 saves-of-others=15

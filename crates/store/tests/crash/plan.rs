@@ -26,7 +26,7 @@ pub const PGN: &str = "club.pgn";
 /// A symbolic link to the database, in the folder above that of the player.
 pub const LINK: &str = "link.zobrist";
 /// Where the history of PGN files lies.
-const DATA: &str = "data";
+pub const DATA: &str = "data";
 
 /// What a file of the player has to hold.
 #[derive(Clone, PartialEq)]
