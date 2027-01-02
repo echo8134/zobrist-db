@@ -22,21 +22,31 @@ Less code is better. Follow the code that is there and delete what your change r
 a number, and for "no difference" as much as for a win.
 
 - **A bug is real once it is reproduced.** Give the commit, the command or test, and the output.
+  Report a suspected one at once, with the label `needs repro`. Nobody builds on it until the
+  failure itself has been seen.
 - **A fix starts with a test that fails without it.** Show both results for your own pull request:
-  red at its base commit, green at its last commit.
+  red at its base commit, green at its last commit. Red means that the same test with the same
+  input fails at the assertion it is about. A build error, a missing tool or a run of no tests is
+  not a red.
 - **A test must show that it ran what it is about.** A test of two saves at once that can pass
   without a second save proves nothing. Count what was exercised and fail below the expected
   number.
 - **A check is proven once it has noticed planted faults.** Only a named failure that fits the
-  fault is a catch. A missing input, a killed runner, a timeout or used-up retries is a broken run.
-  A test that wrongly says "passed" is worse than no test.
+  fault is a catch. A missing input, a killed runner, a full disk, a timeout or used-up retries is
+  a broken run. A test that wrongly says "passed" is worse than no test.
+- **Planted faults prove a check only for what was planted.** The check also has to stay green on
+  the unchanged code and on a second right way to do the same thing. Running known faults again
+  shows that they stay caught, not that the next one will be.
 - **A list of what is covered names only what a check really exercises.** Everything else is
   listed as a gap.
-- **A number needs its setting.** Same input, same machine, both versions in turns, at least five
+- **A timing needs its setting.** Same input, same machine, both versions in turns, at least five
   rounds, median and spread. Name the input (real games, generated ones, or copies of a smaller
-  file), the machine and whether it was quiet. A timing from a busy or shared machine is rough.
-  Say so, and don't decide on it. Check that both versions gave the same answers before you
-  compare their times. Report what got worse too.
+  file), the kind of machine (cores, memory, drive, never its name) and whether it was quiet. A
+  timing from a busy or shared machine is rough. Say so, and don't decide on it. Check that both
+  versions gave the same answers before you compare their times. Report what got worse too.
+- **A count needs its list.** For "31 of 40 noticed" or "no game lost in 60,000 files", keep every
+  input and every result, say what was left out and why, and give the command or the file that a
+  second person can run.
 - **Say what you did not check.** "Not proven" is a result.
 
 ## How work lands
@@ -49,27 +59,54 @@ We merge small changes often. A fix that waits in a branch protects nobody.
   at least once an hour, and results and notes with it. What has to stay private goes to a private
   repository, not nowhere.
 - **An open fault or a gap in the tests becomes an issue when it is found**, not when it is fixed.
-  The pull request that fixes it closes it.
+  The pull request that fixes it closes it. An issue filed without the forms gets its labels by
+  hand.
+- **Every pull request has one owner**, who answers its review and merges it. Before you push to
+  a branch that is not yours, read its newest commits and comments, and say on the pull request
+  what you are about to do.
 - **GitHub runs the checks**, on Linux, macOS and Windows, so they cost no time on the machine
   where you measure.
-- **Merge when** `check` and every other check that ran are green on the last commit, and one
-  Codex review has completed with each finding fixed or answered. Then squash.
+- **Merge when**, on the last commit, `check` is green, every other check that applies to the
+  changed files has run and is green, and one Codex review has completed with each finding fixed
+  or answered. The second checker applies to every change of the code or the build, but GitHub
+  starts it only for `crates/` and its own folder. For a change to `Cargo.toml`, `Cargo.lock`, the
+  toolchain or `scripts/`, start it by hand or name the gap. A job that is skipped by design, such
+  as the planted faults when the checker did not change, is fine. A check that is missing,
+  cancelled or undecided is not green.
+- **A red check is read, not rerun.** If the failure has nothing to do with the change, find or
+  file the issue of that test, add the run to it, and rerun once.
+- **Test what will be on `main`.** The checks ran on the `main` of their day. If `main` has moved
+  in the same crate since, bring the branch up to date or run the tests on `main` plus the change
+  before you merge. After the merge, look at the run of `main`.
+- **Squash with the title and the description as the message**, and read the message before you
+  merge. GitHub adds a `Co-authored-by` line for every other author of the branch by itself.
 - **If `main` turns red, fixing it comes before everything else.**
-- Changes to `tools/second-checker` go into pull requests of their own, because they start its
-  planted faults as 15 more jobs. A change that moves code which a planted fault patches refits
-  that fault in the same pull request.
+- Work on `tools/second-checker` alone goes into a pull request of its own, because it starts
+  the planted faults as 15 more jobs.
+- **What has to change together, changes together.** When a change makes another answer the
+  right one (a limit, a rule of the editor, the stored bytes), the checker's expectation, the
+  planted fault, the fixture or the model test that held the old answer changes in the same pull
+  request. The description names each of them and who checked it apart from the author.
 
 ## Changes to saving or to the file format
 
 These can lose games, so they need more than the usual checks.
 
-- Say `Format: unchanged` or `Format: N to M` in the pull request. A change to the stored bytes
-  needs a new version number and a tested upgrade from the version before.
+- Say which part changes: the stored games, a player's PGN file, or an index that can be built
+  again. Only the first two can lose a game.
+- Say `Format: unchanged` or `Format: N to M` in the pull request. The number stands for what a
+  reader must know to read every game. It changes when a reader of version N could refuse or
+  misread a file that the new code writes, and then it needs a tested upgrade from every earlier
+  version that we still open. If the bytes change and the number stays, show a reader of the last
+  release reading the new file.
 - Run the full [crash tests](.github/workflows/crash-tests.yml) for the last commit and link the
-  run: `gh workflow run crash-tests.yml -f commit=YOUR-BRANCH`. They take about 50 minutes.
-- Name the versions whose files you tested with each other, and those that you did not.
-- For a change that the app has to follow, open the app's pull request against your branch first.
-  Its checks then run before the library merges.
+  run: `gh workflow run crash-tests.yml -f commit=YOUR-BRANCH`. They take about 50 minutes. Write
+  down the commit that the run tested, because a branch moves.
+- Name the versions whose files you tested with each other, and those that you did not. A few
+  files of one version show only those files.
+- For a change that the app has to follow, the app's pull request pins your last commit first, so
+  that its checks run before the library merges. After the merge it pins the merged commit and
+  runs them again. Here we write only that the app's checks passed, and for which commit.
 - Say whether the fix has reached a release. A fix on `main` protects nobody until the app ships
   it.
 

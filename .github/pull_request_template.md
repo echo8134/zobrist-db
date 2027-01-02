@@ -21,8 +21,9 @@ Who or what this PR touches, and why that is safe or risky. For a change to savi
 ## Verification
 
 - The base and the last commit that you tested.
-- For a fix: the test that is red at the base and green at the last commit, with the command or the run link. Say how the test shows that it ran the failing path.
+- For a fix: the test that is red at the base and green at the last commit, with the command or the run link. Red is a failed assertion of that test, not a build error. Say how the test shows that it ran the failing path.
+- For a change that makes another answer the right one: the checker's expectation, planted fault, fixture or model test that changed with it, and who checked it apart from you.
 - For a number: the input and the operation, that both versions gave the same answers, rounds, median and spread, the machine and whether it was quiet.
 - For a change to saving or to the stored bytes: the full crash-test run for the last commit.
 
-List a check that did not run as a gap. A weaker or removed test or a loosened limit needs the line `Weaker on purpose: FILE, because REASON`.
+List a check that applies and did not run as a gap, and a failed run that you reran, with its issue. A weaker or removed test or a loosened limit needs the line `Weaker on purpose: FILE, because REASON`.
