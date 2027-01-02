@@ -290,6 +290,28 @@ fn a_game_with_more_moves_than_a_byte_counts_can_be_upgraded_and_added() -> Resu
 }
 
 #[test]
+fn an_upgrade_keeps_the_symbols_of_variations_inside_variations() -> Result<()> {
+    let directory = Directory::new("nested-symbols")?;
+    let path = directory.0.join("games.zobrist");
+    let mut game = GameBuilder::new(Vec::new(), ChessPosition::default());
+    for (depth, first) in (1..).zip(["e4", "d4", "c4", "Nf3"]) {
+        if depth > 1 {
+            game.begin_variation().map_err(|_| "No variation")?;
+        }
+        game.play(first.parse()?).map_err(|_| "Illegal move")?;
+        game.annotate(AnnotationSymbol(depth))
+            .map_err(|_| "No move")?;
+    }
+    let games = [game.finish(Outcome::Unknown)];
+    fs::write(&path, version_1(&games))?;
+    upgrade(&path)?;
+    let mut database = Database::open(&path)?;
+    let read: Vec<_> = database.games()?.collect::<std::result::Result<_, _>>()?;
+    assert_eq!(read, games);
+    Ok(())
+}
+
+#[test]
 fn a_collection_of_version_2_keeps_its_games_and_gets_a_new_index() -> Result<()> {
     let directory = Directory::new("version-2")?;
     let path = directory.0.join("games.zobrist");

@@ -1463,6 +1463,70 @@ fn combined_filters_agree_with_and_without_an_index() {
 }
 
 #[test]
+fn a_game_has_to_meet_every_condition_about_its_moves() -> Result<()> {
+    let directory = Directory::new("every-condition")?;
+    let path = directory.0.join("games");
+    let games = [
+        "1. e4 d6 2. d4 e5 3. dxe5 dxe5 4. Qxd8+ {No queens} Kxd8 *",
+        "1. e4 e5 2. d4 exd4 3. Qxd4 Qf6 4. Qxf6 {No queens} Nxf6 *",
+        "1. e4 d5 2. e5 {Space} *",
+        "1. e4 d6 2. d4 e5 3. dxe5 dxe5 4. Qxd8+ Kxd8 *",
+    ]
+    .map(|pgn| {
+        zobrist_core::pgn::read_single_game(pgn.as_bytes())
+            .unwrap()
+            .game
+    });
+    store(&path, &games)?;
+    let mut database = Database::open(&path)?;
+    let no_queens = || SideMaterial {
+        queens: 0..=0,
+        ..any()
+    };
+    // Each condition alone leaves out one game.
+    let wanted = [
+        (
+            Condition::Annotations(AnnotationQuery {
+                kinds: vec![AnnotationKind::Comment],
+                ..AnnotationQuery::default()
+            }),
+            [1, 2, 3],
+        ),
+        (
+            Condition::Material(MaterialQuery {
+                white: no_queens(),
+                black: no_queens(),
+                bishops: None,
+                reversed: false,
+                positions: NonZeroUsize::MIN,
+            }),
+            [1, 2, 4],
+        ),
+        (
+            Condition::Placement(PlacementQuery {
+                pieces: "8/8/8/4P3/8/8/8/8".parse().unwrap(),
+                exact: false,
+                reversed: false,
+            }),
+            [1, 3, 4],
+        ),
+    ];
+    for (first, with_first) in &wanted {
+        assert_eq!(listed(&mut database, slice::from_ref(first))?, with_first);
+        for (second, with_second) in &wanted {
+            let mut both = with_first.to_vec();
+            both.retain(|number| with_second.contains(number));
+            let conditions = [first.clone(), second.clone()];
+            let found = listed(&mut database, &conditions)?;
+            assert_eq!(found, both, "{conditions:?}");
+        }
+    }
+    let all = wanted.map(|(condition, _)| condition);
+    assert_eq!(listed(&mut database, &all)?, [1]);
+    Ok(())
+}
+
+#[test]
 fn a_stopped_search_gives_no_answer_and_the_next_one_a_whole_one() {
     let directory = Directory::new("stop").unwrap();
     let path = directory.0.join("games");
@@ -1928,19 +1992,23 @@ fn assert_finds_among_few_and_all(
     Ok(fewest)
 }
 
+/// A side with any pieces.
+fn any() -> SideMaterial {
+    SideMaterial {
+        queens: 0..=9,
+        rooks: 0..=9,
+        bishops: 0..=9,
+        knights: 0..=9,
+        pawns: 0..=9,
+    }
+}
+
 #[test]
 fn games_with_a_material_are_found_with_and_without_an_index() {
     let directory = Directory::new("material").unwrap();
     let path = directory.0.join("games");
     let games = varied_games(700).unwrap();
     grow(&path, &games, 650).unwrap();
-    let any = || SideMaterial {
-        queens: 0..=9,
-        rooks: 0..=9,
-        bishops: 0..=9,
-        knights: 0..=9,
-        pawns: 0..=9,
-    };
     let query = |positions| MaterialQuery {
         white: SideMaterial {
             pawns: 7..=7,
@@ -1980,6 +2048,75 @@ fn games_with_a_material_are_found_with_and_without_an_index() {
 }
 
 #[test]
+fn a_material_search_counts_every_kind_of_piece() -> Result<()> {
+    let directory = Directory::new("kinds")?;
+    let path = directory.0.join("games");
+    // In each game White has one piece besides the king, each time of another kind.
+    let games = ["Q", "R", "B", "N", "P"].map(|piece| {
+        let fen = format!("4k3/8/8/8/8/8/{piece}7/4K3 w - - 0 1");
+        let start = position(&fen, CastlingRules::Standard).unwrap();
+        GameBuilder::new(Vec::new(), start).finish(Outcome::Unknown)
+    });
+    store(&path, &games)?;
+    let mut database = Database::open(&path)?;
+    for (kind, number) in (1..=5).enumerate() {
+        let mut white = any();
+        let counts = [
+            &mut white.queens,
+            &mut white.rooks,
+            &mut white.bishops,
+            &mut white.knights,
+            &mut white.pawns,
+        ];
+        *counts[kind] = 1..=1;
+        let material = Condition::Material(MaterialQuery {
+            white,
+            black: any(),
+            bishops: None,
+            reversed: false,
+            positions: NonZeroUsize::MIN,
+        });
+        let found = listed(&mut database, slice::from_ref(&material))?;
+        assert_eq!(found, [number], "{material:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_material_that_comes_back_has_to_last_long_enough_again() -> Result<()> {
+    let directory = Directory::new("comes-back")?;
+    let path = directory.0.join("games");
+    // White has a queen in the first position. Black takes it, and White promotes to a new one,
+    // which the first game shows in two positions and the second game in three.
+    let moves = ["Rxa1+", "Kd2", "Kd7", "h8=Q", "Ke7", "Qxa1"];
+    let games = [&moves[..5], &moves].map(|moves| {
+        let start = position("4k3/7P/8/8/8/8/r7/Q3K3 b - - 0 1", CastlingRules::Standard);
+        let mut game = GameBuilder::new(Vec::new(), start.unwrap());
+        for san in moves {
+            game.play(san.parse().unwrap()).unwrap();
+        }
+        game.finish(Outcome::Unknown)
+    });
+    store(&path, &games)?;
+    let mut database = Database::open(&path)?;
+    for (positions, expected) in [(2, &[1, 2][..]), (3, &[2]), (4, &[])] {
+        let material = Condition::Material(MaterialQuery {
+            white: SideMaterial {
+                queens: 1..=1,
+                ..any()
+            },
+            black: any(),
+            bishops: None,
+            reversed: false,
+            positions: NonZeroUsize::new(positions).unwrap(),
+        });
+        let found = listed(&mut database, &[material])?;
+        assert_eq!(found, expected, "{positions} in a row");
+    }
+    Ok(())
+}
+
+#[test]
 fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
     let directory = Directory::new("bishops").unwrap();
     let path = directory.0.join("games");
@@ -2009,13 +2146,6 @@ fn games_with_one_bishop_each_are_found_by_the_colours_of_their_squares() {
     games.extend(certain(Some("2003.11.02")));
     games.extend(certain(None));
     grow(&path, &games, 650).unwrap();
-    let any = || SideMaterial {
-        queens: 0..=9,
-        rooks: 0..=9,
-        bishops: 0..=9,
-        knights: 0..=9,
-        pawns: 0..=9,
-    };
     // Like a1, a square is dark if its file and its rank are both even or both odd.
     let is_dark = |square: Square| (square.file() + square.rank()).is_multiple_of(2);
     for squares in [BishopSquares::Same, BishopSquares::Opposite] {
@@ -2102,6 +2232,27 @@ fn games_with_pieces_on_their_squares_are_found_with_and_without_an_index() {
             assert_finds_among_few_and_all(&path, &games, &placement, &expected).unwrap();
         }
     }
+}
+
+#[test]
+fn a_reversed_placement_also_finds_the_other_side_with_the_same_pieces() -> Result<()> {
+    let directory = Directory::new("reversed-placement")?;
+    let path = directory.0.join("games");
+    // White reaches e5 with a pawn, then Black reaches e4. In the last game both stop one short.
+    let games = ["e4 d5 e5", "a3 e5 b3 e4", "e4 e5"]
+        .map(|moves| play(&[], moves, Outcome::Unknown).unwrap());
+    store(&path, &games)?;
+    let mut database = Database::open(&path)?;
+    for (reversed, expected) in [(false, &[1][..]), (true, &[1, 2])] {
+        let placement = Condition::Placement(PlacementQuery {
+            pieces: "8/8/8/4P3/8/8/8/8".parse().unwrap(),
+            exact: false,
+            reversed,
+        });
+        let found = listed(&mut database, &[placement])?;
+        assert_eq!(found, expected, "reversed: {reversed}");
+    }
+    Ok(())
 }
 
 #[test]
