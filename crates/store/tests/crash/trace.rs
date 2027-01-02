@@ -56,11 +56,13 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
     for refusal in refusals {
         strace.args(["-e", &format!("inject={}", injection(refusal))]);
     }
+    // If `strace` does not start, the log of an earlier program must not stand for this one.
+    fs::write(log, "")?;
     // The command can fail because of a refusal. What it reports about its saves counts.
     let output = wrap(strace, command)
         .output()
         .map_err(|error| format!("These tests need strace: {error}"))?;
-    if !log.try_exists()? || log.metadata()?.len() == 0 {
+    if log.metadata()?.len() == 0 {
         return Err(format!("no log: {}", String::from_utf8_lossy(&output.stderr)).into());
     }
     Ok(())

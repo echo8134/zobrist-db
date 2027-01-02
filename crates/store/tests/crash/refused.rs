@@ -151,7 +151,13 @@ pub fn refuse_history_sync(name: &str) -> Result<Counts> {
             number: None,
             error: "EINVAL",
         };
-        save(plan_name, &folder, &start, &[refusal("EIO"), exchange])?;
+        // The save before has left a warning that says the same.
+        fs::remove_file(folder.beside("report.warning"))?;
+        let refused = [refusal("EIO"), exchange];
+        let (_, reports) = save(plan_name, &folder, &start, &refused)?;
+        if reports != ["warned", "done", "done"] {
+            return Err(failed(fault(format!("the library says {reports:?}"))));
+        }
         let warning = fs::read_to_string(folder.beside("report.warning"))?;
         if !warning.contains("(os error 5)") {
             return Err(failed(fault(format!("the library says {warning:?}"))));
