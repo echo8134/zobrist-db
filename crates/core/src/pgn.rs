@@ -155,7 +155,7 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
     let actual = game.start_position();
     // A game whose FEN tag was refused is stored without moves and with the standard position.
     // Earlier versions also refused the tags that `start_position` corrects now.
-    let refused_fen = matches!(game.main_line(), MainLine::Empty { comments } if comments.is_empty())
+    let refused_fen = has_only_tags(game)
         && actual.written() == WrittenPosition::start()
         && written_position(game.tags(), &[]).is_none();
     if !refused_fen {
@@ -199,6 +199,23 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
         }
     }
     writeln!(output, "{}", game.result())
+}
+
+/// Whether the game has neither a move nor a comment.
+fn has_only_tags(game: &Game) -> bool {
+    matches!(game.main_line(), MainLine::Empty { comments } if comments.is_empty())
+}
+
+/// Replaces a `FEN` tag that cannot be read by the position that the game starts from, once it has
+/// more than tags. The reader would leave out everything behind the earlier one.
+pub(super) fn correct_fen(game: &mut Game) {
+    if has_only_tags(game) || start_position(&game.tags).is_some() {
+        return;
+    }
+    let start = game.start_position().written().to_string();
+    if let Some(tag) = game.tags.iter_mut().find(|tag| tag.name == "FEN") {
+        tag.value = start;
+    }
 }
 
 /// Refuses tags that do not reproduce the start position of the game.

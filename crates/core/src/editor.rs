@@ -11,7 +11,7 @@ use crate::game::{
     Node, Outcome, Step, Steps, Tag,
 };
 use crate::openings::{Opening, opening_at};
-use crate::pgn::{escaped_tag_value, validate_comment};
+use crate::pgn::{correct_fen, escaped_tag_value, validate_comment};
 use crate::shapes::{self, Shapes};
 
 /// Each choice plays one move from the start of the game. An empty place is the start.
@@ -1041,7 +1041,8 @@ impl GameEditor {
         result
     }
 
-    fn replace_state(&mut self, next: EditorState) -> bool {
+    fn replace_state(&mut self, mut next: EditorState) -> bool {
+        correct_fen(&mut next.game);
         let before = mem::replace(&mut self.current, next);
         // Playing a move already in the game advances the place and preserves both histories.
         let changed = self.current.game != before.game;

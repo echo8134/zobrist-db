@@ -59,6 +59,67 @@ fn start_position(fen: &str) -> io::Result<ChessPosition> {
         .map_err(|faults| io::Error::other(format!("{faults:?}")))
 }
 
+type Edit = fn(&mut GameEditor, &Game);
+
+#[test]
+fn a_game_with_an_unreadable_start_position_can_be_written_after_every_edit() -> io::Result<()> {
+    let original = "[White \"Ada\"]\n[FEN \"nowhere\"]\n[FEN \"8/8 w\"]\n\n*\n";
+    let usual = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    let other = open("[White \"Ben\"]\n\n{Notes} 1. e4 {Centre} *")?;
+    let edits: [(Edit, &str); 6] = [
+        (
+            |editor, _| editor.play(at("e2"), at("e4"), None).unwrap(),
+            "1. e4 *\n",
+        ),
+        (
+            |editor, _| editor.set_comment("Mine").unwrap(),
+            "{Mine} *\n",
+        ),
+        (
+            |editor, other| assert!(editor.cite_game(other)),
+            "{Ben – ?} *\n",
+        ),
+        (
+            |editor, other| assert_eq!(editor.add_notes(other), Ok(true)),
+            "{Notes} 1. e4 {Centre} *\n",
+        ),
+        (
+            |editor, other| {
+                editor.insert_game(other).unwrap();
+            },
+            "1. e4 {Ben – ?} *\n",
+        ),
+        (
+            |editor, _| {
+                let moves = |editor: &mut GameEditor| editor.play(at("e2"), at("e4"), None);
+                editor.in_one_step(moves).unwrap();
+            },
+            "1. e4 *\n",
+        ),
+    ];
+    for (edit, moves) in edits {
+        let mut game = None;
+        pgn::read_games(original.as_bytes(), |entry| {
+            if let Entry::Game { game: read, .. } = entry {
+                game = Some(*read);
+            }
+        })?;
+        let mut editor = GameEditor::new(game.unwrap());
+        // The tags say what was there as long as the game has nothing else.
+        editor.set_tag(EditableTag::Black, "Cy").unwrap();
+        let named = original.replace("[FEN \"nowhere\"]", "[Black \"Cy\"]\n[FEN \"nowhere\"]");
+        assert_state(&editor, &[], &named)?;
+        edit(&mut editor, other.game());
+        let written = named.replace("nowhere", usual).replace("*\n", moves);
+        let place = editor.place().0.clone();
+        assert_state(&editor, &place, &written)?;
+        assert_eq!(open(&written)?.game(), editor.game());
+        assert!(editor.undo());
+        assert_state(&editor, &[], &named)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn resetting_the_start_position_replaces_the_moves_and_undo_restores_them() -> io::Result<()> {
     let original = "[White \"Alpha\"]\n\n1. e4 e5 *\n";
