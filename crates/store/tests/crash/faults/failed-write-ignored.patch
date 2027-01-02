@@ -1,0 +1,15 @@
+A save is reported as done although the drive refused the header.
+Noticed by: append_small
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -325,7 +325,7 @@ impl Addition {
+         task.begin_publication()?;
+         remember(&mut written)?;
+         self.unpublished.0 = None;
+-        written.publish()?;
++        written.publish().ok();
+         check_place(&written, &self.path)?;
+         Ok(written.source.file.sync_data().err())
+     }

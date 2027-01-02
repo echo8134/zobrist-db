@@ -1,0 +1,15 @@
+A new database is reported before its name is synced.
+Noticed by: create_small import_small
+
+diff --git a/crates/store/src/writer.rs b/crates/store/src/writer.rs
+--- a/crates/store/src/writer.rs
++++ b/crates/store/src/writer.rs
+@@ -711,7 +711,7 @@ impl DatabaseWriter {
+         task.begin_publication()?;
+         publish_new(&path, &self.target)?;
+         drop(self.staging);
+-        folder.sync()?;
++        drop(folder);
+         Ok(prepared)
+     }
+ 

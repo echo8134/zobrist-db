@@ -1,0 +1,16 @@
+A PGN file that has the bytes of the restored state already is trusted. The library did this until January 2027.
+Noticed by: interrupted_pgn_restore_again
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -566,6 +566,9 @@ impl ProtectedChange {
+             read_state(&folder.state(number), &staged.file)?;
+             // The disk may not have the same bytes or their name yet, so they are saved again.
+             keeps_current = !equal_bytes(&current, &staged.file)?;
++            if !keeps_current {
++                return Ok(target);
++            }
+         }
+         let capture = keeps_current.then(|| {
+             let captured = folder.capture(&mut current, history.captured_at, &staged.write);

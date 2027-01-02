@@ -1,0 +1,15 @@
+A PGN save is reported before the folder is synced. The library did this until January 2027.
+Noticed by: pgn_add_small pgn_create_small pgn_delete_small
+
+diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
+--- a/crates/store/src/pgn_file.rs
++++ b/crates/store/src/pgn_file.rs
+@@ -963,7 +963,7 @@ impl Staged {
+         }
+         // The earlier version is removed only after this.
+         let folder = Folder::of(&self.destination);
+-        Ok(folder.and_then(|folder| folder.sync()).err())
++        Ok(folder.err())
+     }
+ }
+ 
