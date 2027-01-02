@@ -668,6 +668,16 @@ fn a_citation_that_begins_like_another_one_is_still_added() -> io::Result<()> {
 }
 
 #[test]
+fn no_edit_adds_a_comment_without_text() -> io::Result<()> {
+    let mut editor = open("1. e4 *")?;
+    assert!(!editor.cite_game(&game("", "1. d4 *")?));
+    assert_eq!(editor.add_notes(&game("", "{} 1. e4 {} *")?), Ok(false));
+    assert!(!editor.can_undo());
+    editor.mark_novelty(0, " ").unwrap();
+    assert_state(&editor, &[], "1. e4 $146 *\n")
+}
+
+#[test]
 fn a_refused_game_leaves_the_board_as_it_was() -> io::Result<()> {
     let before = "1. e4 *\n";
     let mut editor = open(before)?;
@@ -968,6 +978,50 @@ fn promotion_preserves_comments_and_sibling_variations() -> io::Result<()> {
         &[0, 0],
         "1. e4 c5 {sicilian} (1... e5 {after} 2. Nf3) (1... e6) *\n",
     )
+}
+
+/// PGN has no place for it between two moves with nothing else between them.
+#[test]
+fn a_comment_without_text_goes_with_the_last_variation_in_front_of_it() -> io::Result<()> {
+    type Change = fn(&mut GameEditor, &Place) -> Result<(), EditVariationError>;
+    let changes: [(Change, &str, &str); 5] = [
+        (
+            GameEditor::delete_variation_at,
+            "1. e4 (1. d4) {} {good} {} 1... e5 *",
+            "1. e4 {[%zobrist before] good} 1... e5 *\n",
+        ),
+        (
+            GameEditor::delete_variation_at,
+            "1. e4 (1. d4) (1. c4) {} 1... e5 *",
+            "1. e4 (1. c4) {} 1... e5 *\n",
+        ),
+        (
+            GameEditor::promote_at,
+            "1. e4 (1. d4) {} 1... e5 *",
+            "1. d4 (1. e4 e5) *\n",
+        ),
+        (
+            GameEditor::promote_at,
+            "1. e4 (1. d4 (1. c4) {} 1... d5) {} 1... e5 *",
+            "1. d4 (1. e4 e5) (1. c4) {} 1... d5 *\n",
+        ),
+        (
+            |editor, _| {
+                let notes = open("1. d4 (1. e4) {} 1... d5 *").unwrap();
+                assert_eq!(editor.add_notes(notes.game()), Ok(false));
+                Ok(())
+            },
+            "1. e4 (1. d4 d5) *",
+            "1. e4 (1. d4 d5) *\n",
+        ),
+    ];
+    for (change, before, after) in changes {
+        let mut editor = open(before)?;
+        change(&mut editor, &Place(vec![1])).unwrap();
+        assert_state(&editor, &[], after)?;
+        assert_eq!(open(after)?.game(), editor.game(), "{before}");
+    }
+    Ok(())
 }
 
 #[test]

@@ -18,7 +18,7 @@ use crate::random::Random;
 use crate::{Kind, Step, reader};
 
 /// What has to be in the games that are written as PGN and read again.
-pub const WRITTEN: [&str; 13] = [
+pub const WRITTEN: [&str; 14] = [
     "no move",
     "a variation",
     "a variation on a first move",
@@ -26,6 +26,7 @@ pub const WRITTEN: [&str; 13] = [
     "a comment behind a move",
     "several comments behind a move",
     "a comment without text",
+    "a comment without text before a move",
     "a symbol",
     "a shape",
     "a clock",
@@ -272,6 +273,7 @@ impl Session {
             has(&|node| !node.after.is_empty()),
             has(&|node| node.after.len() > 1),
             expected.comments.iter().any(String::is_empty),
+            has(&|node| node.before.iter().any(String::is_empty)),
             has(&|node| !node.symbols.is_empty()),
             contains("[%cal G"),
             contains("[%clk 1"),
