@@ -9,7 +9,7 @@ use zobrist_store::{DatabaseWriter, add_pgn_game, append_database_game};
 
 use crate::plan::{COPY, Content, DATABASE, PGN, Plan, game, read_database, read_pgn};
 use crate::refused::save;
-use crate::trace::Stopped;
+use crate::trace::{Refusal, Stopped};
 use crate::{Counts, Directory, Result, fault, saver, write_tree};
 
 pub fn stop_at_each_call(name: &str) -> Result<Counts> {
@@ -17,6 +17,7 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
     let (plan_name, file) = match operation {
         "open-torn" => ("open/torn".to_owned(), DATABASE),
         "copy" => ("copy/small".to_owned(), COPY),
+        "replace-no-exchange" => ("replace/no-exchange".to_owned(), DATABASE),
         _ if operation.starts_with("pgn-") => (format!("{operation}/small"), PGN),
         _ => (format!("{operation}/small"), DATABASE),
     };
@@ -25,18 +26,27 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
     let folder = Directory::new(name)?;
     let (root, log, report) = (folder.root(), folder.beside("log"), folder.beside("report"));
     let start = plan.start(&root)?;
-    let (calls, _) = save(&plan_name, &folder, &start, &[])?;
+    let unknown = plan.unknown.map(|(call, error)| Refusal {
+        call: call.to_owned(),
+        number: None,
+        error,
+    });
+    let unknown: Vec<_> = unknown.into_iter().collect();
+    let (calls, _) = save(&plan_name, &folder, &start, &unknown)?;
     let path = root.join(file);
     let other = game(9000, 1, 40)?;
     let mut counts = Counts::new();
     for call in calls {
-        if ["close", "lseek", "fcntl", "dup"].contains(&call.name.as_str()) {
+        // To stop at a call would undo the refusal of others with its name.
+        let refused = unknown.iter().any(|refusal| refusal.call == call.name);
+        if refused || ["close", "lseek", "fcntl", "dup"].contains(&call.name.as_str()) {
             continue;
         }
         write_tree(&root, &start)?;
         fs::write(&report, "")?;
         let command = saver(&plan_name, &root, &report)?;
-        let Some(stopped) = Stopped::after(&log, &call.name, call.number, &command)? else {
+        let Some(stopped) = Stopped::after(&log, &unknown, &call.name, call.number, &command)?
+        else {
             *counts.entry("missed-stops").or_default() += 1;
             continue;
         };

@@ -332,7 +332,7 @@ impl<'a> Search<'a> {
         let report = self.folder.beside("report");
         let command = saver(name, &self.folder.root(), &report)?;
         let standing = if *stopped {
-            Stopped::after(log, &call.name, call.number, &command)?
+            Stopped::after(log, &[], &call.name, call.number, &command)?
         } else {
             let killed = Refusal {
                 call: call.name.clone(),
