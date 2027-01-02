@@ -16,8 +16,9 @@
 use std::env;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use zobrist_core::game::Game;
-use zobrist_core::pgn::read_single_game;
+use zobrist_core::game::{Game, GameBuilder};
+use zobrist_core::pgn::{Entry, Reason, read_games, read_single_game};
+use zobrist_core::rules::ChessPosition;
 
 use comments::LIMIT;
 use edits::{EDITS, EDITS_OF_A_LONG_GAME, Edit, long_text};
@@ -43,8 +44,9 @@ const MOST_EDITS_OF_A_LONG_GAME: usize = 10;
 
 /// The games that the edits start from and take notes and lines from. A very deep one is added,
 /// which the one with a late comment meets in its deepest line.
-const SOURCES: [&str; 11] = [
+const SOURCES: [&str; 12] = [
     "*\n",
+    "[White \"Ada\"]\n[FEN \"nowhere\"]\n[Result \"*\"]\n\n*\n",
     "[Event \"Open\"]\n[Site \"?\"]\n[Site \"Home\"]\n[Date \"2024.02.29\"]\n[Round \"1\"]\n[White \"Ada\"]\n\
      [Black \"Zoë\"]\n[Result \"1-0\"]\n[ECO \"C20\"]\n\n\
      {Before [%csl Ge4]} 1. e4 $1 {[%clk 1:02:03] good [%eval 0.50,20]} {second} ({other} 1. c4 \
@@ -68,6 +70,10 @@ const SOURCES: [&str; 11] = [
      80. Qf1 $1 $3 $146 $18 Kg7 (80... Kh7 {[%eval #-3,12] x [%eval 1]}) 1/2-1/2\n",
 ];
 
+/// A game that an earlier version stored. It had refused the `FEN` tag, and then somebody played
+/// these moves from the usual start. No reader gives them back.
+const STORED: &str = "[White \"Ada\"]\n[FEN \"nowhere\"]\n\n1. e4 e5 *\n";
+
 /// A game whose variations are nested as deeply as possible. The last one begins with a move that
 /// no other line has, and the first one can only be promoted if the others get no deeper.
 fn deep_source() -> String {
@@ -78,6 +84,20 @@ fn deep_source() -> String {
         "1. e4 (1. d4) 1... e5 2. Nf3 (2. Nc3 a6 {} (3. h4 a5 4. Nf3{close} *\n",
         open.join(" (")
     )
+}
+
+/// Reads one game without mistakes, or the tags of one whose `FEN` tag was refused.
+fn read(source: &str) -> Option<Game> {
+    let mut refused = None;
+    read_games(source.as_bytes(), |entry| {
+        if let Entry::Game { game, problem, .. } = entry
+            && problem.is_some_and(|problem| problem.reason == Reason::InvalidFen)
+        {
+            refused = Some(*game);
+        }
+    })
+    .unwrap();
+    refused.or_else(|| read_single_game(source.as_bytes()))
 }
 
 /// Games with a comment as long as possible. Without the variation beside it, or as the main line,
@@ -91,7 +111,15 @@ fn long_sources() -> [String; 2] {
 }
 
 fn game(source: &str) -> Game {
-    read_single_game(source.as_bytes()).unwrap()
+    let game = read(source).unwrap();
+    if source != STORED {
+        return game;
+    }
+    let mut stored = GameBuilder::new(game.tags().to_vec(), ChessPosition::default());
+    for played in ["e4", "e5"] {
+        stored.play(played.parse().unwrap()).unwrap();
+    }
+    stored.finish(game.result())
 }
 
 /// An edit and the seed of all that it chooses. Edits can be left out of a story without a change
@@ -196,6 +224,23 @@ fn the_plain_reader_and_the_library_read_the_same_games() {
     }
 }
 
+/// Long stories hardly ever do this in a game that still has only its tags.
+#[test]
+fn a_step_that_takes_everything_back_leaves_a_refused_start_position() {
+    let others = SOURCES.map(game);
+    let mut taken_back = 0;
+    for seed in 1..=400 {
+        let edit = Edit::InOneStep;
+        let told = tell(SOURCES[1], &others, &[Step { edit, seed }], Kind::Usual);
+        let difference = told.as_ref().err().cloned().unwrap_or_default();
+        assert!(difference.is_empty(), "seed {seed}\n{difference}");
+        let seen = told.unwrap_or_default();
+        let key = ("InOneStep".to_owned(), "taken-back".to_owned());
+        taken_back += seen.get(&key).copied().unwrap_or_default();
+    }
+    assert!(taken_back >= 10, "only {taken_back} steps did it");
+}
+
 /// Tells a story for each seed and adds up what happened. Returns nothing if only some of the usual
 /// stories were asked for, in which something can be missing.
 fn tell_all<'source>(
@@ -239,14 +284,15 @@ fn assert_seen(tally: &Tally, expected: impl Iterator<Item = (String, String)>) 
 #[test]
 fn random_edits_give_the_same_game_as_a_simple_model() {
     let deep = deep_source();
-    let sources: Vec<&str> = SOURCES.into_iter().chain([deep.as_str()]).collect();
+    let sources = [STORED].into_iter().chain(SOURCES).chain([deep.as_str()]);
+    let sources: Vec<&str> = sources.collect();
     let others: Vec<Game> = sources.iter().map(|source| game(source)).collect();
     let tally = tell_all(GAMES, |random, seed| {
         if seed % 8 == 0 {
             let met = &others[others.len() - 3..];
             (deep.as_str(), met, EDITS_OF_A_DEEP_GAME, Kind::Deep)
         } else {
-            let source = SOURCES[random.below(11)];
+            let source = sources[random.below(13)];
             (source, &others[..], EDITS_OF_A_GAME, Kind::Usual)
         }
     });

@@ -7,7 +7,7 @@ use zobrist_core::editor::{GameEditor, PlacedStep};
 use zobrist_core::ending::Ending;
 use zobrist_core::game::{Game, MAX_VARIATION_DEPTH, Move, Tag};
 use zobrist_core::openings::opening_at;
-use zobrist_core::pgn::{read_single_game, write_game};
+use zobrist_core::pgn::write_game;
 use zobrist_core::rules::{CastlingRules, ChessPosition, Coordinates};
 use zobrist_core::shapes::{Color, Shapes};
 
@@ -242,7 +242,7 @@ impl Session {
         write_game(self.editor.game(), &mut pgn).map_err(|error| format!("export: {error}"))?;
         let pgn = String::from_utf8(pgn).unwrap();
         same("PGN in a plain reader", &reader::read(&pgn), expected)?;
-        let again = read_single_game(pgn.as_bytes()).map(|game| Content::of(&game));
+        let again = crate::read(&pgn).map(|game| Content::of(&game));
         same("PGN in the library", &again.as_ref(), &Some(expected))?;
 
         let comments = pgn.split('{').filter_map(|text| text.split_once('}'));
