@@ -4213,6 +4213,48 @@ fn a_backup_clears_a_removed_tag_across_block_boundaries() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[test]
+fn a_backup_reports_a_block_that_ends_in_front_of_its_start_as_damage() -> Result<(), Box<dyn Error>>
+{
+    let directory = Directory::new("blocks-out-of-order")?;
+    let [path, copy] = ["games", "copy"].map(|name| directory.0.join(name));
+    let games: Vec<_> = (0..8000).map(small_game).collect::<Result<_, _>>()?;
+    store(&path, &games)?;
+    let bytes = fs::read(&path)?;
+    let state = newest(&bytes);
+    let segment = state.start + 68;
+    let table = number(&bytes, segment) + number(&bytes, segment + 56);
+    let length: usize = (0..5)
+        .map(|part| number(&bytes, segment + 16 + 8 * part))
+        .sum();
+    let blocks = length.div_ceil(16 * 1024);
+    assert!(blocks > 12);
+    Database::open(&path)?.verify()?;
+    let end =
+        |block: usize| u32::from_le_bytes(array::from_fn(|byte| bytes[table + 4 * block + byte]));
+    // Each block but the last in turn, which has to end where the table starts.
+    for block in 1..blocks - 1 {
+        let mut changed = bytes.clone();
+        // One byte in front of its start, with checksums that fit.
+        let ends = (end(block - 1) - 1).to_le_bytes();
+        changed[table + 4 * block..][..4].copy_from_slice(&ends);
+        let checksum = crc32fast::hash(&changed[table..table + 8 * blocks]).to_le_bytes();
+        changed[segment + 64..segment + 68].copy_from_slice(&checksum);
+        let checksum = crc32fast::hash(&changed[state.clone()]).to_le_bytes();
+        changed[24..28].copy_from_slice(&checksum);
+        fs::write(&path, &changed)?;
+        let backup = back_up_database(&path, &copy, &PendingWrite::default());
+        assert!(
+            matches!(&backup, Err(error) if error.kind() == io::ErrorKind::InvalidData),
+            "block {block}: {:?}",
+            backup.map(|_| ())
+        );
+        assert!(!copy.exists(), "block {block}");
+        assert!(Database::open(&path)?.verify().is_err(), "block {block}");
+    }
+    Ok(())
+}
+
 /// Adds a downloaded game to the database at this path, or to a new one. Refuses a call as soon as
 /// only the step is left that makes the game visible. Returns also what the file held until then.
 #[cfg(target_os = "linux")]

@@ -276,10 +276,11 @@ impl Blocks {
 
     /// Adds these blocks of another segment as they are. Returns where its bytes of them lie.
     pub(super) fn copy(&mut self, other: &Self, numbers: Range<usize>) -> io::Result<Range<u64>> {
-        let bytes = other.bytes(numbers.clone());
+        let bytes = other.bytes(numbers.clone())?;
         let before = u64::from(self.end());
         for end in &other.ends[numbers.clone()] {
-            let end = before + u64::from(*end) - bytes.start;
+            let end = u64::from(*end).checked_sub(bytes.start);
+            let end = before + end.ok_or_else(damaged)?;
             self.ends
                 .push(u32::try_from(end).map_err(io::Error::other)?);
         }
@@ -287,10 +288,15 @@ impl Blocks {
         Ok(bytes)
     }
 
-    /// Where the bytes of these blocks lie.
-    fn bytes(&self, numbers: Range<usize>) -> Range<u64> {
+    /// Where the bytes of these blocks lie. A table that lets them end in front of their start is
+    /// damaged.
+    fn bytes(&self, numbers: Range<usize>) -> io::Result<Range<u64>> {
         let end_of = |blocks: usize| blocks.checked_sub(1).map_or(0, |last| self.ends[last]);
-        u64::from(end_of(numbers.start))..u64::from(end_of(numbers.end))
+        let (start, end) = (end_of(numbers.start), end_of(numbers.end));
+        if start > end {
+            return Err(damaged());
+        }
+        Ok(u64::from(start)..u64::from(end))
     }
 
     /// The bytes that all blocks take.
@@ -400,18 +406,17 @@ impl StoredSegment {
     ) -> io::Result<bool> {
         const AT_ONCE: usize = 1024 * 1024;
         let place = |own: &Self, number| {
-            let bytes = own.blocks.bytes(number..number + 1);
-            (bytes.end - bytes.start, own.blocks.checksums[number])
+            let bytes = own.blocks.bytes(number..number + 1)?;
+            io::Result::Ok((bytes.end - bytes.start, own.blocks.checksums[number]))
         };
-        if numbers
-            .clone()
-            .any(|number| place(self, number) != place(copy, number))
-        {
-            return Ok(false);
+        for number in numbers.clone() {
+            if place(self, number)? != place(copy, number)? {
+                return Ok(false);
+            }
         }
-        let start = |own: &Self| own.segment.offset + own.blocks.bytes(numbers.clone()).start;
-        let (own, other) = (start(self), start(copy));
-        let bytes = self.blocks.bytes(numbers.clone());
+        let bytes = self.blocks.bytes(numbers.clone())?;
+        let own = self.segment.offset + bytes.start;
+        let other = copy.segment.offset + copy.blocks.bytes(numbers)?.start;
         let length = bytes.end - bytes.start;
         let [mut expected, mut found] = [Vec::new(), Vec::new()];
         for done in (0..length).step_by(AT_ONCE) {
@@ -804,6 +809,23 @@ mod tests {
 
     use super::*;
     use crate::{DatabaseWriter, StagingDirectory};
+
+    #[test]
+    fn blocks_that_end_in_front_of_the_copied_ones_are_damage() {
+        // The third block ends in front of the first two.
+        let numbers = [10_u32, 20, 5, 30, 1, 2, 3, 4].map(u32::to_le_bytes);
+        let table = Blocks::from_table(numbers.as_flattened());
+        let mut copy = Blocks::default();
+        assert_eq!(copy.copy(&table, 0..2).unwrap(), 0..20);
+        assert_eq!(
+            copy.table(),
+            [10_u32, 20, 1, 2].map(u32::to_le_bytes).as_flattened()
+        );
+        for numbers in [2..3, 2..4, 1..4] {
+            let refused = Blocks::default().copy(&table, numbers).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        }
+    }
 
     #[test]
     fn a_torn_header_never_leads_to_an_older_state_that_it_names_by_chance() -> io::Result<()> {
