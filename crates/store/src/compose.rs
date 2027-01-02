@@ -1608,30 +1608,41 @@ mod tests {
     #[test]
     fn only_one_save_at_a_time_replaces_a_file() -> io::Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
 
         let root = StagingDirectory::beside(&env::temp_dir().join("alone.pgn"))?;
         let path = root.0.join("games.pgn");
-        let (now, saves) = (AtomicU64::new(0), AtomicU64::new(0));
+        let now = AtomicU64::new(0);
         let drives = [[true; 4], [false; 4], [true, true, false, false]];
         // Also for a drive whose locks only some of them can use.
         for savers in drives {
+            let start = Instant::now();
             std::thread::scope(|scope| {
                 for has_locks in savers {
-                    let (path, now, saves) = (&path, &now, &saves);
+                    let (path, now) = (&path, &now);
                     scope.spawn(move || {
-                        for _ in 0..3_000 {
-                            // Most tries fail, because another thread holds the lock.
+                        let (mut tries, mut saves) = (0, 0);
+                        // Most tries fail, because another thread holds the lock.
+                        while tries < 3_000 || saves < 25 {
+                            tries += 1;
                             if let Ok(_alone) = replace_alone(path, has_locks) {
                                 assert_eq!(now.fetch_add(1, SeqCst), 0);
                                 std::thread::yield_now();
                                 now.fetch_sub(1, SeqCst);
-                                saves.fetch_add(1, SeqCst);
+                                saves += 1;
+                            } else {
+                                std::thread::yield_now();
                             }
+                            // A lock that stays behind would keep everybody out from then on.
+                            let waited = start.elapsed();
+                            assert!(
+                                waited < Duration::from_secs(30),
+                                "{saves} saves of {savers:?}"
+                            );
                         }
                     });
                 }
             });
-            assert!(saves.swap(0, SeqCst) >= 100);
         }
         Ok(())
     }
