@@ -2,6 +2,7 @@
 //! killed at random moments meet the few microseconds between two calls only by luck.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::thread;
@@ -254,13 +255,21 @@ pub fn save_with_the_same_key(name: &str) -> Result<Counts> {
                     return Err(fault(format!("{what}: the other file gets a warning")));
                 }
             } else {
+                let names = fs::read_dir(data.join("pgn-history"))?;
+                let names = names.map(|entry| Ok(entry?.file_name()));
+                let names: Vec<_> = names.collect::<Result<_>>()?;
+                let is_folder = |name: &&OsString| !name.as_encoded_bytes().starts_with(b".");
+                let both = names.iter().filter(is_folder).count() == 2;
                 thread::scope(|scope| -> Result<()> {
                     let save = scope.spawn(|| {
                         save_with_history(&data, &other, &new).map_err(|error| error.to_string())
                     });
-                    // It can wait for the program, which has to go on then.
+                    // It waits for the lock of the first folder, so the program has to go on. But if
+                    // that one is missing, it takes the place, and that has to come first.
                     let start = Instant::now();
-                    while !save.is_finished() && start.elapsed() < Duration::from_millis(300) {
+                    while !save.is_finished()
+                        && start.elapsed() < Duration::from_millis(if both { 100 } else { 30_000 })
+                    {
                         thread::sleep(Duration::from_millis(1));
                     }
                     stopped.go_on()?;
