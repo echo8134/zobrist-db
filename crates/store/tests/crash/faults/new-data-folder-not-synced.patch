@@ -1,0 +1,15 @@
+The name of a new data folder is not synced.
+Noticed by: unsynced_folder_history
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -347,7 +347,7 @@
+     let shared = root.join("pgn-history");
+     #[cfg(unix)]
+     if !shared.try_exists()? {
+-        create_folder(&std::path::absolute(root)?)?;
++        fs::create_dir_all(root)?;
+     }
+     fs::create_dir_all(&shared)?;
+     #[cfg(unix)]

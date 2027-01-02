@@ -4,7 +4,7 @@ Noticed by: stopped_replace_no_exchange
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -868,7 +868,10 @@ fn publish_replacement(
+@@ -864,7 +864,10 @@ fn publish_replacement(
      match take_place(staging, prepared, path, original)? {
          Some(true) => Ok(()),
          Some(false) => Err(changed_collection()),

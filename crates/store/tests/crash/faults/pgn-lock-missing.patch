@@ -1,5 +1,5 @@
 Where files cannot be exchanged, nothing keeps other PGN saves away between the check and the rename. The library did this until January 2027.
-Noticed by: several_pgn_no_exchange stopped_pgn_no_exchange
+Noticed by: several_pgn_no_exchange stopped_last_moment stopped_pgn_no_exchange
 
 diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
 --- a/crates/store/src/pgn_file.rs

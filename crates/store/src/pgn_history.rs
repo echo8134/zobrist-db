@@ -6,12 +6,16 @@ use std::time::{Duration, Instant};
 
 use crc32fast::Hasher;
 
+#[cfg(unix)]
+use crate::compose::file_identity;
 use crate::pgn_file::{
     Staged, content_version, list_changed, open, resolve_file, stage_without_game,
 };
 use crate::{Locked, PendingWrite, PgnWriteConflict, StagingDirectory, read_bytes};
 
 const MAGIC: &[u8; 8] = b"ZPGNHST\x01";
+/// Where a state has its length, its checksum and the PGN bytes, behind the time of the change.
+const CONTENT_START: u64 = 16;
 const HEADER_BYTES: u64 = 28;
 const LIMIT: usize = 20;
 
@@ -126,45 +130,53 @@ fn state_error(path: &Path) -> io::Error {
 }
 
 impl StateFolder {
+    /// Finds the folder of this file. Files with the same key have numbered folders, and a missing
+    /// one, for example after a power cut, does not hide those after it.
     fn open(root: &Path, destination: &Path, create: bool) -> Result<Option<Self>, HistoryFailure> {
         let parent = root.join("pgn-history");
         let owner = destination.as_os_str().as_encoded_bytes();
         let key = format!("{:08x}", crc32fast::hash(owner));
         let deadline = Instant::now() + Duration::from_secs(5);
-        #[cfg(unix)]
-        let sync = |folder: &Path| File::open(folder)?.sync_all();
-        #[cfg(not(unix))]
-        let sync = |_: &Path| io::Result::Ok(());
-        for collision in 0_u64.. {
-            let name = if collision == 0 {
-                key.clone()
-            } else {
-                format!("{key}-{collision}")
+        let wait = || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(PgnWriteConflict::HistoryLocked.into());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            Ok(())
+        };
+        let (mut collision, mut free) = (0, None);
+        loop {
+            let name = |collision| match collision {
+                0 => parent.join(&key),
+                _ => parent.join(format!("{key}-{collision}")),
             };
-            let path = parent.join(name);
+            let path = name(collision);
             let failed = |reason| HistoryFailure {
-                path: path.clone(),
+                path: name(collision),
                 reason,
             };
-            if !path.try_exists().map_err(failed)? {
+            if is_free(&path).map_err(failed)? {
+                let first = free.unwrap_or(collision);
+                if let Some(next) = next_collision(&parent, &key, collision).map_err(failed)? {
+                    (collision, free) = (next, Some(first));
+                    continue;
+                }
                 if !create {
                     return Ok(None);
                 }
-                fs::create_dir_all(&parent).map_err(failed)?;
-                let staging = StagingDirectory::beside(&path).map_err(failed)?;
-                let mut identity = File::create_new(staging.0.join("owner")).map_err(failed)?;
-                identity.write_all(owner).map_err(failed)?;
-                identity.sync_all().map_err(failed)?;
-                drop(identity);
-                sync(&staging.0).map_err(failed)?;
-                // Racing creators publish a whole folder, including the immutable owner.
+                create_shared_folder(root).map_err(failed)?;
+                // Racing creators publish a whole folder, including the immutable owner. All of them
+                // take the first free place, and no place becomes free again while programs run.
+                let path = name(first);
+                let staging = staged_folder(&path, owner).map_err(failed)?;
                 if let Err(error) = fs::rename(&staging.0, &path)
-                    && !path.is_dir()
+                    && is_free(&path).map_err(failed)?
                 {
                     return Err(failed(error));
                 }
-                // Each change syncs what is in this folder, but not the names that lead to it.
-                sync(&parent).and_then(|()| sync(root)).map_err(failed)?;
+                (collision, free) = (first, None);
+                continue;
             }
             let owner_path = path.join("owner");
             let unreadable_owner = |reason| HistoryFailure {
@@ -185,11 +197,22 @@ impl StateFolder {
                     Err(TryLockError::Error(error)) if error.kind() == ErrorKind::Interrupted => {}
                     Err(TryLockError::Error(error)) => return Err(failed(error)),
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(failed(PgnWriteConflict::HistoryLocked.into()));
+                wait().map_err(failed)?;
+            }
+            // While this waited for the lock, another program may have put a new folder there.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let current = match fs::metadata(&owner_path) {
+                    Ok(current) => Some([current.dev(), current.ino()]),
+                    Err(error) if error.kind() == ErrorKind::NotFound => None,
+                    Err(error) => return Err(unreadable_owner(error)),
+                };
+                if current != Some(file_identity(&identity).map_err(unreadable_owner)?) {
+                    drop(identity);
+                    wait().map_err(failed)?;
+                    continue;
                 }
-                std::thread::sleep(remaining.min(Duration::from_millis(25)));
             }
             let mut stored_owner = Vec::new();
             (&mut *identity)
@@ -202,11 +225,8 @@ impl StateFolder {
                     _owner_lock: identity,
                 }));
             }
+            collision += 1;
         }
-        Err(HistoryFailure {
-            path: parent,
-            reason: io::Error::other("No history folder is available."),
-        })
     }
 
     fn numbers(&self) -> io::Result<Vec<u64>> {
@@ -230,6 +250,33 @@ impl StateFolder {
         self.path.join(format!("{number}.state"))
     }
 
+    /// Waits until the name of this folder is on the disk, before it gets its first state.
+    #[cfg(unix)]
+    fn sync_name(&self) -> io::Result<()> {
+        let synced = sync_name(&self.path);
+        #[cfg(target_os = "linux")]
+        if synced.is_err() {
+            self.write_name_again().ok();
+        }
+        synced
+    }
+
+    /// Lets a new folder take the place of this one, so that the next save syncs a name that was
+    /// written again. It is never missing meanwhile, or another file with the same key could take
+    /// its place. Where this fails, the next save only syncs the name again. So it is on macOS,
+    /// where a name can go on opening the earlier file for a moment after an exchange.
+    #[cfg(target_os = "linux")]
+    fn write_name_again(&self) -> io::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let owner = fs::read(self.path.join("owner"))?;
+        let new = staged_folder(&self.path, &owner)?;
+        renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
+        Ok(())
+    }
+
+    /// Keeps the current bytes of the PGN file as its newest state. A save that was stopped before it
+    /// changed the file has left the same bytes there. Then this state takes its place, or many such
+    /// saves would push the other states out.
     fn capture(
         &self,
         old: &mut File,
@@ -240,58 +287,178 @@ impl StateFolder {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let previous = self.numbers()?;
-        let number = previous
-            .first()
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("No state number is available."))?;
-        let path = self.state(number);
-        let (_staging, temporary, mut state) = write.stage(&path, |staging| {
-            let temporary = staging.0.join("state");
-            let state = File::create_new(&temporary)?;
-            Ok((staging, temporary, state))
-        })?;
+        // A folder that holds a state has been through this.
+        #[cfg(unix)]
+        if previous.is_empty() {
+            self.sync_name()?;
+        }
+        let (_staging, temporary, mut state) =
+            write.stage(&self.path.join("state"), |staging| {
+                let temporary = staging.0.join("state");
+                let state = File::create_new(&temporary)?;
+                Ok((staging, temporary, state))
+            })?;
         state.write_all(MAGIC)?;
         state.write_all(&captured_at.to_le_bytes())?;
         state.write_all(&[0; 12])?;
         old.rewind()?;
         let (length, checksum) = copy_with_checksum(old, &state)?;
-        state.seek(io::SeekFrom::Start(16))?;
+        state.seek(io::SeekFrom::Start(CONTENT_START))?;
         state.write_all(&length.to_le_bytes())?;
         state.write_all(&checksum.to_le_bytes())?;
         state.sync_all()?;
+        // With the checksum, because a damaged state can have the bytes of another version.
+        let is_same = |number: &&u64| {
+            open_state(&self.state(**number))
+                .and_then(|kept| equal_bytes(&kept, &state, CONTENT_START))
+                .unwrap_or(false)
+        };
+        let (same, others) = previous.split_at(previous.iter().take_while(is_same).count());
         drop(state);
+        let number = match same.first() {
+            Some(number) => *number,
+            None => others
+                .first()
+                .unwrap_or(&0)
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("No state number is available."))?,
+        };
+        let path = self.state(number);
         write.begin_publication()?;
         fs::rename(temporary, &path)?;
+        let obsolete = same.iter().skip(1).chain(others.iter().skip(LIMIT - 1));
         let capture = Capture {
             path,
-            obsolete: previous
-                .into_iter()
-                .skip(LIMIT - 1)
-                .map(|n| self.state(n))
-                .collect(),
+            was_there: !same.is_empty(),
+            obsolete: obsolete.map(|number| self.state(*number)).collect(),
         };
         #[cfg(unix)]
         if let Err(error) = File::open(&self.path).and_then(|folder| folder.sync_all()) {
-            fs::remove_file(&capture.path)?;
+            capture.undo()?;
             return Err(error);
         }
         Ok(capture)
     }
 }
 
+/// Creates the folder for the histories of all files. A file gets a folder in there only after this,
+/// so later saves need no such sync.
+fn create_shared_folder(root: &Path) -> io::Result<()> {
+    let shared = root.join("pgn-history");
+    #[cfg(unix)]
+    if !shared.try_exists()? {
+        create_folder(&std::path::absolute(root)?)?;
+    }
+    fs::create_dir_all(&shared)?;
+    #[cfg(unix)]
+    if let Err(error) = sync_name(&shared) {
+        // What a failed sync has lost no later one saves, so the next save has to write the name
+        // again. This does nothing if another file has its folder there.
+        fs::remove_dir(&shared).ok();
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// A new folder with its owner, beside the place where it belongs.
+fn staged_folder(path: &Path, owner: &[u8]) -> io::Result<StagingDirectory> {
+    let staging = StagingDirectory::beside(path)?;
+    let mut identity = File::create_new(staging.0.join("owner"))?;
+    identity.write_all(owner)?;
+    identity.sync_all()?;
+    #[cfg(unix)]
+    File::open(&staging.0)?.sync_all()?;
+    Ok(staging)
+}
+
+/// Whether a new folder can take this place. A power cut can leave an empty one there.
+fn is_free(folder: &Path) -> io::Result<bool> {
+    if folder.join("owner").try_exists()? {
+        return Ok(false);
+    }
+    match fs::read_dir(folder) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// The number of the next folder with this key.
+fn next_collision(parent: &Path, key: &str, after: u64) -> io::Result<Option<u64>> {
+    let entries = match fs::read_dir(parent) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    let mut next = None;
+    for entry in entries {
+        let name = entry?.file_name();
+        let number = name.to_str().and_then(|name| name.strip_prefix(key));
+        let number = number.and_then(|number| number.strip_prefix('-')?.parse::<u32>().ok());
+        let number = number.map(u64::from).filter(|number| *number > after);
+        next = next.into_iter().chain(number).min();
+    }
+    Ok(next)
+}
+
+/// Waits until the name of this folder is on the disk.
+#[cfg(unix)]
+fn sync_name(folder: &Path) -> io::Result<()> {
+    crate::Folder::of(folder)?.sync()
+}
+
+/// Creates a folder and those above it that are missing. The name of each is on the disk before
+/// anything comes into it, so a folder that holds something has been through this.
+#[cfg(unix)]
+fn create_folder(folder: &Path) -> io::Result<()> {
+    let Some(above) = folder.parent() else {
+        return Ok(());
+    };
+    let create = !folder.try_exists()?;
+    if create {
+        create_folder(above)?;
+        fs::create_dir_all(folder)?;
+    }
+    // A program that was stopped can have created a folder that is found here.
+    let Err(error) = sync_name(folder) else {
+        return Ok(());
+    };
+    let unreadable = error.kind() == ErrorKind::PermissionDenied;
+    if !create {
+        // Somebody else has set up a folder above that nobody may list, and this one in it.
+        return if unreadable { Ok(()) } else { Err(error) };
+    }
+    // The next save writes the name again. This does nothing if something is in there by now.
+    fs::remove_dir(folder).ok();
+    if unreadable {
+        return Err(io::Error::other(format!(
+            "Allow reading {}, or create {} yourself.",
+            above.display(),
+            folder.display()
+        )));
+    }
+    Err(error)
+}
+
 struct Capture {
     path: PathBuf,
+    /// Whether the history had a state with these bytes before. It stays whatever happens.
+    was_there: bool,
     obsolete: Vec<PathBuf>,
 }
 
 impl Capture {
+    fn undo(&self) -> io::Result<()> {
+        if self.was_there {
+            return Ok(());
+        }
+        fs::remove_file(&self.path)
+    }
+
     /// Passes on why the published PGN may not survive a power cut, if that is so.
     fn finish(self, publication: io::Result<Option<io::Error>>) -> io::Result<Option<io::Error>> {
         let unsynced = match publication {
             Err(error) => {
-                fs::remove_file(self.path)?;
+                self.undo()?;
                 return Err(error);
             }
             Ok(unsynced) => unsynced,
@@ -395,7 +562,7 @@ impl SaveTarget {
         let old = File::open(&self.path);
         let nothing_to_keep = match &old {
             // The disk may not have the same bytes or their name yet, so they are saved again.
-            Ok(file) => equal_bytes(file, &staged.file).unwrap_or(false),
+            Ok(file) => equal_bytes(file, &staged.file, 0).unwrap_or(false),
             Err(error) => error.kind() == ErrorKind::NotFound,
         };
         if nothing_to_keep {
@@ -424,13 +591,15 @@ impl SaveTarget {
     }
 }
 
-fn equal_bytes(mut left: &File, mut right: &File) -> io::Result<bool> {
-    let mut remaining = left.metadata()?.len();
-    if remaining != right.metadata()?.len() {
+/// Whether two files have the same length, and the same bytes from this place on.
+fn equal_bytes(mut left: &File, mut right: &File, start: u64) -> io::Result<bool> {
+    let length = left.metadata()?.len();
+    if length != right.metadata()?.len() {
         return Ok(false);
     }
-    left.rewind()?;
-    right.rewind()?;
+    let mut remaining = length.saturating_sub(start);
+    left.seek(io::SeekFrom::Start(start))?;
+    right.seek(io::SeekFrom::Start(start))?;
     let mut first = [0; 8192];
     let mut second = [0; 8192];
     while remaining > 0 {
@@ -565,7 +734,7 @@ impl ProtectedChange {
         if let Self::Restore(number) = self {
             read_state(&folder.state(number), &staged.file)?;
             // The disk may not have the same bytes or their name yet, so they are saved again.
-            keeps_current = !equal_bytes(&current, &staged.file)?;
+            keeps_current = !equal_bytes(&current, &staged.file, 0)?;
         }
         let capture = keeps_current.then(|| {
             let captured = folder.capture(&mut current, history.captured_at, &staged.write);
@@ -606,6 +775,7 @@ impl ProtectedChange {
 }
 
 /// Publishes the chosen bytes only after keeping the current PGN and checking the confirmation.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn restore_pgn_state(
     target: &Path,
     history: PgnHistory<'_>,
@@ -618,6 +788,7 @@ pub fn restore_pgn_state(
 }
 
 /// Deletes one listed game after keeping the full PGN. Returns the resolved path that was changed.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn delete_pgn_game(
     target: &Path,
     number: NonZeroU64,

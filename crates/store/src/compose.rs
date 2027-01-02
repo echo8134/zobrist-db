@@ -59,6 +59,7 @@ pub struct StoredGame {
 /// In a damaged collection the game is refused as [`io::ErrorKind::InvalidData`] if it could not be
 /// opened or listed afterwards. The file then stays as it was, and trying again does not help. The
 /// player needs a backup or a new collection.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn append_database_game(path: &Path, game: &Game) -> io::Result<StoredGame> {
     append_game(path, None, game)
 }
@@ -94,6 +95,7 @@ fn append_game(path: &Path, expected: Option<DatabaseId>, game: &Game) -> io::Re
 /// `held` there. Otherwise it refuses with [`PgnWriteConflict::OtherDatabase`] or
 /// [`PgnWriteConflict::GameChanged`]. All other games keep their numbers. Open databases remain
 /// snapshots, as after an append.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn replace_database_game(
     path: &Path,
     database: DatabaseId,
@@ -268,7 +270,7 @@ impl Addition {
             let mut named = [0; 16];
             earlier.source.read(&mut named, NEWEST)?;
             if source.1.len() != end || named != earlier.place.bytes() {
-                earlier.verify().map_err(OpenError::into_io)?;
+                earlier.verify_saves().map_err(OpenError::into_io)?;
             }
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
@@ -737,6 +739,7 @@ const TAGS_BETWEEN_CHECKS: u64 = 1024;
 /// Adds games of other collections or files to an existing collection in one write, behind the
 /// games that it has. A game is skipped if the collection already holds it with the same tags,
 /// moves and comments. Without a new game the collection stays as it is.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Result<AddedGames> {
     let mut addition = Addition::to(&std::path::absolute(target)?, None, task)?;
     let mut added = Vec::new();
@@ -825,6 +828,7 @@ impl PgnBatch {
     /// a new game it records nothing and the collection stays as it is.
     /// If the owner refuses, no game changes. Bytes that an interrupted save has left behind the
     /// published ones may be gone.
+    /// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
     pub fn add_new_to_database(
         mut self,
         target: &Path,
@@ -968,31 +972,8 @@ fn publish_replacement(
             return Err(changed_collection());
         }
     }
-    let current = fs::symlink_metadata(path)?;
-    if !current.is_file()
-        || current.len() != original.len()
-        || current.modified()? != original.modified()?
-        || current.created().ok() != original.created().ok()
-        || current.permissions() != original.permissions()
-    {
+    if !is_unchanged(path, source, original)? {
         return Err(changed_collection());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if current.dev() != original.dev()
-            || current.ino() != original.ino()
-            || current.ctime() != original.ctime()
-            || current.ctime_nsec() != original.ctime_nsec()
-        {
-            return Err(changed_collection());
-        }
-    }
-    // macOS can exchange two files too. But if anything opens the database at that moment, its name
-    // can go on opening the earlier file, and it can seem to be missing. A rename does neither, and
-    // the lock of the earlier file keeps other saves with this library away until then.
-    if cfg!(target_os = "macos") {
-        return fs::rename(prepared, path);
     }
     match take_place(staging, prepared, path, original)? {
         Some(true) => Ok(()),
@@ -1001,10 +982,36 @@ fn publish_replacement(
     }
 }
 
+/// Whether the path still names this open file, and nobody has written into it since its metadata was
+/// read. Where files cannot be exchanged, this is the last look before a rename over the path.
+pub(super) fn is_unchanged(path: &Path, file: &File, original: &fs::Metadata) -> io::Result<bool> {
+    let now = fs::symlink_metadata(path)?;
+    if !now.is_file()
+        || now.len() != original.len()
+        || now.modified()? != original.modified()?
+        || now.created().ok() != original.created().ok()
+        || now.permissions() != original.permissions()
+    {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    let named = file_identity(&File::open(path)?)?;
+    #[cfg(unix)]
+    let named = {
+        use std::os::unix::fs::MetadataExt as _;
+        if (now.ctime(), now.ctime_nsec()) != (original.ctime(), original.ctime_nsec()) {
+            return Ok(false);
+        }
+        [now.dev(), now.ino()]
+    };
+    Ok(named == file_identity(file)?)
+}
+
 /// Puts the prepared file in the place of the original one. What another program has saved there
 /// since the last check goes back to its place, and then this returns `false`. Where two files
-/// cannot be exchanged, it does nothing and returns `None`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// cannot be exchanged, it does nothing and returns `None`. A rename has to follow, and that
+/// overwrites what a program without this library has saved there since the last check.
+#[cfg(target_os = "linux")]
 pub(super) fn take_place(
     staging: &StagingDirectory,
     prepared: &Path,
@@ -1017,7 +1024,7 @@ pub(super) fn take_place(
 }
 
 /// As for [`take_place`]. Tests can let the exchange fail or save something before it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn take_place_by(
     staging: &StagingDirectory,
     prepared: &Path,
@@ -1080,7 +1087,10 @@ fn take_place_by(
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Leaves it to the rename. macOS can exchange two files too. But if anything opens the file at that
+/// moment, its name can go on opening the earlier one, and it can seem to be missing. A rename does
+/// neither.
+#[cfg(not(target_os = "linux"))]
 pub(super) fn take_place(
     _staging: &StagingDirectory,
     _prepared: &Path,
@@ -1540,7 +1550,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("gap.zobrist"))?;
@@ -1719,7 +1729,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_replaced_file_of_a_stopped_program_is_removed_by_the_next_save() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("stopped.zobrist"))?;
@@ -1752,7 +1762,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_another_program_saved_outlives_a_failure_between_the_exchanges() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("between.zobrist"))?;

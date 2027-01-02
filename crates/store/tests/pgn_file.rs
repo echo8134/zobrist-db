@@ -1373,6 +1373,326 @@ fn keeps_distinct_owners_when_two_path_keys_collide() -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+/// Nobody can wait for the name of a new folder if the one above it cannot be read. A folder that was
+/// there before needs no such wait.
+#[cfg(unix)]
+#[test]
+fn keeps_no_history_in_a_new_folder_whose_name_may_get_lost() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = target("unreadable-folder-above");
+    let above = root.join("above");
+    fs::create_dir_all(above.join("found"))?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let (old, new) = (game(OLD_GAME)?, game(NEW_GAME)?);
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o300))?;
+    let readable = fs::read_dir(&above).is_ok();
+    let save = |folder, game: &Game, held: &Game| {
+        let data = above.join(folder);
+        replace_pgn_game(
+            &file,
+            NonZeroU64::MIN,
+            game,
+            Some(held),
+            Some(history(&data)),
+        )
+    };
+    let in_new = save("new", &new, &old);
+    let in_found = save("found", &old, &new);
+    let left = above.join("new").try_exists();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o700))?;
+    let later = save("new", &new, &old)?;
+    if readable {
+        // This user may read everything.
+        return Ok(());
+    }
+    let warning = in_new?.unwrap();
+    let advice = format!("Allow reading {}, or create", above.display());
+    assert!(warning.contains(&advice), "{warning}");
+    assert!(!left?);
+    assert_eq!(in_found?, None);
+    assert_eq!(later, None);
+    assert_eq!(pgn_states(&file, &above.join("found"))?.len(), 1);
+    assert_eq!(pgn_states(&file, &above.join("new"))?.len(), 1);
+    Ok(())
+}
+
+/// A power cut can take the folder of the first file, or only what is in it.
+#[test]
+fn a_missing_history_folder_hides_no_other_with_the_same_key() -> io::Result<()> {
+    for empty in [false, true] {
+        let root = target(&format!("gap-before-history-{empty}"));
+        fs::create_dir(&root)?;
+        // A file that does not exist yet gets its key from the path as it is given, also below a link.
+        let root = root.canonicalize()?;
+        let first = root.join("587fd3befe5c6ffa.pgn");
+        let second = root.join("e2f3679cc5968d27.pgn");
+        fs::write(&second, OLD_GAME)?;
+        let new = game(NEW_GAME)?;
+        add_pgn_game(&first, &new, Some(history(&root)))?;
+        add_pgn_game(&second, &new, Some(history(&root)))?;
+        let folders = || -> io::Result<Vec<PathBuf>> {
+            let folders = fs::read_dir(root.join("pgn-history"))?;
+            let mut folders: Vec<_> = folders
+                .map(|entry| Ok(entry?.path()))
+                .collect::<io::Result<_>>()?;
+            folders.sort();
+            Ok(folders)
+        };
+        let before = folders()?;
+        assert_eq!(before.len(), 2);
+        fs::remove_dir_all(&before[0])?;
+        if empty {
+            fs::create_dir(&before[0])?;
+        }
+
+        assert_eq!(pgn_states(&second, &root)?.len(), 1);
+        assert_eq!(pgn_states(&first, &root)?.len(), 0);
+        add_pgn_game(&second, &new, Some(history(&root)))?;
+        assert_eq!(pgn_states(&second, &root)?.len(), 2);
+        assert!(!before[0].join("owner").exists());
+        add_pgn_game(&first, &new, Some(history(&root)))?;
+        assert_eq!(pgn_states(&first, &root)?.len(), 1);
+        assert_eq!(folders()?, before);
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+/// A program of its own, which may open only few files.
+#[cfg(unix)]
+#[test]
+fn a_lookup_and_a_save_end_when_no_more_files_can_be_opened() -> io::Result<()> {
+    let output = process::Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+        .arg(env::current_exe()?)
+        .args(["--exact", "with_few_open_files", "--ignored"])
+        .output()?;
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "another test runs it"]
+fn with_few_open_files() -> io::Result<()> {
+    let root = target("few-open-files");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let new = game(NEW_GAME)?;
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    let (mut held, mut games) = (Vec::new(), 2);
+    for free in 0..16 {
+        while let Ok(nothing) = fs::File::open("/dev/null") {
+            held.push(nothing);
+        }
+        held.truncate(held.len().saturating_sub(free));
+        let (send, receive) = std::sync::mpsc::channel();
+        let (path, data, game) = (file.clone(), root.clone(), new.clone());
+        // If it never ends, this program still does.
+        std::thread::spawn(move || {
+            let states = pgn_states(&path, &data).is_ok();
+            let saved = add_pgn_game(&path, &game, Some(history(&data))).is_ok();
+            send.send((states, saved)).ok();
+        });
+        let answer = receive.recv_timeout(std::time::Duration::from_secs(10));
+        let no_answer = |_| io::Error::other(format!("no answer with {free} free files"));
+        let (_, saved) = answer.map_err(no_answer)?;
+        held.clear();
+        games += u64::from(saved);
+        assert_eq!(list_pgn_games(&file)?.0.len() as u64, games);
+    }
+    assert!(games > 2, "no save had enough files");
+    fs::remove_dir_all(root)
+}
+
+/// The save waits for the lock of a folder that another program then puts a new one in place of. It
+/// must not write into the new one, whose lock somebody else holds.
+#[cfg(unix)]
+#[test]
+fn a_save_that_waited_for_an_old_history_folder_leaves_the_new_one_alone() -> io::Result<()> {
+    let root = target("replaced-history-folder");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let (old, new) = (game(OLD_GAME)?, game(NEW_GAME)?);
+    replace_pgn_game(&file, number(1)?, &new, Some(&old), Some(history(&root)))?;
+    let histories = root.join("pgn-history");
+    let folder = fs::read_dir(&histories)?.next().unwrap()?.path();
+    let before = fs::read(&file)?;
+
+    let old_lock = fs::File::open(folder.join("owner"))?;
+    old_lock.lock()?;
+    let (saved, new_lock) = std::thread::scope(|scope| {
+        let save = scope
+            .spawn(|| replace_pgn_game(&file, number(1)?, &old, Some(&new), Some(history(&root))));
+        // If the save has not reached the lock by then, it waits for the new one and is refused too.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let other = histories.join("other");
+        fs::create_dir(&other)?;
+        fs::copy(folder.join("owner"), other.join("owner"))?;
+        let new_lock = fs::File::open(other.join("owner"))?;
+        new_lock.lock()?;
+        fs::rename(&folder, root.join("old"))?;
+        fs::rename(&other, &folder)?;
+        old_lock.unlock()?;
+        io::Result::Ok((save.join().unwrap(), new_lock))
+    })?;
+    let error = saved.unwrap_err();
+    assert_eq!(
+        zobrist_store::PgnWriteConflict::from_io_error(&error),
+        Some(zobrist_store::PgnWriteConflict::HistoryLocked)
+    );
+    assert_eq!(fs::read(&file)?, before);
+    assert_eq!(fs::read_dir(&folder)?.count(), 1, "only the owner");
+    drop(new_lock);
+    replace_pgn_game(&file, number(1)?, &old, Some(&new), Some(history(&root)))?;
+    assert_eq!(pgn_states(&file, &root)?.len(), 1);
+    Ok(())
+}
+
+/// The PGN bytes of all earlier states, the oldest first.
+fn kept(file: &Path, root: &Path) -> io::Result<Vec<Vec<u8>>> {
+    let folder = fs::read_dir(root.join("pgn-history"))?
+        .next()
+        .ok_or_else(|| io::Error::other("no history"))??
+        .path();
+    let states = pgn_states(file, root)?.into_iter().rev();
+    let bytes = states.map(|state| fs::read(folder.join(format!("{}.state", state.number))));
+    bytes.map(|bytes| Ok(bytes?.split_off(28))).collect()
+}
+
+/// A save that is stopped after it has kept the state, and before it changes the file, leaves
+/// exactly this behind.
+fn stop_a_save(file: &Path, new: &Game, history: PgnHistory<'_>) -> io::Result<()> {
+    let before = fs::read(file)?;
+    assert_eq!(add_pgn_game(file, new, Some(history))?.1, None);
+    fs::write(file, before)
+}
+
+#[test]
+fn saves_that_are_stopped_push_no_version_out_of_the_history() -> io::Result<()> {
+    let root = target("stopped-saves");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let new = game(NEW_GAME)?;
+    let mut versions = Vec::new();
+    for _ in 0..3 {
+        versions.push(fs::read(&file)?);
+        add_pgn_game(&file, &new, Some(history(&root)))?;
+    }
+    versions.push(fs::read(&file)?);
+    for _ in 0..25 {
+        stop_a_save(&file, &new, history(&root))?;
+        assert_eq!(kept(&file, &root)?, versions);
+    }
+    // The player made the change now, and not when the first save was stopped.
+    let later = PgnHistory {
+        captured_at: 1_767_346_999,
+        ..history(&root)
+    };
+    add_pgn_game(&file, &new, Some(later))?;
+    assert_eq!(kept(&file, &root)?, versions);
+    let details = pgn_states(&file, &root)?[0].details.clone();
+    assert_eq!(
+        details.map(|details| details.captured_at),
+        Some(1_767_346_999)
+    );
+
+    // A change that fails has not made the state that was there before.
+    stop_a_save(&file, &new, history(&root))?;
+    versions.push(fs::read(&file)?);
+    let (_, _, version) = list_pgn_games(&file)?;
+    delete_pgn_game(&file, number(99)?, &version, history(&root)).unwrap_err();
+    assert_eq!(kept(&file, &root)?, versions);
+
+    // A file that goes back to an earlier content has both states.
+    let now = pgn_states(&file, &root)?[0].number;
+    for state in [1, now] {
+        let stamp = prepare_pgn_restore(&file, &root, state)?;
+        restore_pgn_state(&file, history(&root), state, &stamp)?;
+    }
+    versions.push(versions[0].clone());
+    assert_eq!(kept(&file, &root)?, versions);
+    fs::remove_dir_all(root)
+}
+
+/// The library kept the same state again for each stopped save until January 2027.
+#[test]
+fn many_equal_states_in_a_row_count_as_one() -> io::Result<()> {
+    let root = target("equal-states");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let new = game(NEW_GAME)?;
+    let first = fs::read(&file)?;
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    let second = fs::read(&file)?;
+    stop_a_save(&file, &new, history(&root))?;
+    let folder = fs::read_dir(root.join("pgn-history"))?
+        .next()
+        .ok_or_else(|| io::Error::other("no history"))??
+        .path();
+    for state in 3..30 {
+        fs::copy(
+            folder.join("2.state"),
+            folder.join(format!("{state}.state")),
+        )?;
+    }
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    assert_eq!(kept(&file, &root)?, [first, second]);
+    fs::remove_dir_all(root)
+}
+
+/// One changed bit can turn a kept version into the one that the file has now. Its number must not
+/// stand for another version then.
+#[test]
+fn a_damaged_state_never_counts_as_equal() -> io::Result<()> {
+    const NOW: &[u8] = b"[White \"Ada\"]\n\n1. e4 *\n";
+    let root = target("damaged-equal-state");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, b"[White \"Ada\"]\n\n1. d4 *\n")?;
+    let new = game(NEW_GAME)?;
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    let folder = fs::read_dir(root.join("pgn-history"))?
+        .next()
+        .ok_or_else(|| io::Error::other("no history"))??
+        .path();
+    let state = |number: u64| folder.join(format!("{number}.state"));
+    let numbers = || -> io::Result<Vec<u64>> {
+        let states = pgn_states(&file, &root)?;
+        Ok(states.iter().map(|state| state.number).collect())
+    };
+    let mut damaged = fs::read(state(1))?;
+    damaged.truncate(28);
+    damaged.extend(NOW);
+    fs::write(state(1), &damaged)?;
+    fs::write(&file, NOW)?;
+    stop_a_save(&file, &new, history(&root))?;
+    assert_eq!(numbers()?, [2, 1]);
+    assert_eq!(fs::read(state(1))?, damaged);
+    prepare_pgn_restore(&file, &root, 1).unwrap_err();
+
+    // Between equal states it ends the row.
+    for number in [3, 5] {
+        fs::copy(state(2), state(number))?;
+    }
+    fs::write(state(4), &damaged)?;
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    assert_eq!(numbers()?, [5, 4, 3, 2, 1]);
+    assert_eq!(fs::read(state(4))?, damaged);
+    prepare_pgn_restore(&file, &root, 4).unwrap_err();
+    for number in [2, 3, 5] {
+        prepare_pgn_restore(&file, &root, number)?;
+    }
+    fs::remove_dir_all(root)
+}
+
 #[test]
 fn refuses_a_save_and_restore_while_another_handle_holds_the_history_lock() -> io::Result<()> {
     let root = target("held-history-lock");

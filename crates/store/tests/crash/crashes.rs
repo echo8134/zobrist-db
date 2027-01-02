@@ -682,10 +682,6 @@ impl<'a> Search<'a> {
                 Some(arrived) => disk.bytes(id, arrived),
                 None => disk.bytes(id, &random(disk, id, &mut numbers)),
             });
-            // The library syncs the names of a new history folder once. If that fails, a drive with
-            // the weaker order can still lose them together with the history.
-            let refused = told.1.iter().any(|refusal| refusal.number.is_some());
-            let warned = warned || refused && order == Order::Weaker;
             if let Some(problem) = self.go_on(&tree, step, warned, order)? {
                 self.fault(disk, order, files, allowed, told, &problem);
             }

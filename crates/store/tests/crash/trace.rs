@@ -7,7 +7,7 @@ use std::io::{BufRead as _, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Result;
 use crate::disk::{Disk, Id, ROOT};
@@ -53,7 +53,9 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
     if !refusals.iter().any(|refusal| refusal.error == KILLED) {
         strace.arg("--seccomp-bpf");
     }
-    refuse(&mut strace, refusals);
+    for refusal in refusals {
+        strace.args(["-e", &format!("inject={}", injection(refusal))]);
+    }
     // The command can fail because of a refusal. What it reports about its saves counts.
     let output = wrap(strace, command)
         .output()
@@ -64,10 +66,12 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
     Ok(())
 }
 
-/// A program that stands still after one of its calls.
+/// A program that stands still after some of its calls.
 pub struct Stopped<'a> {
     log: &'a Path,
     strace: Child,
+    /// How many of its stops have ended.
+    woken: usize,
 }
 
 impl<'a> Stopped<'a> {
@@ -79,76 +83,127 @@ impl<'a> Stopped<'a> {
         number: u64,
         command: &Command,
     ) -> Result<Option<Self>> {
+        let mut calls: Vec<_> = refusals.iter().map(injection).collect();
+        calls.push(format!("{call}:signal=SIGSTOP:when={number}"));
+        Self::after_any(log, &calls, command)
+    }
+
+    /// Stands still after each of these calls, or refuses them. They are written as `strace` wants
+    /// them.
+    pub fn after_any(log: &'a Path, calls: &[String], command: &Command) -> Result<Option<Self>> {
         fs::write(log, "")?;
-        let stop = format!("inject={call}:signal=SIGSTOP:when={number}");
+        let names = calls.iter().filter_map(|call| call.split(':').next());
+        let traced = [CALLS].into_iter().chain(names).collect::<Vec<_>>();
         // With `--seccomp-bpf` strace does not send the signal.
-        let mut strace = strace(log, &format!("{CALLS},{call}"), "signal=SIGSTOP");
-        strace.args(["-e", &stop]);
-        refuse(&mut strace, refusals);
-        let strace = wrap(strace, command).stdout(Stdio::null()).spawn()?;
-        let mut stopped = Self { log, strace };
-        while stopped.stops()?.is_empty() {
-            if stopped.strace.try_wait()?.is_some() {
-                return Ok(None);
-            }
-            thread::sleep(Duration::from_micros(500));
+        let mut strace = strace(log, &traced.join(","), "signal=SIGSTOP");
+        for call in calls {
+            strace.args(["-e", &format!("inject={call}")]);
         }
-        Ok(Some(stopped))
+        let strace = wrap(strace, command).stdout(Stdio::null()).spawn()?;
+        let mut stopped = Self {
+            log,
+            strace,
+            woken: 0,
+        };
+        Ok(stopped.go_on_to(1)?.then_some(stopped))
     }
 
     /// Ends the program where it stands.
     pub fn kill(mut self) -> Result<()> {
-        let stops = self.stops()?;
-        let kill = ["-c", "kill -KILL \"$1\"", "sh", &stops[0]];
-        if !Command::new("sh").args(kill).status()?.success() {
+        let log = fs::read_to_string(self.log)?;
+        let thread = stops(&log).pop().ok_or("no stop")?;
+        if !signal("KILL", thread)? {
             return Err("the program had already ended".into());
         }
         self.strace.wait()?;
         Ok(())
     }
 
-    /// The threads that have stopped so far.
-    fn stops(&self) -> Result<Vec<String>> {
-        let log = fs::read_to_string(self.log)?;
-        let stops = log
-            .lines()
-            .filter(|line| line.ends_with("--- stopped by SIGSTOP ---"));
-        let threads = stops.filter_map(|line| line.split(' ').next());
-        Ok(threads.map(str::to_owned).collect())
+    /// Lets the program go on until it stands still for this time, counted from one. False if it
+    /// has ended before.
+    pub fn go_on_to(&mut self, stop: usize) -> Result<bool> {
+        let start = Instant::now();
+        loop {
+            let ended = self.strace.try_wait()?.is_some();
+            let log = fs::read_to_string(self.log)?;
+            let stops = stops(&log);
+            if stops.len() >= stop {
+                return Ok(true);
+            }
+            if ended {
+                return Ok(false);
+            }
+            // Once for each stop: a second signal could take back the next stop before it begins.
+            if let Some(thread) = stops.last()
+                && stops.len() > self.woken
+            {
+                self.woken = stops.len();
+                signal("CONT", thread)?;
+            }
+            if start.elapsed() > Duration::from_secs(120) {
+                return Err("the program stands still for good".into());
+            }
+            thread::sleep(Duration::from_micros(500));
+        }
     }
 
     /// Lets the program go on, and waits until it has ended. Each of its threads counts its own
     /// calls and can stop all of them again.
     pub fn go_on(mut self) -> Result<()> {
-        let mut seen = 0;
-        while self.strace.try_wait()?.is_none() {
-            let stops = self.stops()?;
-            if stops.len() > seen {
-                seen = stops.len();
-                let go_on = ["-c", "kill -CONT \"$1\"", "sh", &stops[0]];
-                Command::new("sh")
-                    .args(go_on)
-                    .stderr(Stdio::null())
-                    .status()?;
-            }
-            thread::sleep(Duration::from_micros(500));
-        }
-        Ok(())
+        self.go_on_to(usize::MAX).map(|_| ())
     }
 }
 
-fn refuse(strace: &mut Command, refusals: &[Refusal]) {
-    for Refusal {
+impl Drop for Stopped<'_> {
+    /// A test that fails leaves no program behind that stands still for good.
+    fn drop(&mut self) {
+        if let Ok(None) = self.strace.try_wait() {
+            let log = fs::read_to_string(self.log).unwrap_or_default();
+            if let Some(thread) = stops(&log).last() {
+                signal("KILL", thread).ok();
+            }
+            self.strace.kill().ok();
+            self.strace.wait().ok();
+        }
+    }
+}
+
+/// False if the program has already ended.
+fn signal(name: &str, thread: &str) -> Result<bool> {
+    let status = Command::new("sh")
+        .args(["-c", "kill -\"$1\" \"$2\"", "sh", name, thread])
+        .stderr(Stdio::null())
+        .status()?;
+    Ok(status.success())
+}
+
+/// The thread of each call after which the whole program stood still.
+fn stops(log: &str) -> Vec<&str> {
+    let (mut stops, mut signalled) = (Vec::new(), None);
+    for line in log.lines() {
+        let Some((thread, text)) = line.split_once(" --- ") else {
+            continue;
+        };
+        if text.starts_with("SIGSTOP {") {
+            signalled = Some(thread);
+        } else if text == "stopped by SIGSTOP ---" && signalled == Some(thread) {
+            stops.extend(signalled.take());
+        }
+    }
+    stops
+}
+
+/// How `strace` wants a refusal.
+fn injection(refusal: &Refusal) -> String {
+    let Refusal {
         call,
         number,
         error,
-    } in refusals
-    {
-        let has_no_locks = call == "flock" && *error == "EOPNOTSUPP";
-        let later = if has_no_locks { "+" } else { "" };
-        let when = number.map_or(String::new(), |number| format!(":when={number}{later}"));
-        strace.args(["-e", &format!("inject={call}:error={error}{when}")]);
-    }
+    } = refusal;
+    let has_no_locks = call == "flock" && *error == "EOPNOTSUPP";
+    let later = if has_no_locks { "+" } else { "" };
+    let when = number.map_or(String::new(), |number| format!(":when={number}{later}"));
+    format!("{call}:error={error}{when}")
 }
 
 /// Lets `strace` run a command.

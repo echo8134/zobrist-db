@@ -1,5 +1,17 @@
 //! Reads, creates and extends game databases. Reads, adds and replaces games in PGN files.
 //!
+//! # Two saves at once
+//!
+//! Every save of a PGN file, and some of a database, write a new file that takes the place of the
+//! old one. Right before that, the save looks whether the old one has changed, and then it refuses.
+//! If another save with this library comes meanwhile, it waits or is refused.
+//!
+//! A program without this library does not know of that. What it saves between the last look and
+//! the moment when the new file takes its place stays only where two files can be exchanged, which
+//! is on most drives of Linux. Elsewhere, such as on macOS and Windows, it is overwritten, and the
+//! history of the PGN file does not have it either. That moment is as short for a large file as for
+//! a small one, but it is not impossible.
+//!
 //! # File format, version 6
 //!
 //! What is new follows what the file holds already, and nothing else changes. So a file also holds
@@ -59,6 +71,17 @@
 //! sound state too, because a save that did not finish can leave an end that looks alike. They take
 //! the last 16 bytes then. If the checksum of that state does not fit, the file is damaged. Every
 //! append first writes and syncs the whole header.
+//!
+//! A byte can also change on the disk. If it is one of the last 32 bytes, a whole header can look
+//! torn. So a header that names a sound state right before the 32 bytes is never torn, and readers
+//! take what it names. If it is one of the bytes 12 to 27, the header names no sound state any
+//! more. Readers see this if the last 16 bytes of the file name the state right before the 32
+//! bytes and the header differs from them in one byte only. They take the last 16 bytes then.
+//! [`Database::verify`] reports both as damage, and the next append leaves both whole again.
+//!
+//! A file that has lost its last saves ends with the 32 bytes of an earlier save. Its header
+//! differs from them in more than one byte. So it stays damaged, and no reader shows the earlier
+//! state.
 //!
 //! ## Segments
 //!
@@ -200,7 +223,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use index_file::{Covered, PositionIndex};
-use storage::{PartReader, Place, Save, Source, State};
+use storage::{HeaderIs, PartReader, Place, Save, Source, State};
 use zobrist_core::game::Game;
 
 const MAGIC: &[u8; 8] = b"ZOBRIST\0";
@@ -419,7 +442,8 @@ impl Database {
         })
     }
 
-    /// The newest state of the file at this path. This reads only the header and the end of the file.
+    /// The newest state of the file at this path. This reads only the header and the end of the
+    /// file, and a state only if those two name different ones.
     pub fn newest_state(path: &Path) -> Result<StateName, OpenError> {
         let source = Source::new(File::open(path).map_err(OpenError::Read)?);
         Ok(StateName {
@@ -443,10 +467,60 @@ impl Database {
     /// Reads every block of games and the records of all saves, and compares their checksums with
     /// the stored ones. If only the record of an earlier save is damaged, all games can still be
     /// read. A new file, such as a backup, then goes without that record and those before it.
+    ///
+    /// The header and the end of the file have to name the newest state as a finished save leaves
+    /// them, or as a crash does. If only they are damaged, all games can still be read too, and
+    /// the next save that adds a game writes them again.
+    ///
+    /// The state before the newest one has to be whole too. Only a crash during the newest save needed
+    /// it, so after the next save only its record still counts.
     pub fn verify(&self) -> Result<(), OpenError> {
+        self.verify_saves()?;
+        self.verify_places()
+    }
+
+    /// The part of [`Self::verify`] that a save needs before it writes the header again.
+    fn verify_saves(&self) -> Result<(), OpenError> {
         self.verify_games()?;
         for save in self.past_saves(VERSION) {
             save?;
+        }
+        Ok(())
+    }
+
+    /// Whether the header still names the newest state, and whether the places behind the state
+    /// that this database shows are those of its save.
+    fn verify_places(&self) -> Result<(), OpenError> {
+        let mut found = Place::found(&self.source, VERSION)?;
+        loop {
+            let (newest, header) = found;
+            // A later save can have added a state since this one was opened.
+            if header != HeaderIs::Changed
+                && (newest == self.place || newest.is_sound(&self.source)?)
+            {
+                break;
+            }
+            // A save can replace the place while it is read.
+            let current = Place::found(&self.source, VERSION)?;
+            if current == found {
+                return Err(OpenError::Damaged);
+            }
+            found = current;
+        }
+        let size = self.source.file.metadata()?.len();
+        let end = self.place.end();
+        // The first files of this version have no places behind their states. More than the places
+        // is what a later save has written, whether it finished or not. If one left no more than them
+        // behind such a first file, that counts as damage, because nothing tells the two apart.
+        if size == end || size > end + storage::PLACES {
+            return Ok(());
+        }
+        // If a part of the two places is missing, they cannot be read, which is damage as well.
+        let earlier = Place::at(&self.source, end)?;
+        let own = Place::at(&self.source, end + storage::PLACE)?;
+        // A new file has zeros where no state came before.
+        if own != self.place || earlier != Place::default() && !earlier.is_sound(&self.source)? {
+            return Err(OpenError::Damaged);
         }
         Ok(())
     }
@@ -700,7 +774,7 @@ impl StagingDirectory {
     /// Lets other programs remove the folder from now on only if it holds no other file than these
     /// once this program has stopped. They look for the lock by its name. Without support for locks
     /// there is none, and they leave the folder alone.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep_others(&self, own: [&fs::Metadata; 2]) -> io::Result<()> {
         use std::io::Write as _;
         let lock = self.2.lock().unwrap_or_else(PoisonError::into_inner);
@@ -712,13 +786,13 @@ impl StagingDirectory {
     }
 
     /// Lets other programs remove the folder once this one has stopped.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep_nothing(&self) {
         fs::rename(self.0.join(KEPT_LOCK), self.0.join(LOCK)).ok();
     }
 
     /// Leaves the folder in its place for good.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep(&self) {
         self.1.call_once(|| {
             if let Some(lock) = &*self.2.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -728,7 +802,7 @@ impl StagingDirectory {
     }
 
     /// A line that tells a version of a file from all others in its folder, also after a rename.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn version(file: &fs::Metadata) -> String {
         use std::os::unix::fs::MetadataExt as _;
         let [number, length] = [file.ino(), file.len()];
@@ -736,7 +810,7 @@ impl StagingDirectory {
     }
 
     /// Whether the folder holds only files that its program named with [`Self::keep_others`].
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn holds_only_its_own(path: &Path) -> bool {
         let Ok(own) = fs::read_to_string(path.join(KEPT_LOCK)) else {
             return false;
@@ -751,8 +825,8 @@ impl StagingDirectory {
             .is_ok_and(|mut entries| entries.all(|entry| is_own(entry).unwrap_or(false)))
     }
 
-    /// Only the exchange of two files needs such folders.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    /// Only the exchange of two files needs such folders, and only Linux uses it.
+    #[cfg(not(target_os = "linux"))]
     fn holds_only_its_own(_path: &Path) -> bool {
         false
     }
