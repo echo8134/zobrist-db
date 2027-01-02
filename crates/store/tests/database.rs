@@ -689,6 +689,29 @@ fn a_save_after_damage_cannot_leave_an_unreachable_game() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn a_refusal_after_damage_keeps_even_an_interrupted_save() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("damage-after-interruption")?;
+    let path = directory.0.join("games");
+    let damaged = damage_first_block(&path, 1)?;
+    let mut sound = damaged.clone();
+    sound[40] ^= 1;
+    fs::write(&path, &sound)?;
+    append_database_game(&path, &small_game(2)?)?;
+    let mut interrupted = fs::read(&path)?;
+    // The interrupted save left some of the new header, or none of it.
+    for (end, count) in [(20, 2), (28, 1)] {
+        interrupted[12..end].copy_from_slice(&damaged[12..end]);
+        interrupted[40] = damaged[40];
+        fs::write(&path, &interrupted)?;
+        assert_eq!(Database::open(&path)?.game_count(), count);
+        let refused = append_database_game(&path, &small_game(3)?).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(fs::read(&path)? == interrupted);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_batch_after_damage_cannot_leave_unreachable_games() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("batch-after-damage")?;
     let path = directory.0.join("games");

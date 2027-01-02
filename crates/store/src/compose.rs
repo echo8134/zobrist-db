@@ -12,7 +12,7 @@ use zobrist_core::game::Game;
 use zobrist_core::pgn::Entry;
 
 use crate::codec::{self, Decoder, Dictionary, Location};
-use crate::storage::{BLOCK, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
+use crate::storage::{BLOCK, NEWEST, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
 use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
@@ -261,6 +261,13 @@ impl Addition {
             // A save that writes a new file does this when it makes its own folder.
             StagingDirectory::sweep(path);
             let end = earlier.end()?;
+            // After an interrupted save, extend repairs the header or cuts off a tail.
+            // Truncating back to end cannot undo either. Check for damage before that repair.
+            let mut named = [0; PLACE as usize];
+            earlier.source.read(&mut named, NEWEST)?;
+            if source.1.len() != end || named != earlier.place.bytes() {
+                earlier.verify().map_err(OpenError::into_io)?;
+            }
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
                 path: path.to_owned(),
