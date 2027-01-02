@@ -1848,6 +1848,66 @@ fn a_tag_ends_with_its_line_also_behind_a_backslash() {
 }
 
 #[test]
+fn a_tag_line_reads_the_same_with_both_line_ends() {
+    // The longest line that the reader takes, without its line end.
+    let longest = "x".repeat((1 << 17) - 1 - "[White \"".len());
+    let longest_line = format!("[White \"{longest}");
+    let lines = [
+        ("[White \"Alpha\"]", Some("Alpha")),
+        ("[White \"Alpha\"", Some("Alpha")),
+        ("[White \"\"]", Some("")),
+        ("[White \"Alpha", Some("Alpha")),
+        ("[White \"Alpha ", Some("Alpha ")),
+        ("[White \"Alpha\\", Some("Alpha\\")),
+        ("[White \"Alpha\\\\", Some("Alpha\\")),
+        ("[White \"Alpha\\\"", Some("Alpha\"")),
+        ("[White \"", Some("")),
+        (&longest_line, Some(longest.as_str())),
+        ("[White Alpha", None),
+        ("[White", None),
+        ("[White Alpha\n]", None),
+        // A carriage return that ends no line is text.
+        ("[White \"Al\rpha\"]", Some("Al\rpha")),
+        ("[White \"Alpha\r\"]", Some("Alpha\r")),
+        ("[White \"Al\rpha", Some("Al\rpha")),
+    ];
+    let games = |source: &str| -> Vec<_> {
+        let entries = read(source.as_bytes()).unwrap();
+        let game = |entry| match entry {
+            Entry::Game {
+                game,
+                problem,
+                left_out,
+                ..
+            } => Some((game, problem, left_out)),
+            Entry::StrayText { .. } => None,
+        };
+        entries.into_iter().map(game).collect()
+    };
+    for (line, white) in lines {
+        for source in [
+            format!("{line}\n[Black \"Beta\"]\n\n1. e4 *\n"),
+            format!("[Black \"Beta\"]\n{line}\n\n1. e4 *\n"),
+            format!("[Black \"Beta\"]\n{line}\n"),
+        ] {
+            let shown = &source[..source.len().min(60)];
+            let unix = games(&source);
+            assert_eq!(unix.len(), 1, "{shown:?}");
+            let (game, problem, _) = unix[0].as_ref().unwrap();
+            assert_eq!(game.tag("White"), white, "{shown:?}");
+            assert_eq!(game.tag("Black"), Some("Beta"), "{shown:?}");
+            assert_eq!(*problem, None, "{shown:?}");
+            let windows = games(&source.replace('\n', "\r\n"));
+            assert!(windows == unix, "{shown:?} differs with Windows line ends");
+        }
+        // Without a line end the file stops inside a tag that is not closed.
+        let source = format!("[Black \"Beta\"]\n{line}");
+        let windows = games(&source.replace('\n', "\r\n"));
+        assert!(windows == games(&source), "cut off at the end of the file");
+    }
+}
+
+#[test]
 fn writes_comments_variations_and_glyphs_in_their_lines() {
     assert_written(
         b"{start} e4!? $42 {after} (d4 {side} (c4) d5) (Nf3) {before} Z0 *",
