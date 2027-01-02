@@ -27,9 +27,9 @@ use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::FileExt as _;
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::{env, process};
 
 use plan::{Action, Files, Plan, Saved};
@@ -277,6 +277,17 @@ fn fault(problem: impl Display) -> Box<dyn Error> {
     format!("{FAULT} {problem}").into()
 }
 const FAULT: &str = "FAULT:";
+
+/// Fails if somebody else has ended this program, as the system does when memory runs out. Nobody can
+/// tell what it would have done. Other signals, such as that of an abort, are its own doing.
+fn not_killed(status: ExitStatus) -> Result<()> {
+    /// SIGHUP, SIGINT, SIGKILL and SIGTERM on every system.
+    const FROM_OUTSIDE: [i32; 4] = [1, 2, 9, 15];
+    if (status.signal()).is_some_and(|signal| FROM_OUTSIDE.contains(&signal)) {
+        return Err(format!("somebody else has ended the program with {status}").into());
+    }
+    Ok(())
+}
 
 /// How many of each thing a test has tried.
 type Counts = BTreeMap<&'static str, u64>;

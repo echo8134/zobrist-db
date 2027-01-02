@@ -16,8 +16,8 @@ use zobrist_store::{
 use crate::crashes::{Verdict, read_file};
 use crate::plan::{self, Action, DATABASE, Files, PGN, Plan, Saved, game};
 use crate::{
-    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, is_full, refuse_exchanges,
-    report, saver, write_tree,
+    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, is_full, not_killed,
+    refuse_exchanges, report, saver, write_tree,
 };
 
 /// The saves of one folder before the next one starts with few games again.
@@ -87,11 +87,18 @@ impl Running {
         Ok(running)
     }
 
+    /// Fails if the program has given up, because then it has found something wrong.
+    fn still_runs(&mut self) -> Result<()> {
+        let Some(status) = self.0.try_wait()? else {
+            return Ok(());
+        };
+        not_killed(status)?;
+        Err(fault(format!("the program ended by itself with {status}")))
+    }
+
     /// Ends the program at once, whatever it does.
     fn kill(mut self) -> Result<()> {
-        if let Some(status) = self.0.try_wait()? {
-            return Err(format!("the program ended by itself with {status}").into());
-        }
+        self.still_runs()?;
         self.0.kill()?;
         self.0.wait()?;
         Ok(())
@@ -154,10 +161,9 @@ fn time_to_save(name: &str, kind: &str, task: &str, usual: usize) -> Result<usiz
         if text.lines().filter(|line| line.starts_with("done")).count() >= SAVES {
             break;
         }
-        if let Some(status) = running.0.try_wait()? {
-            let problem = format!("{name}: the program ended by itself with {status}, {text}");
-            return Err(fault(problem));
-        }
+        running
+            .still_runs()
+            .map_err(|problem| format!("{problem}, {name}, {text}"))?;
         thread::sleep(Duration::from_micros(200));
     }
     Ok(usize::try_from(start.elapsed().as_micros())?.max(usual))
@@ -194,7 +200,9 @@ pub fn kill(name: &str) -> Result<Counts> {
                     "{name}, round {round}, step {from} and {done} saves: {problem}"
                 ))
             };
-            killed.map_err(|error| context(format!("{error}, {text}")))?;
+            killed.map_err(|problem| {
+                format!("{problem}, {name}, round {round} from step {step}, {text}")
+            })?;
             let done = step + text.lines().filter(|line| *line == "done").count() as u64;
             let games = read(&root, file).map_err(|error| context(error.to_string()))?;
             let fits = |steps| -> Result<bool> {
@@ -335,7 +343,7 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
                             .map(str::to_owned)
                     })
                     .collect();
-                fault(format!("{name}: {error}, {all:?}"))
+                format!("{error}, {name}, {all:?}")
             })?;
             *counts.entry("kills").or_default() += 1;
         }
@@ -466,6 +474,7 @@ pub fn fill_disk(name: &str) -> Result<Counts> {
             let script = "mount -t tmpfs -o size=\"$1\" none \"$2\" || exit 9
                 cp -a \"$3/.\" \"$2\" 2>/dev/null || exit 8
                 \"$5\" --exact saves --ignored >/dev/null 2>&1
+                case $? in 129|130|137|143) exit 6 ;; esac
                 cp -a \"$2/.\" \"$4\" || exit 7";
             let output = Command::new("unshare")
                 .args(["-rm", "sh", "-c", script, "sh", &(pages * 4096).to_string()])
@@ -482,6 +491,7 @@ pub fn fill_disk(name: &str) -> Result<Counts> {
                     fs::remove_dir_all(&end)?;
                     continue;
                 }
+                Some(6) => return Err("somebody else has ended the program".into()),
                 code => {
                     let error = String::from_utf8_lossy(&output.stderr).into_owned();
                     return Err(format!("no small drive, {code:?}: {error}").into());

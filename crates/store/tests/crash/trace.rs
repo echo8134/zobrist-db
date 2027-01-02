@@ -9,9 +9,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::Result;
 use crate::disk::{Disk, Id, ROOT};
 use crate::plan::{DATABASE, LINK};
+use crate::{Result, not_killed};
 
 /// The calls that change files, read them, lock them or say which file another call means. One that
 /// changes a file and is missing here shows when the disk of the model differs from the real folder in
@@ -62,6 +62,10 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
     let output = wrap(strace, command)
         .output()
         .map_err(|error| format!("These tests need strace: {error}"))?;
+    // `strace` ends with the signal that has ended the command.
+    if !refusals.iter().any(|refusal| refusal.error == KILLED) {
+        not_killed(output.status)?;
+    }
     if log.metadata()?.len() == 0 {
         return Err(format!("no log: {}", String::from_utf8_lossy(&output.stderr)).into());
     }
@@ -126,14 +130,22 @@ impl<'a> Stopped<'a> {
     pub fn go_on_to(&mut self, stop: usize) -> Result<bool> {
         let start = Instant::now();
         loop {
-            let ended = self.strace.try_wait()?.is_some();
+            let ended = self.strace.try_wait()?;
+            if let Some(status) = ended {
+                not_killed(status)?;
+            }
             let log = fs::read_to_string(self.log)?;
             let stops = stops(&log);
             if stops.len() >= stop {
                 return Ok(true);
             }
-            if ended {
-                return Ok(false);
+            if ended.is_some() {
+                // Without a line `strace` has not even started the program.
+                return if log.is_empty() {
+                    Err("no log, strace did not start".into())
+                } else {
+                    Ok(false)
+                };
             }
             // Once for each stop: a second signal could take back the next stop before it begins.
             if let Some(thread) = stops.last()

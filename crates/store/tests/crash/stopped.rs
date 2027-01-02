@@ -261,7 +261,7 @@ impl Pair {
         match reports.lines().collect::<Vec<_>>()[..] {
             ["start", "done"] => Ok(None),
             ["start", said] if said.starts_with("failed ") => Ok(Some(said.to_owned())),
-            _ => Err(format!("the other program says {reports:?}").into()),
+            _ => Err(fault(format!("the other program says {reports:?}"))),
         }
     }
 
@@ -271,7 +271,7 @@ impl Pair {
         stopped.go_on()?;
         match (refused, self.save_too()?) {
             (Some(_), None) => Ok(()),
-            said => Err(format!("the other program says {said:?}").into()),
+            said => Err(fault(format!("the other program says {said:?}"))),
         }
     }
 
@@ -290,8 +290,12 @@ impl Pair {
             thread::sleep(Duration::from_millis(300));
             let waits = !save.is_finished();
             stopped.go_on()?;
-            save.join().map_err(|_| "it has panicked")??;
-            waits.then_some(()).ok_or_else(|| "it did not wait".into())
+            save.join()
+                .map_err(|_| fault("the save has panicked"))?
+                .map_err(fault)?;
+            waits
+                .then_some(())
+                .ok_or_else(|| fault("the save did not wait"))
         })
     }
 
@@ -388,7 +392,7 @@ pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
         stopped.go_on()
     };
     let remove: Change<'_> = &|stopped| {
-        fs::remove_file(&path)?;
+        fs::remove_file(&path).map_err(fault)?;
         stopped.go_on()
     };
     let save: Change<'_> = &|stopped| pair.save_too_and_again(stopped);
@@ -408,8 +412,7 @@ pub fn save_at_the_last_moment(name: &str) -> Result<Counts> {
     for (how, change, stops, expected) in cases {
         for call in stops {
             let what = format!("{name}, {how} after {}", call.text);
-            change(pair.stop_after(call, &log)?)
-                .map_err(|problem| fault(format!("{what}: {problem}")))?;
+            change(pair.stop_after(call, &log)?).map_err(|problem| format!("{problem}, {what}"))?;
             let done = pair.first_is_done()?;
             let found = pair.versions(&foreign);
             let found = found.map_err(|problem| fault(format!("{what}: {problem}")))?;
