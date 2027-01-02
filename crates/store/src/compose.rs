@@ -972,31 +972,39 @@ fn publish_replacement(
             return Err(changed_collection());
         }
     }
-    let current = fs::symlink_metadata(path)?;
-    if !current.is_file()
-        || current.len() != original.len()
-        || current.modified()? != original.modified()?
-        || current.created().ok() != original.created().ok()
-        || current.permissions() != original.permissions()
-    {
+    if !is_unchanged(path, source, original)? {
         return Err(changed_collection());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if current.dev() != original.dev()
-            || current.ino() != original.ino()
-            || current.ctime() != original.ctime()
-            || current.ctime_nsec() != original.ctime_nsec()
-        {
-            return Err(changed_collection());
-        }
     }
     match take_place(staging, prepared, path, original)? {
         Some(true) => Ok(()),
         Some(false) => Err(changed_collection()),
         None => fs::rename(prepared, path),
     }
+}
+
+/// Whether the path still names this open file, and nobody has written into it since its metadata was
+/// read. Where files cannot be exchanged, this is the last look before a rename over the path.
+pub(super) fn is_unchanged(path: &Path, file: &File, original: &fs::Metadata) -> io::Result<bool> {
+    let now = fs::symlink_metadata(path)?;
+    if !now.is_file()
+        || now.len() != original.len()
+        || now.modified()? != original.modified()?
+        || now.created().ok() != original.created().ok()
+        || now.permissions() != original.permissions()
+    {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    let named = file_identity(&File::open(path)?)?;
+    #[cfg(unix)]
+    let named = {
+        use std::os::unix::fs::MetadataExt as _;
+        if (now.ctime(), now.ctime_nsec()) != (original.ctime(), original.ctime_nsec()) {
+            return Ok(false);
+        }
+        [now.dev(), now.ino()]
+    };
+    Ok(named == file_identity(file)?)
 }
 
 /// Puts the prepared file in the place of the original one. What another program has saved there

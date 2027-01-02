@@ -847,6 +847,27 @@ fn deletes_one_listed_game_and_restores_every_original_byte() -> io::Result<()> 
 }
 
 #[test]
+fn a_file_keeps_its_last_twenty_states() -> io::Result<()> {
+    let root = target("twenty-states");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, b"")?;
+    let new = game(NEW_GAME)?;
+    let mut earlier = Vec::new();
+    for _ in 0..22 {
+        earlier.push(fs::read(&file)?);
+        add_pgn_game(&file, &new, Some(history(&root)))?;
+    }
+    let states = pgn_states(&file, &root)?;
+    let numbers: Vec<_> = states.iter().map(|state| state.number).collect();
+    assert_eq!(numbers, (3..=22).rev().collect::<Vec<_>>());
+    let stamp = prepare_pgn_restore(&file, &root, 3)?;
+    restore_pgn_state(&file, history(&root), 3, &stamp)?;
+    assert_eq!(fs::read(&file)?, earlier[2]);
+    fs::remove_dir_all(root)
+}
+
+#[test]
 fn deleting_a_game_preserves_unowned_escape_lines() -> io::Result<()> {
     let root = target("delete-escape-lines");
     fs::create_dir(&root)?;
@@ -1402,6 +1423,8 @@ fn a_missing_history_folder_hides_no_other_with_the_same_key() -> io::Result<()>
     for empty in [false, true] {
         let root = target(&format!("gap-before-history-{empty}"));
         fs::create_dir(&root)?;
+        // A file that does not exist yet gets its key from the path as it is given, also below a link.
+        let root = root.canonicalize()?;
         let first = root.join("587fd3befe5c6ffa.pgn");
         let second = root.join("e2f3679cc5968d27.pgn");
         fs::write(&second, OLD_GAME)?;
