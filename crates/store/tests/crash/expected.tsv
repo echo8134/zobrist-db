@@ -70,11 +70,11 @@ stopped/replace-no-exchange	stops=85 saves-of-others=15	stops=85 saves-of-others
 stopped/copy	stops=16 saves-of-others=15	stops=16 saves-of-others=14
 stopped/open	stops=14 saves-of-others=14	stops=14 saves-of-others=14
 stopped/open-torn	stops=15 saves-of-others=15	stops=15 saves-of-others=15
-stopped/pgn-create	stops=144 saves-of-others=128	stops=144 saves-of-others=128
-stopped/pgn-add	stops=172 saves-of-others=146	stops=172 saves-of-others=146
+stopped/pgn-create	stops=288 saves-of-others=272 refused-saves=145	stops=288 saves-of-others=272 refused-saves=145
+stopped/pgn-add	stops=344 saves-of-others=318 refused-saves=222	stops=344 saves-of-others=318 refused-saves=222
 stopped/pgn-no-exchange	stops=170 saves-of-others=140	stops=170 saves-of-others=140
-stopped/pgn-replace	stops=178 saves-of-others=152	stops=178 saves-of-others=152
-stopped/pgn-delete	stops=197 saves-of-others=171	stops=197 saves-of-others=171
+stopped/pgn-replace	stops=356 saves-of-others=330 refused-saves=230	stops=356 saves-of-others=330 refused-saves=230
+stopped/pgn-delete	stops=394 saves-of-others=368 refused-saves=280	stops=394 saves-of-others=368 refused-saves=280
 stopped/last-moment	stops=5	stops=5
 stopped/pgn-no-locks	stops=130 saves-of-others=107 refused-others=22	stops=130 saves-of-others=107 refused-others=22
 stopped/pgn-locks-for-first	stops=164 saves-of-others=128 refused-others=35	stops=164 saves-of-others=128 refused-others=35
