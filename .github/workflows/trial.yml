@@ -1,0 +1,33 @@
+name: trial
+on:
+  push:
+    branches: ['trial/file-names']
+permissions:
+  contents: read
+jobs:
+  names:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [main, new]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
+        with:
+          cache: false
+          rustflags: ""
+      - if: matrix.library == 'main'
+        run: git checkout aed997b -- crates/store/src crates/store/Cargo.toml && git diff --cached --stat
+      - shell: bash
+        run: |
+          cargo test --locked -p zobrist-store --test file_names --no-run
+          end=$((SECONDS + 180)); round=0
+          while (( SECONDS < end )); do round=$((round + 1))
+            cargo test -q --locked -p zobrist-store --test file_names resolves_to_the_same > "r$round.log" 2>&1 || true
+          done
+          echo "ROUNDS $round"
+          cat r*.log | grep -a 'Error:\|left:' | sed 's/[0-9][0-9]*/N/g' | cut -c1-200 | sort | uniq -c | sed 's/^/KIND /' || true
