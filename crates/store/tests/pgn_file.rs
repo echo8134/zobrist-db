@@ -202,7 +202,7 @@ fn a_game_that_cannot_be_written_leaves_the_target_intact() -> io::Result<()> {
     let invalid = GameBuilder::new(
         vec![Tag {
             name: "Event".to_owned(),
-            value: "two\nlines".to_owned(),
+            value: "two\nlines\u{feff}[more".to_owned(),
         }],
         ChessPosition::default(),
     )
@@ -298,6 +298,63 @@ fn adding_through_a_symbolic_link_preserves_it_and_updates_its_destination() -> 
     assert_eq!(fs::read_to_string(&destination)?, "*\n");
     assert_eq!(fs::read_link(&link)?, relative);
     fs::remove_dir_all(directory)
+}
+
+#[test]
+fn only_a_tag_line_break_can_change_on_append_and_replacement() -> io::Result<()> {
+    let path = target("line-break");
+    let with_tag = |value: &str, white: &str| {
+        let tags = [("Event", value), ("White", white)].map(|(name, value)| Tag {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        });
+        let mut builder = GameBuilder::new(tags.to_vec(), ChessPosition::default());
+        builder.play("d4".parse().unwrap()).unwrap();
+        builder.finish(Outcome::Draw)
+    };
+    let stored = with_tag("two\nlines", "A");
+    let expected = with_tag("two lines", "A");
+    fs::write(&path, OLD_GAME)?;
+    assert_eq!(add_pgn_game(&path, &stored, None)?.0, number(2)?);
+    assert_eq!(add_pgn_games(&path, None, |add| add(&stored))?.0, 1);
+    replace_pgn_game(&path, number(1)?, &stored, Some(&game(OLD_GAME)?), None)?;
+    for row in 1..=3 {
+        assert_eq!(
+            read_pgn_game(&path, number(row)?)?.as_ref(),
+            Some(&expected)
+        );
+    }
+
+    // The caller remembers the game it supplied, including the line break.
+    let mut held = stored.clone();
+    for white in ["B", "C"] {
+        let edited = with_tag("two\nlines", white);
+        replace_pgn_game(&path, number(2)?, &edited, Some(&held), None)?;
+        assert_eq!(
+            read_pgn_game(&path, number(2)?)?,
+            Some(with_tag("two lines", white))
+        );
+        held = edited;
+    }
+
+    // The same result and Event cannot hide another change to White.
+    let before = fs::read(&path)?;
+    let error =
+        replace_pgn_game(&path, number(2)?, &game(NEW_GAME)?, Some(&stored), None).unwrap_err();
+    assert_eq!(
+        zobrist_store::PgnWriteConflict::from_io_error(&error),
+        Some(zobrist_store::PgnWriteConflict::GameChanged)
+    );
+    assert_eq!(fs::read(&path)?, before);
+
+    let open = b"1. d4 *\n\n[Black \"Cut";
+    fs::write(&path, open)?;
+    assert_eq!(
+        add_pgn_game(&path, &stored, None).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read(&path)?, open);
+    fs::remove_file(path)
 }
 
 #[test]
@@ -520,7 +577,7 @@ fn a_new_game_that_cannot_be_written_leaves_the_target_as_it_was() -> io::Result
     let invalid = GameBuilder::new(
         vec![Tag {
             name: "Event".to_owned(),
-            value: "two\nlines".to_owned(),
+            value: "two\nlines\u{feff}[more".to_owned(),
         }],
         ChessPosition::default(),
     )

@@ -114,6 +114,7 @@ enum Input {
 }
 
 /// Writes a single game as UTF-8 PGN, including a final newline.
+/// A line break (LF or CRLF) in a stored tag value becomes one space.
 /// The caller separates consecutive games with a blank line. Returns an error if the tags
 /// cannot reproduce the starting position, or the reader cannot retain the whole game.
 pub fn write_game(game: &Game, output: impl Write) -> io::Result<()> {
@@ -163,24 +164,28 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
         ));
     }
     let actual = game.start_position();
+    // Older readers could keep a line end after a backslash. Check the starting
+    // position against the tags that will actually be written, including the FEN.
+    let mut tags = Cow::Borrowed(game.tags());
+    for (index, tag) in game.tags().iter().enumerate() {
+        if tag.value.contains('\n') {
+            tags.to_mut()[index].value = tag.value.replace("\r\n", " ").replace('\n', " ");
+        }
+    }
     // A game whose FEN tag was refused is stored without moves and with the standard position.
     // Earlier versions also refused the tags that `start_position` corrects now.
     let refused_fen = has_only_tags(game)
         && actual.written() == WrittenPosition::start()
-        && written_position(game.tags(), &[]).is_none();
+        && written_position(&tags, &[]).is_none();
     if !refused_fen {
-        check_start(game.tags(), actual)?;
+        check_start(&tags, actual)?;
     }
 
     let mut first = None;
     let mut written_fen = None;
     let mut fen_left_out = false;
-    for tag in game.tags() {
-        let value = match unwritable {
-            Unwritable::LeftOut(_) => Cow::Owned(tag.value.replace('\n', " ")),
-            Unwritable::Refused => Cow::Borrowed(tag.value.as_str()),
-        };
-        let value = written_tag_value(first, &tag.name, &value);
+    for tag in tags.iter() {
+        let value = written_tag_value(first, &tag.name, &tag.value);
         let is_fen = tag.name == "FEN";
         let Some(value) = unwritable.check(value)? else {
             fen_left_out |= is_fen;
@@ -271,12 +276,6 @@ pub(super) fn escaped_tag_value(name: &str, value: &str) -> io::Result<String> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "PGN tag cannot be read back unchanged",
-        ));
-    }
-    if value.contains('\n') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("PGN tag {name} contains a line break"),
         ));
     }
     if written_tag_length(name, value) > SUPPORTED_TAG_LINE_LENGTH {

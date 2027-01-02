@@ -523,6 +523,34 @@ fn a_stored_game_with_a_refused_start_position_can_be_exported_edited_and_saved(
 }
 
 #[test]
+fn an_export_reports_a_line_break_and_keeps_the_whole_tag() -> io::Result<()> {
+    let directory = Directory::new("export-line-break")?;
+    let path = directory.0.join("games");
+    let game = |white: &str| {
+        let tags = vec![tag("White", white), tag("Black", "B")];
+        let mut builder = GameBuilder::new(tags, ChessPosition::default());
+        builder.play("e4".parse().unwrap()).unwrap();
+        builder.comment("keep\nthis".to_owned());
+        builder.finish(Outcome::WhiteWin)
+    };
+    let original = game("A\\\n");
+    store(&path, std::slice::from_ref(&original))?;
+    let target = directory.0.join("games.pgn");
+    let mut database = Database::open(&path).unwrap();
+    let report = export_pgn(&mut database, &target, &PendingWrite::default())?;
+    assert_eq!(report.games, 1);
+    let text = fs::read(&target)?;
+    assert_eq!(pgn::read_single_game(&text), Some(game("A\\ ")));
+    assert_eq!(read(&path).unwrap(), [original]);
+    assert_eq!(report.problems, 1);
+    assert_eq!(
+        report.first_problem.as_deref(),
+        Some("game 1 (A\\  - B): replaced a line break in PGN tag White with a space")
+    );
+    Ok(())
+}
+
+#[test]
 fn an_export_goes_on_behind_a_game_that_pgn_cannot_hold() -> io::Result<()> {
     let directory = Directory::new("export-unwritable")?;
     let path = directory.0.join("games");
