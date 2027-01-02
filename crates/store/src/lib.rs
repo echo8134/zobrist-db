@@ -185,6 +185,7 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
 use std::iter;
 use std::num::NonZeroU64;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -764,6 +765,31 @@ impl StagingDirectory {
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
         self.remove();
+    }
+}
+
+/// An open file that can have a lock, which ends with this value. To close the file is not enough:
+/// a program that another thread starts just then holds a copy of it, with the lock, until it
+/// runs.
+struct Locked(File);
+
+impl Deref for Locked {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl DerefMut for Locked {
+    fn deref_mut(&mut self) -> &mut File {
+        &mut self.0
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        self.0.unlock().ok();
     }
 }
 

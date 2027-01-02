@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::compose::take_place;
 use crate::pgn_history::{PgnHistory, SaveTarget};
-use crate::{Folder, PendingWrite, StagingDirectory, publish_new};
+use crate::{Folder, Locked, PendingWrite, StagingDirectory, publish_new};
 
 /// A PGN change refused before publication.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -928,16 +928,16 @@ impl Staged {
         drop(self.file);
         let mut old = match open(&self.destination) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            opened => Some(opened?),
+            opened => Some(Locked(opened?)),
         };
-        let original = old.as_ref().map(File::metadata).transpose()?;
+        let original = old.as_ref().map(|old| old.metadata()).transpose()?;
         #[cfg(unix)]
         if let (Some(old), Some(original)) = (&old, &original)
             && !is_alone(old, original, &self.destination)
         {
             return Err(changed());
         }
-        if !check(&self.destination, old.as_mut())? {
+        if !check(&self.destination, old.as_deref_mut())? {
             return Err(changed());
         }
         self.write.begin_publication()?;

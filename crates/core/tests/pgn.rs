@@ -725,7 +725,7 @@ fn reads_other_notations_the_same_from_a_source_that_hands_out_one_byte_at_a_tim
 #[test]
 fn leaves_a_comment_behind_a_damaged_tag_as_it_is() {
     for text in [
-        "[Event\n%x {Sf3 Cf3} 1. e4 *\n",
+        "[Event\nx {Sf3 Cf3} 1. e4 *\n",
         "[Event \"A\"]\n\u{feff}%x {Sf3 Cf3} 1. e4 *\n",
         "[Event \"A \\\u{feff}[ {\"]\n\n{Sf3 Cf3} 1. e4 *\n",
     ] {
@@ -1904,6 +1904,54 @@ fn a_tag_line_reads_the_same_with_both_line_ends() {
         let source = format!("[Black \"Beta\"]\n{line}");
         let windows = games(&source.replace('\n', "\r\n"));
         assert!(windows == games(&source), "cut off at the end of the file");
+    }
+}
+
+#[test]
+fn a_percent_line_behind_any_tag_line_is_skipped() {
+    // Longer than the reader takes.
+    let too_long = format!("[Event \"{}\"]", "x".repeat(1 << 17));
+    let lines = [
+        "[Event \"Cup\"]",
+        "[Event \"Cup\"] behind",
+        "[Event \"Cup\" behind]",
+        "[Event \"Cup\"",
+        "[Event \"Cup",
+        "[Event \"Cup\\",
+        "[Event Cup]",
+        "[Event Cup",
+        "[Event",
+        "[",
+        "[Event Cup\n]",
+        "\u{feff}[Event \"Cup\"]",
+        "\u{feff}[Event Cup",
+        "[Event Cup\u{feff}[Site \"Bonn\"]",
+        "[Event Cup\u{feff}[Site Bonn",
+        too_long.as_str(),
+    ];
+    for line in lines {
+        for end in ["\n", "\r\n", "\n\n", "\n \t"] {
+            let shown = &line[..line.len().min(40)];
+            let source = |percent: &str| {
+                format!("[White \"A\"]\n{line}{end}{percent}[Black \"B\"]\n\n1. e4 *\n")
+            };
+            let whole = read(source("").as_bytes()).unwrap();
+            let entries = read(source("%note [Round \"1\"]\n").as_bytes()).unwrap();
+            assert_eq!(entries.len(), 1, "{shown:?} {end:?}");
+            let (expected, _) = split(&whole[0]).unwrap();
+            let (game, _) = split(&entries[0]).unwrap();
+            assert_eq!(game, expected, "{shown:?} {end:?}");
+            assert_eq!(game.tag("Black"), Some("B"), "{shown:?} {end:?}");
+            assert_eq!(game.tag("Round"), None, "{shown:?} {end:?}");
+            // A tag line that is too long costs the moves.
+            let moves: &[&str] = if line == too_long { &[] } else { &["e4"] };
+            assert_eq!(notation(game), moves, "{shown:?} {end:?}");
+            let Entry::Game { left_out, .. } = &entries[0] else {
+                unreachable!()
+            };
+            let report = left_out.to_string();
+            assert!(report.contains("%note"), "{shown:?} {end:?}: {report}");
+        }
     }
 }
 
