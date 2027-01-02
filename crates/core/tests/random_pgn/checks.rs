@@ -338,7 +338,8 @@ fn agree(text: &[u8], complete: &[Entry], all: &[Entry]) -> bool {
         ) = (expected, *found)
             && let Some((_, start)) = fragments.iter().find(|(after, _)| after + 1 == *number)
         {
-            if !reported.to_string().starts_with("skipped text \"[") {
+            // It names the piece first, and the other reader does not.
+            if reported == left_out || !reported.to_string().starts_with("skipped text \"[") {
                 return false;
             }
             left_out.clone_from(reported);
