@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs, io, process, thread};
 
@@ -88,12 +89,15 @@ fn a_file_can_have_the_name_of_a_lock() -> io::Result<()> {
     Ok(())
 }
 
-/// Saves over and over, and returns every path that the file had in the meantime.
+/// Saves over and over, and returns every path that the file had in the meantime, which is none if
+/// nobody looked.
 fn paths_during(path: &Path, save: impl Fn(usize) -> io::Result<()>) -> io::Result<Vec<PathBuf>> {
     let saving = AtomicBool::new(true);
+    let start = Barrier::new(2);
     thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut paths = BTreeSet::new();
+            start.wait();
             while saving.load(Ordering::Relaxed) {
                 // In the moment it is replaced, Windows can refuse to open a file.
                 paths.extend(resolve_file(path));
@@ -104,6 +108,7 @@ fn paths_during(path: &Path, save: impl Fn(usize) -> io::Result<()>) -> io::Resu
             }
             paths
         });
+        start.wait();
         let saved = (0..300).try_for_each(save);
         saving.store(false, Ordering::Relaxed);
         saved?;
