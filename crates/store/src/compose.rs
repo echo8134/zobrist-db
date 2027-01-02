@@ -1849,13 +1849,23 @@ mod tests {
                         // Most tries fail, because another thread holds the lock.
                         while tries < 3_000 || saves < 25 {
                             tries += 1;
-                            if let Ok(_alone) = replace_alone(path, has_locks) {
-                                assert_eq!(now.fetch_add(1, SeqCst), 0);
-                                std::thread::yield_now();
-                                now.fetch_sub(1, SeqCst);
-                                saves += 1;
-                            } else {
-                                std::thread::yield_now();
+                            match replace_alone(path, has_locks) {
+                                Ok(_alone) => {
+                                    assert_eq!(now.fetch_add(1, SeqCst), 0);
+                                    std::thread::yield_now();
+                                    now.fetch_sub(1, SeqCst);
+                                    saves += 1;
+                                }
+                                // Only saves have been there, so nobody has to move anything. All
+                                // drives of Windows have locks, so its folders do not count.
+                                Err(refused) => {
+                                    let is_busy = refused.kind() == io::ErrorKind::WouldBlock
+                                        || refused
+                                            .to_string()
+                                            .contains("Another program is saving");
+                                    assert!(is_busy || cfg!(windows), "{savers:?}: {refused}");
+                                    std::thread::yield_now();
+                                }
                             }
                             // A lock that stays behind would keep everybody out from then on.
                             let waited = start.elapsed();

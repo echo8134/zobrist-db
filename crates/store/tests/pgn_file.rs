@@ -1272,8 +1272,15 @@ fn what_somebody_else_has_at_the_name_of_the_lock_stays_there() -> io::Result<()
         fs::remove_file(&file)?;
         fs::remove_dir(&folder)?;
     }
-    // A program that was stopped during its save leaves an empty file.
+    // A program that was stopped during its save leaves an empty file. That of another user can be
+    // one that this user may not write into.
     fs::write(&lock, "")?;
+    let usual = fs::metadata(&lock)?.permissions();
+    let mut of_another_user = usual.clone();
+    of_another_user.set_readonly(true);
+    fs::set_permissions(&lock, of_another_user)?;
+    assert_refused("delete it")?;
+    fs::set_permissions(&lock, usual)?;
     assert_eq!(add_pgn_game(&path, &game(NEW_GAME)?, None)?.0, number(2)?);
     assert_eq!(fs::read_dir(&root)?.count(), 1);
     fs::remove_dir_all(root)
