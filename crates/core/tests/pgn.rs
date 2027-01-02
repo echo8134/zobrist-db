@@ -1390,7 +1390,7 @@ fn a_bracket_on_the_next_line_ends_its_tag() {
                     ..
                 } = &entries[0]
                 else {
-                    panic!("{source:?}: {entries:?}");
+                    unreachable!("{source:?}: {entries:?}");
                 };
                 assert_eq!(*range, 0..source.trim_end().len() as u64, "{source:?}");
                 assert_eq!(left_out.to_string(), skipped, "{source:?}");
@@ -1437,7 +1437,7 @@ fn a_bracket_behind_a_blank_line_does_not_take_in_a_tag_fragment() {
                 },
             ] = entries.as_slice()
             else {
-                panic!("{source:?}: {entries:?}");
+                unreachable!("{source:?}: {entries:?}");
             };
             assert_eq!(*range, 0..fragment.len() as u64, "{source:?}");
             assert_eq!(
