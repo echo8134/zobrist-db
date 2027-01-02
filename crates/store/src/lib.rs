@@ -439,8 +439,9 @@ impl Database {
         Ok(())
     }
 
-    /// As for [`Self::verify`], but only the games.
-    fn verify_games(&self) -> Result<(), OpenError> {
+    /// As for [`Self::verify`], but only the games. This is the check before they are all handed out,
+    /// for example as PGN: no game needs the record of an earlier save.
+    pub fn verify_games(&self) -> Result<(), OpenError> {
         Ok(State::verify(&self.source, &self.state.segments)?)
     }
 
