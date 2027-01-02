@@ -69,10 +69,10 @@ const GAMES: &str = r#"[White "Ada"]
 struct Collection(PathBuf);
 
 impl Collection {
-    fn new(test: &str) -> Outcome<Self> {
+    fn new(test: &str, games: &str) -> Outcome<Self> {
         let directory = env::temp_dir().join(format!("zobrist-prepare-{test}-{}", process::id()));
         fs::create_dir(&directory)?;
-        fs::write(directory.join("games.pgn"), GAMES)?;
+        fs::write(directory.join("games.pgn"), games)?;
         import_pgn(
             &directory.join("games.pgn"),
             &directory.join("games.zobrist"),
@@ -117,7 +117,7 @@ fn numbers(opening: &PreparedOpening) -> Vec<u64> {
 
 #[test]
 fn sorts_the_games_of_a_player_by_opening_and_variation() -> Outcome {
-    let collection = Collection::new("openings")?;
+    let collection = Collection::new("openings", GAMES)?;
     let found = collection.open()?.preparation("Lena", &[])?;
 
     assert_eq!(found.black.record, record([2, 1, 1], 5, Some(2026)));
@@ -169,8 +169,23 @@ fn sorts_the_games_of_a_player_by_opening_and_variation() -> Outcome {
 }
 
 #[test]
+fn shows_the_ten_latest_games_of_an_opening() -> Outcome {
+    let games = (2001..=2012).map(|year| {
+        format!("[White \"Ada\"]\n[Black \"Lena\"]\n[Date \"{year}.01.01\"]\n\n1. e4 c6 *\n\n")
+    });
+    let collection = Collection::new("latest", &games.collect::<String>())?;
+    let found = collection.open()?.preparation("Lena", &[])?;
+    let [caro_kann] = found.black.openings.as_slice() else {
+        return Err(format!("{:?}", found.black.openings).into());
+    };
+    assert_eq!(caro_kann.record.games, 12);
+    assert_eq!(numbers(caro_kann), [12, 11, 10, 9, 8, 7, 6, 5, 4, 3]);
+    Ok(())
+}
+
+#[test]
 fn counts_only_the_games_that_the_filters_leave() -> Outcome {
-    let collection = Collection::new("filters")?;
+    let collection = Collection::new("filters", GAMES)?;
     let mut database = collection.open()?;
     let found = database.preparation("Lena", &[Condition::Years(2024..=2024)])?;
     assert_eq!(found.black.record, record([1, 0, 0], 1, Some(2024)));
