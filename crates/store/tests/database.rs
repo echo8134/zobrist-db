@@ -19,11 +19,22 @@ use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenPosition};
 use zobrist_store::{
     AddedGames, Condition, Database, DatabaseId, DatabaseMove, DatabaseWriter, GameColumn, GameKey,
     GameQuery, ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite,
-    PgnBatch, PgnExport, PgnExportReport, PgnHistory, PgnWriteConflict, PositionMatches,
+    PgnBatch, PgnExport, PgnExportReport, PgnWriteConflict, PositionMatches, PositionQuery,
     append_database_game, append_database_game_to, back_up_database, compose_collection,
-    copy_games, export_pgn, import_pgn, import_pgn_for_task, pgn_states, prepare_pgn_restore,
-    replace_database_game, replace_pgn_game, restore_pgn_state, upgrade_database, zip_pgns,
+    copy_games, export_pgn, import_pgn, import_pgn_for_task, replace_database_game,
+    upgrade_database, zip_pgns,
 };
+#[cfg(target_os = "linux")]
+use zobrist_store::{
+    PgnHistory, pgn_states, prepare_pgn_restore, replace_pgn_game, restore_pgn_state,
+};
+
+#[path = "shared/positions.rs"]
+mod positions;
+#[path = "shared/rows.rs"]
+mod rows;
+
+use positions::Collections;
 
 struct Directory(PathBuf);
 
@@ -2094,7 +2105,7 @@ fn indexed_position_ignores_en_passant_when_the_capturing_pawn_is_pinned() {
 }
 
 #[test]
-fn indexed_position_pages_match_exhaustive_comparisons_across_sources() {
+fn indexed_position_pages_match_the_games_across_sources() {
     let directory = Directory::new("position-index").unwrap();
     let first = directory.0.join("first");
     let second = directory.0.join("second");
@@ -2137,15 +2148,11 @@ fn indexed_position_pages_match_exhaustive_comparisons_across_sources() {
     games[24] = capture.clone();
     games[121] = castle.clone();
     games[136] = capture.clone();
-    store(&first, &games).unwrap();
-    store(&second, &[capture, castle, promotion]).unwrap();
-    let open = || {
-        [
-            Database::open(&first).unwrap(),
-            Database::open(&second).unwrap(),
-        ]
-    };
-    let sources = open();
+    let collections = [games, vec![capture, castle, promotion]];
+    store(&first, &collections[0]).unwrap();
+    store(&second, &collections[1]).unwrap();
+    let collections = Collections::new(&collections);
+    let sources = [&first, &second].map(|path| Database::open(path).unwrap());
     let page = NonZeroUsize::MIN;
     std::thread::scope(|scope| {
         let mut other = sources[0].clone();
@@ -2158,18 +2165,15 @@ fn indexed_position_pages_match_exhaustive_comparisons_across_sources() {
         assert_eq!(reader.join().unwrap().games.rows[0].number, 21);
     });
     for target in &targets {
-        // A newly opened source collects candidates while exhaustively replaying every game.
-        let exhaustive = Database::compare_position(&open(), target, None, None, page).unwrap();
-        let indexed = Database::compare_position(&sources, target, None, None, page).unwrap();
-        assert_eq!(indexed.moves, exhaustive.moves);
-        assert_eq!(indexed.total, exhaustive.total);
-        assert_eq!(indexed.rows.len(), exhaustive.rows.len());
-        for (found, expected) in indexed.rows.iter().zip(&exhaustive.rows) {
-            assert_eq!(found.row, expected.row);
-            assert_eq!(found.origins, expected.origins);
-            assert_eq!(found.ply, expected.ply);
-            assert_eq!(found.san, expected.san);
-        }
+        let query = PositionQuery {
+            target: target.clone(),
+            ..PositionQuery::default()
+        };
+        let mut expected = collections.answer(&query, |_| true);
+        expected.rows.truncate(100);
+        let found = Database::compare_position(&sources, target, None, None, page).unwrap();
+        assert!(!found.rows.is_empty());
+        assert_eq!(format!("{found:?}"), format!("{expected:?}"));
     }
     let late = Database::compare_position(
         &sources,

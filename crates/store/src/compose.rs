@@ -1094,6 +1094,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::{env, process};
     use zobrist_core::game::{GameBuilder, Outcome, Tag};
+    use zobrist_core::pgn::read_single_game;
     use zobrist_core::rules::ChessPosition;
 
     #[test]
@@ -1640,6 +1641,10 @@ mod tests {
         let whole = root.0.join("whole.zobrist");
         assert_eq!(add(&whole, &GAMES, None)?.added, 5);
         let whole = games(&whole)?;
+        assert_eq!(
+            whole,
+            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap())
+        );
         for first in 1..5 {
             let path = root.0.join(format!("{first}.zobrist"));
             add(&path, &GAMES[..first], None)?;
