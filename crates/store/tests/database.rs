@@ -658,14 +658,18 @@ fn small_game(number: usize) -> Result<Game, String> {
     Ok(game.finish(Outcome::Unknown))
 }
 
-/// Keep the tag dictionary outside the first block, so writing can still start.
-fn damage_first_block(path: &Path, count: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+/// A comment that fills a block on its own and leaves the tag dictionary in a later one.
+fn store_annotated(path: &Path, count: usize) -> Result<(), Box<dyn Error>> {
     let mut game = GameBuilder::new(vec![tag("White", "Earlier")], ChessPosition::default());
     play(&mut game, &["e4"])?;
-    game.comment(noise(20_000));
+    game.comment(noise(40_000));
     let mut games = vec![game.finish(Outcome::Unknown)];
     games.resize(count, small_game(1)?);
     store(path, &games)?;
+    Ok(())
+}
+
+fn damage_first_block(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut damaged = fs::read(path)?;
     damaged[40] ^= 1;
     fs::write(path, &damaged)?;
@@ -680,7 +684,8 @@ fn damage_first_block(path: &Path, count: usize) -> Result<Vec<u8>, Box<dyn Erro
 fn a_save_after_damage_cannot_leave_an_unreachable_game() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("save-after-damage")?;
     let path = directory.0.join("games");
-    let damaged = damage_first_block(&path, 60)?;
+    store_annotated(&path, 60)?;
+    let damaged = damage_first_block(&path)?;
     let refused = append_database_game(&path, &small_game(2)?).unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     assert!(refused.to_string().contains("damaged"));
@@ -692,16 +697,13 @@ fn a_save_after_damage_cannot_leave_an_unreachable_game() -> Result<(), Box<dyn 
 fn a_refusal_after_damage_keeps_even_an_interrupted_save() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("damage-after-interruption")?;
     let path = directory.0.join("games");
-    let damaged = damage_first_block(&path, 1)?;
-    let mut sound = damaged.clone();
-    sound[40] ^= 1;
-    fs::write(&path, &sound)?;
+    store_annotated(&path, 1)?;
+    let before = fs::read(&path)?;
     append_database_game(&path, &small_game(2)?)?;
-    let mut interrupted = fs::read(&path)?;
+    let mut interrupted = damage_first_block(&path)?;
     // The interrupted save left some of the new header, or none of it.
     for (end, count) in [(20, 2), (28, 1)] {
-        interrupted[12..end].copy_from_slice(&damaged[12..end]);
-        interrupted[40] = damaged[40];
+        interrupted[12..end].copy_from_slice(&before[12..end]);
         fs::write(&path, &interrupted)?;
         assert_eq!(Database::open(&path)?.game_count(), count);
         let refused = append_database_game(&path, &small_game(3)?).unwrap_err();
@@ -712,10 +714,27 @@ fn a_refusal_after_damage_keeps_even_an_interrupted_save() -> Result<(), Box<dyn
 }
 
 #[test]
+fn a_copy_after_damage_cannot_leave_unreachable_games() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("copy-after-damage")?;
+    let path = directory.0.join("games");
+    store_annotated(&path, 1)?;
+    // Damage the second unpacked block. The copy can still read the rows to check for duplicates.
+    let mut damaged = changed(&fs::read(&path)?, |_, _| {})?;
+    damaged[28 + 1 + 16 * 1024] ^= 1;
+    fs::write(&path, &damaged)?;
+    let games = [small_game(2)?, small_game(3)?];
+    let refused = copy_games(&games, &path, &PendingWrite::default()).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    assert!(fs::read(&path)? == damaged);
+    Ok(())
+}
+
+#[test]
 fn a_batch_after_damage_cannot_leave_unreachable_games() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("batch-after-damage")?;
     let path = directory.0.join("games");
-    let damaged = damage_first_block(&path, 1)?;
+    store_annotated(&path, 1)?;
+    let damaged = damage_first_block(&path)?;
     let mut batch = PgnBatch::new()?;
     batch.push_game(&small_game(2)?)?;
     batch.push_game(&small_game(3)?)?;
@@ -733,7 +752,8 @@ fn a_batch_after_damage_cannot_leave_unreachable_games() -> Result<(), Box<dyn E
 fn an_index_can_still_reach_games_saved_after_damage() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("indexed-after-damage")?;
     let path = directory.0.join("games");
-    damage_first_block(&path, 128)?;
+    store_annotated(&path, 128)?;
+    damage_first_block(&path)?;
     let added = small_game(2)?;
     let saved = append_database_game(&path, &added)?;
     let number = one_based(128);

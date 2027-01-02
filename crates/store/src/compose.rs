@@ -263,7 +263,7 @@ impl Addition {
             let end = earlier.end()?;
             // After an interrupted save, extend repairs the header or cuts off a tail.
             // Truncating back to end cannot undo either. Check for damage before that repair.
-            let mut named = [0; PLACE as usize];
+            let mut named = [0; 16];
             earlier.source.read(&mut named, NEWEST)?;
             if source.1.len() != end || named != earlier.place.bytes() {
                 earlier.verify().map_err(OpenError::into_io)?;
