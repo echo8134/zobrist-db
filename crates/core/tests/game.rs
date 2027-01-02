@@ -2,7 +2,7 @@
 
 use zobrist_core::game::{
     AnnotationSymbol, Counts, Game, GameBuilder, MainLine, Move, MoveError, NoMove, NoSuchOutcome,
-    Outcome, Tag, VariationError, played_on,
+    Outcome, Tag, VariationError, pgn_year, played_on,
 };
 use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenMove, WrittenPosition};
 
@@ -431,6 +431,23 @@ fn a_game_is_dated_by_the_tag_that_names_a_year() {
     ] {
         let tags: Vec<_> = tags.iter().map(|(name, value)| tag(name, value)).collect();
         assert_eq!(played_on(&tags), expected, "{tags:?}");
+    }
+}
+
+#[test]
+fn a_year_has_exactly_four_digits() {
+    for (date, expected) in [
+        ("2024.05.06", Some(2024)),
+        ("2024-05-06", Some(2024)),
+        ("2024.??.??", Some(2024)),
+        ("2024", Some(2024)),
+        ("20240.05.06", None),
+        ("202.05.06", None),
+        ("+202.05.06", None),
+        ("????.05.06", None),
+        ("", None),
+    ] {
+        assert_eq!(pgn_year(date), expected, "{date}");
     }
 }
 
