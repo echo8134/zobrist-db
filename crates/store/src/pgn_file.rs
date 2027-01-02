@@ -11,7 +11,7 @@ use zobrist_core::pgn::{self, Entry, LeftOut, Problem, Reason};
 
 use std::sync::Arc;
 
-use crate::compose::{replace_alone, take_place};
+use crate::compose::{is_unchanged, replace_alone, take_place};
 use crate::pgn_history::{PgnHistory, SaveTarget};
 use crate::{Folder, Locked, PendingWrite, StagingDirectory, publish_new};
 
@@ -958,9 +958,10 @@ impl Staged {
 
     /// The check reads the file at the destination, if there is one, and returns whether it may be
     /// replaced. Another save with this library is refused after that until this one ends. What a
-    /// program without it saves there then stays only where files can be exchanged, and is
-    /// overwritten elsewhere. If there was no file at first, one that somebody else has made by then
-    /// stays, except on a drive that has neither hard links nor a rename that keeps it.
+    /// program without it saves there during the check stays as well, and this save is refused. Where
+    /// files cannot be exchanged, it is overwritten if it comes between the last look and the rename.
+    /// If there was no file at first, one that somebody else has made by then stays, except on a
+    /// drive that has neither hard links nor a rename that keeps it.
     ///
     /// Returns why flushing the folder failed, if it did. The file is there then, but a power cut
     /// could still undo that.
@@ -992,8 +993,8 @@ impl Staged {
             return Err(changed());
         }
         self.write.begin_publication()?;
-        let published = if let Some(original) = original {
-            take_place(&self.directory, &self.path, &self.destination, &original)?
+        let published = if let Some(original) = &original {
+            take_place(&self.directory, &self.path, &self.destination, original)?
         } else {
             match publish_new(&self.path, &self.destination) {
                 Ok(()) => Some(true),
@@ -1008,6 +1009,16 @@ impl Staged {
             Some(true) => {}
             Some(false) => return Err(changed()),
             None => {
+                // The check has read the whole file, which takes longer the larger it is. Meanwhile
+                // a program that does not know the lock can have saved there.
+                if let (Some(old), Some(original)) = (&old, &original) {
+                    let unchanged = is_unchanged(&self.destination, old, original);
+                    // A file that somebody has removed comes back.
+                    let is_gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+                    if !unchanged.as_ref().is_err_and(is_gone) && !unchanged? {
+                        return Err(changed());
+                    }
+                }
                 // Network folders can refuse to replace an open file.
                 drop(old);
                 fs::rename(&self.path, &self.destination)?;
@@ -1080,11 +1091,9 @@ mod tests {
     use zobrist_core::game::{GameBuilder, Outcome};
     use zobrist_core::rules::ChessPosition;
 
-    /// On Linux the two files are exchanged, so what was there comes to light and goes back. Nobody
-    /// else can do that, and then it is gone.
+    /// The check reads the file that was opened, so it cannot notice this.
     #[test]
-    fn what_a_program_without_this_library_saves_after_the_last_check_stays_on_linux()
-    -> io::Result<()> {
+    fn what_a_program_without_this_library_saves_during_the_check_stays() -> io::Result<()> {
         let root = StagingDirectory::beside(&std::env::temp_dir().join("gap.pgn"))?;
         let path = root.0.join("games.pgn");
         let save = |meanwhile: &dyn Fn(&Path) -> io::Result<()>| {
@@ -1109,20 +1118,19 @@ mod tests {
             ),
             (&write, "theirs"),
         ] {
-            let saved = save(change);
-            if cfg!(target_os = "linux") {
-                assert!(saved.is_err());
-                assert_eq!(fs::read(&path)?, theirs.as_bytes());
-            } else {
-                saved?;
-                assert_eq!(fs::read(&path)?, b"ours");
-            }
+            assert!(save(change).is_err());
+            assert_eq!(fs::read(&path)?, theirs.as_bytes());
         }
         for _ in 0..2 {
             save(&|_| Ok(()))?;
             assert_eq!(fs::read(&path)?, b"ours");
             fs::remove_file(&path)?;
         }
+        // A file that is gone by then comes back. The exchange on Linux needs one that is there.
+        fs::write(&path, "theirs")?;
+        let removed = save(&|path| fs::remove_file(path));
+        assert_eq!(removed.is_ok(), !cfg!(target_os = "linux"));
+        assert_eq!(path.try_exists()?, removed.is_ok());
         Ok(())
     }
 

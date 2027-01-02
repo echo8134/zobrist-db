@@ -1,5 +1,6 @@
 //! The database format as seen by a writer and a new reader.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::io::{Cursor, Seek, Write};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -2090,6 +2091,29 @@ fn comments_on_adjacent_moves_keep_their_owners_in_a_database() {
 }
 
 #[test]
+fn a_comment_in_front_of_a_move_in_a_variation_keeps_its_owner_in_a_database() {
+    let directory = Directory::new("before-comment-variation").unwrap();
+    let source = directory.0.join("source.pgn");
+    let path = directory.0.join("game.zobrist");
+    let pgn = "1. e4 (1. d4 {Queen's pawn} {[%zobrist before] Reply?} 1... d5 {Closed}) 1... c5 *";
+    fs::write(&source, pgn).unwrap();
+    import_pgn(&source, &path, |_| Ok(())).unwrap();
+    let games = read(&path).unwrap();
+    let first = games[0].steps().next().unwrap();
+    let variation = first.variations().next().unwrap();
+    let comments: Vec<_> = variation
+        .map(|step| (step.node().comments_before(), step.node().comments_after()))
+        .collect();
+    assert_eq!(
+        comments,
+        [
+            (&[][..], &["Queen's pawn".to_owned()][..]),
+            (&["Reply?".to_owned()], &["Closed".to_owned()]),
+        ]
+    );
+}
+
+#[test]
 fn both_versions_of_the_fixture_read_as_two_games_and_rebuild_byte_for_byte() {
     let start = |round, white, black, result| {
         GameBuilder::new(
@@ -2401,6 +2425,39 @@ fn position_search_counts_the_first_continuation_and_keeps_final_positions_in_ga
     assert_eq!(none.games.total, 0);
     assert_eq!(none.moves, []);
     assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn a_repertoire_has_every_position_of_its_lines_up_to_the_last_one() {
+    let directory = Directory::new("repertoire").unwrap();
+    let path = directory.0.join("games");
+    let mut game = GameBuilder::new(Vec::new(), ChessPosition::default());
+    play(&mut game, &["e4", "e5"]).unwrap();
+    game.begin_variation().unwrap();
+    play(&mut game, &["c5", "Nf3"]).unwrap();
+    game.end_variation();
+    store(&path, &[game.finish(Outcome::Unknown)]).unwrap();
+    let after = |moves: &[&str]| {
+        let mut board = GameBuilder::new(Vec::new(), ChessPosition::default());
+        play(&mut board, moves).unwrap();
+        board.position().clone()
+    };
+    let played = [
+        &[][..],
+        &["e4"],
+        &["e4", "e5"],
+        &["e4", "c5"],
+        &["e4", "c5", "Nf3"],
+    ]
+    .map(after);
+    let others = [&["d4"][..], &["e4", "e5", "Nf3"]].map(after);
+    let database = Database::open(&path).unwrap();
+    // The first answer reads the games, the second one comes from what the first has kept.
+    for _ in 0..2 {
+        let found = database.repertoire_positions(played.iter().chain(&others));
+        let found: HashSet<_> = found.unwrap().collect();
+        assert_eq!(found, played.iter().collect());
+    }
 }
 
 #[test]
@@ -2942,6 +2999,25 @@ fn a_diagnostic_that_cannot_be_finished_leaves_no_database() -> io::Result<()> {
     assert!(!target.exists());
     assert_eq!(fs::read_dir(&directory.0)?.count(), 1);
     Ok(())
+}
+
+#[test]
+fn the_progress_of_an_import_counts_every_game_once_all_are_read() {
+    let directory = Directory::new("import-progress").unwrap();
+    let source = directory.0.join("input.pgn");
+    fs::write(&source, "1. e4 *\n\n1. d4 Ke7 *\n\n1. c4 *\n").unwrap();
+    let task = PendingWrite::default();
+    let (_, progress) = import_pgn_for_task(
+        &source,
+        None,
+        &directory.0.join("games"),
+        &task,
+        |_| Ok(()),
+        || task.pgn_progress(),
+    )
+    .unwrap();
+    let problem = "game 2 (? - ?): illegal move \"Ke7\" at Black's move 1, 1 move kept";
+    assert_eq!(progress, (3, 1, Some(problem.to_owned())));
 }
 
 #[test]
@@ -3551,6 +3627,23 @@ fn keeps_start_positions_independent_of_tags_and_uses_them_to_rebuild_moves() {
         );
     }
     assert_eq!(actual, games);
+}
+
+#[test]
+fn a_start_position_keeps_an_en_passant_square_that_no_pawn_can_reach() {
+    let directory = Directory::new("unused-en-passant").unwrap();
+    let source = directory.0.join("source.pgn");
+    let path = directory.0.join("games");
+    let fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+    let pgn = format!("[FEN \"{fen}\"]\n\n1... c5 *\n");
+    fs::write(&source, &pgn).unwrap();
+    import_pgn(&source, &path, |_| Ok(())).unwrap();
+    let games = read(&path).unwrap();
+    assert_eq!(games[0].start_position().written().to_string(), fen);
+    // Without the square the tag would name another start, and the game could not be written.
+    let mut written = Vec::new();
+    pgn::write_game(&games[0], &mut written).unwrap();
+    assert_eq!(String::from_utf8(written).unwrap(), pgn);
 }
 
 #[test]
