@@ -10,7 +10,7 @@ use zobrist_core::game::{Game, GameBuilder, Outcome, Tag};
 use zobrist_core::rules::ChessPosition;
 use zobrist_store::{
     Database, DatabaseWriter, PendingWrite, append_database_game, back_up_database,
-    replace_database_game, upgrade_database,
+    compose_collection, replace_database_game, upgrade_database,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -368,5 +368,68 @@ fn an_upgrade_forgets_what_was_removed_before() -> Result<()> {
     let saves: std::result::Result<Vec<_>, _> = Database::open(&path)?.saves().collect();
     let games: Vec<_> = saves?.into_iter().map(|(_, games)| games).collect();
     assert_eq!(games, [3, 3, 3]);
+    Ok(())
+}
+
+/// Changes the date of the save before the newest one, which makes its record unreadable.
+fn damage_earlier_save(path: &Path) -> Result<()> {
+    let mut bytes = fs::read(path)?;
+    let number = |at: usize| -> Result<usize> {
+        let number = bytes.get(at..at + 8).ok_or("cut")?;
+        Ok(usize::try_from(u64::from_le_bytes(number.try_into()?))?)
+    };
+    let earlier = number(number(12)?)?;
+    assert_ne!(earlier, 0, "only one save");
+    bytes[earlier + 8] ^= 1;
+    Ok(fs::write(path, bytes)?)
+}
+
+#[test]
+fn a_damaged_record_of_a_save_brings_back_nothing_that_was_removed() -> Result<()> {
+    let directory = Directory::new("record")?;
+    let path = directory.0.join("games");
+    let plain = || game(&PLAIN_TAGS, PLAIN_NOTES);
+    let mut upgraded = collection(&path, 3, 0, 1)?;
+    upgraded[1] = plain()?;
+    fs::write(&path, VERSION_5)?;
+    damage_earlier_save(&path)?;
+    assert_eq!(secrets_in(&path)?, SECRETS);
+    upgrade_database(&path, &PendingWrite::default())?;
+    assert!(holds(&path, &upgraded)?);
+    assert_eq!(secrets_in(&path)?, <[&str; 0]>::default());
+
+    // So large a file grows in place and keeps what was removed.
+    let large = game(&[], [&noise(3_000_000), ""])?;
+    let mut games = vec![large; 5];
+    fs::remove_file(&path)?;
+    let mut writer = DatabaseWriter::create(&path)?;
+    for game in &games {
+        writer.push(game)?;
+    }
+    writer.finish()?;
+    games.push(game(&TAGS, NOTES)?);
+    append_database_game(&path, &games[5])?;
+    replace(&path, &mut games, 5, plain()?)?;
+    damage_earlier_save(&path)?;
+    assert_eq!(secrets_in(&path)?, SECRETS);
+    let backup = back_up(&path)?;
+    // No earlier save is left in the backup, as in a file that was saved once.
+    assert_eq!(Database::open(&backup)?.saves().count(), 1);
+    let composed = directory.0.join("composed");
+    compose_collection(
+        std::slice::from_ref(&backup),
+        &composed,
+        &PendingWrite::default(),
+    )?;
+    // A file with a second name gets a new file.
+    fs::hard_link(&path, directory.0.join("second"))?;
+    append_database_game(&path, &plain()?)?;
+    for copy in [&backup, &composed] {
+        assert!(holds(copy, &games)?);
+        assert_eq!(secrets_in(copy)?, <[&str; 0]>::default());
+    }
+    games.push(plain()?);
+    assert!(holds(&path, &games)?);
+    assert_eq!(secrets_in(&path)?, <[&str; 0]>::default());
     Ok(())
 }

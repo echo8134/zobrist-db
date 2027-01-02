@@ -98,7 +98,8 @@ pub fn export_pgn(
     if target.symlink_metadata().is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    database.verify().map_err(io::Error::other)?;
+    // A PGN file holds only the games.
+    database.verify_games().map_err(io::Error::other)?;
     let (directory, file) = task.stage(&target, |directory| {
         let file = File::create_new(directory.file(&target)?)?;
         Ok((directory, file))
