@@ -54,6 +54,9 @@ pub struct StoredGame {
 
 /// Append one game to an existing collection and report publication and durability.
 /// Open databases remain snapshots. Reopen the path to see the new game and indexes.
+/// In a damaged collection the game is refused as [`io::ErrorKind::InvalidData`] if it could not be
+/// opened or listed afterwards. The file then stays as it was, and trying again does not help. The
+/// player needs a backup or a new collection.
 pub fn append_database_game(path: &Path, game: &Game) -> io::Result<StoredGame> {
     append_game(path, None, game)
 }
@@ -810,6 +813,8 @@ impl PgnBatch {
     /// The target must hold the `expected` database, in whatever file, or be absent for a new one.
     /// The owner records the complete collection before its file shows the new games. Without
     /// a new game it records nothing and the collection stays as it is.
+    /// If the owner refuses, no game changes. Bytes that an interrupted save has left behind the
+    /// published ones may be gone.
     pub fn add_new_to_database(
         mut self,
         target: &Path,
