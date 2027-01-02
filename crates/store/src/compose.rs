@@ -1716,6 +1716,48 @@ mod tests {
     }
 
     #[test]
+    fn checking_a_batch_does_not_read_the_same_blocks_for_every_game() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("batch-reads.zobrist"))?;
+        let path = root.0.join("games");
+        DatabaseWriter::create(&path)?.finish()?;
+        let earlier = Database::open(&path).map_err(OpenError::into_io)?;
+        // The new games span several index blocks and list pages. Each also refers back
+        // to the first tag value, even after the later values fill several blocks.
+        let count = 512;
+        let mut batch = PgnBatch::new()?;
+        for game in 0..count {
+            batch.push(&format!(
+                "[White \"Ada\"]\n[GameId \"{game:0128}\"]\n[Result \"1-0\"]\n\n\
+                 1. e4 {{Note {game}}} (1. d4 d5) e5 1-0\n"
+            ))?;
+        }
+        let key = GameKey(&[("GameId", WHOLE)]);
+        let report = batch.add_new_to_database(&path, Some(earlier.id()), key, |_| Ok(()))?;
+        assert_eq!(report.added, count);
+        let written = Database::open(&path).map_err(OpenError::into_io)?;
+        let opened = written.source.bytes_read.load(Ordering::Relaxed);
+        let mut games = 0;
+        verify_growth(
+            &earlier,
+            &written,
+            None,
+            &Unused::default(),
+            count,
+            |game| {
+                let id = format!("{games:0128}");
+                games += 1;
+                game.tag("GameId") == Some(id.as_str())
+            },
+        )?;
+        assert_eq!(games, count);
+        let read = written.source.bytes_read.load(Ordering::Relaxed) - opened;
+        // Allow several blocks per group of indexed games, even at part boundaries.
+        let groups = count.div_ceil(crate::index_file::BLOCK_GAMES);
+        assert!(read < groups * 12 * BLOCK as u64, "{read} bytes");
+        Ok(())
+    }
+
+    #[test]
     fn batches_extend_an_indexed_collection_and_show_it_to_the_owner_first() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("rounds.zobrist"))?;
         let path = root.0.join("Rounds.zobrist");
