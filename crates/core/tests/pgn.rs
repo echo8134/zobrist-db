@@ -436,6 +436,54 @@ fn reads_a_tag_value_of_40000_bytes() {
 }
 
 #[test]
+fn a_comment_reads_the_same_with_both_line_ends() {
+    let longest = "x\n".repeat(1 << 20);
+    let longest = longest.trim_end();
+    let comments = [
+        ("{one\ntwo}", "one\ntwo"),
+        ("{one\n\n\ntwo\n three}", "one\n\n\ntwo\n three"),
+        ("{\none\n}", "one"),
+        ("{one \n two}", "one \n two"),
+        (
+            "{[%zobrist literal] \n[%zobrist before] one\ntwo}",
+            "[%zobrist before] one\ntwo",
+        ),
+        ("{one\n\u{feff}[two}", "one\n[two"),
+        ("{one\ntwo", "one\ntwo"),
+        ("; one\n", "one"),
+        (&format!("{{{longest}}}"), longest),
+        // A carriage return that ends no line is text.
+        ("{one\rtwo\r\rthree}", "one\rtwo\r\rthree"),
+        ("; one\rtwo\n", "one\rtwo"),
+        // Some programs put a second one before a line end. Kept, it would end a line in the
+        // written game.
+        ("{one\r\ntwo\r\r\nthree}", "one\ntwo\nthree"),
+        ("{one\r\u{feff}[two}", "one\n[two"),
+    ];
+    let comments = comments.map(|(written, text)| (written.to_owned(), text.to_owned()));
+    // The reader takes a comment in pieces, so a line end can fall between two of them.
+    let shifted = (1..=8).map(|length| {
+        let shift = "a".repeat(length);
+        (format!("{{{shift}\n\nb}}"), format!("{shift}\n\nb"))
+    });
+    for (written, text) in comments.into_iter().chain(shifted) {
+        let source = format!("1. e4 {written}");
+        let shown = &source[..source.len().min(60)];
+        for source in [source.clone(), source.replace('\n', "\r\n")] {
+            let entries = read(source.as_bytes()).unwrap();
+            let (game, _) = split(&entries[0]).unwrap();
+            let e4 = game.steps().next().unwrap();
+            assert!(e4.node().comments_after() == [text.as_str()], "{shown:?}");
+
+            let mut bytes = Vec::new();
+            pgn::write_game(game, &mut bytes).unwrap();
+            let again = read(&bytes).unwrap();
+            assert!(split(&again[0]) == Some((game, None)), "{shown:?}");
+        }
+    }
+}
+
+#[test]
 fn keeps_a_comment_of_exactly_the_length_limit_whole() {
     let long = "a".repeat(1 << 21);
     let entries = read(format!("1. e4 {{{long}}} *\n").as_bytes()).unwrap();
@@ -907,7 +955,7 @@ fn quotes_a_word_of_another_encoding_up_to_its_last_letter() {
 
 #[test]
 fn tells_which_games_hold_text_that_the_reader_skipped() {
-    let cases: [(&[u8], &[bool]); 14] = [
+    let cases: [(&[u8], &[bool]); 15] = [
         (b"1. e4 White is better e5 *\n\n1. d4 *\n", &[true, false]),
         (
             b"1. d4 *\n\n1. e4 e5\n% a line of a program\n2. Nf3 *\n",
@@ -918,6 +966,7 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
             &[true],
         ),
         (b"[White \"A\"]\n[Round 3]\n\n1. e4 *\n", &[true]),
+        (b"[White \"A\"]\n[\n\n1. e4 *\n", &[true]),
         (b"1. e4 e5 2. Nf3 N *\n", &[true]),
         (b"1. e4 e5 +- *\n", &[true]),
         (b"1. e4 averyveryverylongwordthatisnotamove *\n", &[true]),
@@ -955,6 +1004,45 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
             })
             .collect();
         assert_eq!(skips, expected, "{}", String::from_utf8_lossy(source));
+    }
+}
+
+#[test]
+fn skipped_text_is_reported_the_same_with_both_line_ends() {
+    for (text, report) in [
+        ("[White \"A\"]\n%one\n%two\n\n1. e4 *", "\"%one %two\""),
+        (
+            "[White \"A\"]\n%one\n\n%two\n\n1. e4 *",
+            "\"%one\", \"%two\"",
+        ),
+        (
+            "[White \"A\"]\n%one \n%two\n\n1. e4 *",
+            "\"%one\", \"%two\"",
+        ),
+        (
+            "[White \"A\"]\n%one\n %two\n\n1. e4 *",
+            "\"%one\", \"%two\"",
+        ),
+        ("1. e4 one\ntwo e5 *", "\"one two\""),
+        ("1. e4 one two\nthree\nfour e5 *", "\"one two three four\""),
+        (
+            "1. e4 one two  three \nfour e5 *",
+            "\"one two\", \"three\", \"four\"",
+        ),
+        ("1. e4 one {c}\ntwo e5 *", "\"one\", \"two\""),
+    ] {
+        for end in ["\n", "\r\n"] {
+            let source = text.replace('\n', end);
+            let entries = read(source.as_bytes()).unwrap();
+            let [Entry::Game { left_out, .. }] = entries.as_slice() else {
+                unreachable!("{source:?}: {entries:?}");
+            };
+            let pieces = left_out.to_string().replace("skipped text ", "");
+            assert_eq!(pieces, report, "{source:?}");
+            let (slow, result) = read_source(OneByteAtATime(source.as_bytes()));
+            result.unwrap();
+            assert_eq!(slow, entries, "{source:?}");
+        }
     }
 }
 
@@ -1263,6 +1351,179 @@ fn reads_a_utf8_player_name() {
     let (game, _) = split(&entries[0]).unwrap();
 
     assert_eq!(game.tag("White"), Some("Müller"));
+}
+
+#[test]
+fn an_export_reports_a_tag_fragment_and_uses_the_same_range_as_a_file() {
+    for fragment in ["[\n", "[Event\r\n\r\n"] {
+        let source = format!("{fragment}[White \"A\"]\n\n1. e4 1-0");
+        let mut entries = Vec::new();
+        pgn::read_export_record(source.as_bytes(), |entry| entries.push(entry)).unwrap();
+        assert!(matches!(
+            entries.as_slice(),
+            [Entry::Game { range: Some(range), left_out, .. }]
+                if range.start == fragment.len() as u64 && !left_out.is_empty()
+        ));
+    }
+}
+
+#[test]
+fn only_a_blank_line_separates_a_cut_off_tag_name_from_the_game() {
+    for end in ["\n", "\r\n"] {
+        let source = format!("[Event{end}{end}[White \"A\"]\n\n1. e4 *");
+        let entries = read(source.as_bytes()).unwrap();
+        assert!(matches!(
+            entries.as_slice(),
+            [
+                Entry::StrayText { range, .. },
+                Entry::Game { range: Some(game), left_out, .. }
+            ] if *range == (0..6) && game.start == 6 + 2 * end.len() as u64 && left_out.is_empty()
+        ));
+        let (split, result) = read_source(OneByteAtATime(source.as_bytes()));
+        result.unwrap();
+        assert_eq!(split, entries);
+        for joined in [
+            format!("[Event{end}[White \"A\"]\n\n1. e4 *"),
+            format!("[White \"A\"]\n[Event{end}{end}1. e4 *"),
+        ] {
+            assert!(matches!(
+                read(joined.as_bytes()).unwrap().as_slice(),
+                [Entry::Game { left_out, .. }] if !left_out.is_empty()
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_bracket_on_the_next_line_ends_its_tag() {
+    for end in ["\n", "\r\n", " \t\n  ", "\r\n\t"] {
+        for (tag, skipped) in [
+            ("[Event \"Cup\"", ""),
+            ("[Event \"Cup", ""),
+            ("[Event \"Cup\\", ""),
+            ("[Event \"", ""),
+            ("[Event Cup", "skipped text \"[Event Cup\""),
+            ("[Event", "skipped text \"[Event\""),
+            ("[", "skipped text \"[\""),
+        ] {
+            // A space in front of the line end belongs to a value that is cut off.
+            let end = if tag.contains("\"Cup\"") {
+                end
+            } else {
+                end.trim_start_matches([' ', '\t'])
+            };
+            for (before, behind) in [
+                ("", "\n[Black \"B\"]\n\n1. e4 *\n"),
+                ("[White \"A\"]\n", "\n[Black \"B\"]\n\n1. e4 *\n"),
+                ("[White \"A\"]\n", " [Black \"B\"] 1. e4 *\n"),
+                ("[Black \"B\"]\n", "\n\n1. e4 *\n"),
+            ] {
+                let source = format!("{before}{tag}{end}]{behind}");
+                let entries = read(source.as_bytes()).unwrap();
+                assert_eq!(entries.len(), 1, "{source:?}");
+                let Entry::Game {
+                    game,
+                    problem: None,
+                    range: Some(range),
+                    left_out,
+                    ..
+                } = &entries[0]
+                else {
+                    unreachable!("{source:?}: {entries:?}");
+                };
+                assert_eq!(*range, 0..source.trim_end().len() as u64, "{source:?}");
+                assert_eq!(left_out.to_string(), skipped, "{source:?}");
+                // The same tags and moves as with the bracket on the line of the tag.
+                let value = tag.strip_prefix("[Event \"").map(|value| {
+                    let value = value.trim_end_matches('"');
+                    format!("[Event \"{}\"]\n", value.replace('\\', "\\\\"))
+                });
+                let usual = format!(
+                    "{before}{}{}",
+                    value.unwrap_or_default(),
+                    behind.trim_start()
+                );
+                let usual = read(usual.as_bytes()).unwrap();
+                assert_eq!(
+                    Some(game.as_ref()),
+                    split(&usual[0]).map(|(game, _)| game),
+                    "{source:?}"
+                );
+
+                let (slow, result) = read_source(OneByteAtATime(source.as_bytes()));
+                result.unwrap();
+                assert_eq!(slow, entries);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bracket_behind_a_blank_line_does_not_take_in_a_tag_fragment() {
+    for end in ["\n", "\r\n"] {
+        for fragment in ["[Event", "["] {
+            let before = format!("{fragment}{end}{end}]{end}");
+            let source = format!("{before}[White \"A\"]\n\n1. e4 *");
+            let entries = read(source.as_bytes()).unwrap();
+            let [
+                Entry::StrayText { range, .. },
+                ..,
+                Entry::Game {
+                    game,
+                    range: Some(place),
+                    left_out,
+                    ..
+                },
+            ] = entries.as_slice()
+            else {
+                unreachable!("{source:?}: {entries:?}");
+            };
+            assert_eq!(*range, 0..fragment.len() as u64, "{source:?}");
+            assert_eq!(
+                *place,
+                before.len() as u64..source.len() as u64,
+                "{source:?}"
+            );
+            assert_eq!(game.tags(), [tag("White", "A")], "{source:?}");
+            assert!(left_out.is_empty(), "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn a_bracket_behind_a_blank_line_does_not_end_a_tag() {
+    for end in ["\n", "\r\n", "\n \t"] {
+        for cut in ["[Event \"Cup\"", "[Event \"Cup"] {
+            let source = format!("{cut}{end}{end}]\n[White \"A\"]\n\n1. e4 *");
+            let entries = read(source.as_bytes()).unwrap();
+            let [Entry::Game { left_out, .. }, Entry::Game { game, .. }] = entries.as_slice()
+            else {
+                unreachable!("{source:?}: {entries:?}");
+            };
+            assert_eq!(left_out.to_string(), "skipped text \"]\"", "{source:?}");
+            assert_eq!(game.tags(), [tag("White", "A")], "{source:?}");
+        }
+    }
+}
+
+#[test]
+fn a_lone_bracket_has_its_own_range_before_the_next_game() {
+    let source = b"1. e4 *\n\n[ \t\r\n\r\n[White \"New\"]\n\n*";
+    let entries = read(source).unwrap();
+    assert!(
+        matches!(
+            entries.as_slice(),
+            [
+                Entry::Game { number: 1, .. },
+                Entry::StrayText { after_game: 1, range, escaped: false },
+                Entry::Game { number: 2, range: Some(game), problem: None, left_out, .. }
+            ] if *range == (9..10) && *game == (16..source.len() as u64) && left_out.is_empty()
+        ),
+        "{entries:?}"
+    );
+    let (split, result) = read_source(OneByteAtATime(source));
+    result.unwrap();
+    assert_eq!(split, entries);
 }
 
 #[test]
@@ -1811,6 +2072,47 @@ fn writes_ordered_tags_and_uses_the_position_and_movetext_result() {
 }
 
 #[test]
+fn a_line_break_in_a_stored_tag_becomes_one_space() {
+    let game = |value: &str| {
+        let tags = vec![
+            tag("Event", "Round 1"),
+            tag("White", value),
+            tag("Black", "B"),
+        ];
+        let mut builder = GameBuilder::new(tags, ChessPosition::default());
+        builder.play("e4".parse().unwrap()).unwrap();
+        builder.annotate(AnnotationSymbol(1)).unwrap();
+        builder.begin_variation().unwrap();
+        builder.play("d4".parse().unwrap()).unwrap();
+        builder.comment("one\ntwo".to_owned());
+        builder.finish(Outcome::Unknown)
+    };
+    for (stored, expected) in [
+        ("A\\\n", "A\\ "),
+        ("A\\\r\n\"B\nC", "A\\ \"B C"),
+        ("\nA\n\nB\rC", " A  B\rC"),
+    ] {
+        let mut text = Vec::new();
+        pgn::write_game(&game(stored), &mut text).unwrap();
+        let read = pgn::read_single_game(&text).unwrap();
+        assert!(read.left_out.is_empty());
+        assert_eq!(read.game, game(expected));
+        let mut partial = Vec::new();
+        pgn::write_game_partly(&game(stored), &mut partial).unwrap();
+        assert_eq!(partial, text);
+    }
+}
+
+#[test]
+fn replacing_a_line_break_must_not_give_the_game_another_start() {
+    // Invalid as stored, but a valid nonstandard position with a space.
+    let fen = tag("FEN", "4k3/8/8/8/8/8/8/4K3\nb - - 0 37");
+    let game = GameBuilder::new(vec![fen], ChessPosition::default()).finish(Outcome::Unknown);
+    assert!(pgn::write_game(&game, io::sink()).is_err());
+    assert!(pgn::write_game_partly(&game, io::sink()).is_err());
+}
+
+#[test]
 fn reads_and_writes_every_backslash_of_a_tag_value() {
     let source = r#"[Site "\\\\server\\games"]
 [Event "a quote behind a backslash: \\\""]
@@ -2035,7 +2337,9 @@ fn keeps_a_damaged_empty_game_and_the_moves_that_a_bad_fen_would_hide() {
     pgn::write_game(&game, &mut output).unwrap();
     let start = WrittenPosition::start();
     assert_eq!(output, format!("[FEN \"{start}\"]\n\n1. e4 *\n").as_bytes());
-    assert_eq!(pgn::read_single_game(&output), Some(game));
+    let read = pgn::read_single_game(&output).unwrap();
+    assert!(read.left_out.is_empty());
+    assert_eq!(read.game, game);
 }
 
 #[test]
