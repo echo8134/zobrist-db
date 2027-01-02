@@ -4,9 +4,11 @@
 //! Both add moves by playing them on the position before them. Every variation starts from the
 //! position before the move it replaces, and no line is empty. [`Game::steps`] replays the moves.
 
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::{fmt, iter, mem, slice};
 
+use crate::comment::unix_line_ends;
 use crate::pgn::correct_fen;
 use crate::rules::{ChessMove, ChessPosition, Coordinates, MoveMismatch, WrittenMove};
 
@@ -600,8 +602,12 @@ impl GameBuilder {
 
     /// Adds a comment. It belongs after the last move of the innermost open line, unless that
     /// line has no move yet or a variation closed since that move. Then it waits for the next
-    /// move of the line.
-    pub fn comment(&mut self, text: String) {
+    /// move of the line. Its lines end with `\n` in the game, also if they end with `\r\n` in the
+    /// text.
+    pub fn comment(&mut self, mut text: String) {
+        if let Cow::Owned(unix) = unix_line_ends(&text) {
+            text = unix;
+        }
         self.size += mem::size_of::<String>() + text.len();
         self.attach_comment(text);
     }
@@ -618,8 +624,9 @@ impl GameBuilder {
     /// Reads a comment encoded by [`crate::comment::movetext`].
     pub fn movetext_comment(&mut self, text: String) {
         if let Some(before) = text.strip_prefix(crate::comment::BEFORE) {
+            let before = unix_line_ends(before).into_owned();
             self.size += mem::size_of::<String>() + before.len();
-            self.innermost().waiting_comments.push(before.to_owned());
+            self.innermost().waiting_comments.push(before);
         } else if let Some(literal) = text.strip_prefix(crate::comment::LITERAL) {
             self.comment(literal.to_owned());
         } else {
