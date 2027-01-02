@@ -163,8 +163,6 @@ impl StateFolder {
                 {
                     return Err(failed(error));
                 }
-                // Each change syncs what is in this folder, but not the names that lead to it.
-                sync(&parent).and_then(|()| sync(root)).map_err(failed)?;
             }
             let owner_path = path.join("owner");
             let unreadable_owner = |reason| HistoryFailure {
@@ -230,6 +228,25 @@ impl StateFolder {
         self.path.join(format!("{number}.state"))
     }
 
+    /// Waits until the names that lead to this folder are on the disk, before it gets its first
+    /// state. What a failed sync has lost no later one saves, so the name is written again then, and
+    /// the next save syncs it.
+    #[cfg(unix)]
+    fn sync_names(&self) -> io::Result<()> {
+        let parent = self.path.parent().ok_or(ErrorKind::InvalidInput)?;
+        for name in [&self.path, parent] {
+            let synced = crate::Folder::of(name).and_then(|folder| folder.sync());
+            // If this stops between the two names, no history is lost: this folder is still empty,
+            // and the one above it stays where it is if another file has a history there.
+            if synced.is_err() && (name == self.path || fs::read_dir(parent)?.count() == 1) {
+                let other = name.with_extension("renamed");
+                fs::rename(name, &other).and_then(|()| fs::rename(&other, name))?;
+            }
+            synced?;
+        }
+        Ok(())
+    }
+
     fn capture(
         &self,
         old: &mut File,
@@ -240,6 +257,11 @@ impl StateFolder {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let previous = self.numbers()?;
+        // A folder that holds a state has been through this.
+        #[cfg(unix)]
+        if previous.is_empty() {
+            self.sync_names()?;
+        }
         let number = previous
             .first()
             .copied()
