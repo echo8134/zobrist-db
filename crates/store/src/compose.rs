@@ -270,7 +270,7 @@ impl Addition {
             let mut named = [0; 16];
             earlier.source.read(&mut named, NEWEST)?;
             if source.1.len() != end || named != earlier.place.bytes() {
-                earlier.verify().map_err(OpenError::into_io)?;
+                earlier.verify_saves().map_err(OpenError::into_io)?;
             }
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
@@ -974,6 +974,7 @@ fn publish_replacement(
     #[cfg(windows)]
     {
         // A replacement may have the same size and timestamps, but its header names another state.
+        #[expect(clippy::cast_possible_truncation, reason = "The header has 28 bytes.")]
         const HEADER: usize = crate::storage::HEADER as usize;
         let header = |mut file: &File| {
             file.rewind()?;
@@ -1102,6 +1103,10 @@ fn take_place_by(
 /// moment, its name can go on opening the earlier one, and it can seem to be missing. A rename does
 /// neither.
 #[cfg(not(target_os = "linux"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Where a save can take the place of the file, it can fail at it."
+)]
 pub(super) fn take_place(
     _staging: &StagingDirectory,
     _prepared: &Path,
