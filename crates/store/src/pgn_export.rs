@@ -7,7 +7,9 @@ use std::path::{Path, absolute};
 use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
-use crate::{Database, Folder, PendingWrite, PgnGameRow, publish_new};
+use crate::compose::replace_alone;
+use crate::pgn_file::has_locks;
+use crate::{Database, Folder, Locked, PendingWrite, PgnGameRow, publish_new};
 
 /// Totals of a PGN that was written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,7 +104,17 @@ pub fn export_pgn(
         export.push(&game.map_err(io::Error::other)?)?;
     }
     let report = export.finish()?;
-    output.into_inner()?.sync_all()?;
+    let file = Locked(output.into_inner()?);
+    file.sync_all()?;
+    // A game that is being saved into a new file of this name must not overwrite the export.
+    let _alone = match replace_alone(&target, has_locks(&file)?) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let problem = "Another program is saving a file with this name. Try again.";
+            return Err(io::Error::other(problem));
+        }
+        alone => alone?,
+    };
+    drop(file);
     task.begin_publication()?;
     publish_new(&directory.file(&target)?, &target)?;
     let synced = Folder::of(&target).and_then(|folder| folder.sync());

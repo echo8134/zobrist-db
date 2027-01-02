@@ -4,8 +4,8 @@ Noticed by: export_small
 diff --git a/crates/store/src/pgn_export.rs b/crates/store/src/pgn_export.rs
 --- a/crates/store/src/pgn_export.rs
 +++ b/crates/store/src/pgn_export.rs
-@@ -105,7 +105,7 @@ pub fn export_pgn(
-     output.into_inner()?.sync_all()?;
+@@ -117,7 +117,7 @@ pub fn export_pgn(
+     drop(file);
      task.begin_publication()?;
      publish_new(&directory.file(&target)?, &target)?;
 -    let synced = Folder::of(&target).and_then(|folder| folder.sync());

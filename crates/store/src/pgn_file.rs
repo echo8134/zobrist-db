@@ -964,8 +964,9 @@ impl Staged {
             match publish_new(&self.path, &self.destination) {
                 Ok(()) => Some(true),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some(false),
-                // Some drives have neither hard links nor a rename that keeps an existing file.
-                Err(_) if !self.destination.try_exists()? => None,
+                // Some drives have neither hard links nor a rename that keeps an existing file. Any
+                // other error does not say so, and a rename could then overwrite a new file.
+                Err(error) if is_unsupported(&error) && !self.destination.try_exists()? => None,
                 Err(error) => return Err(error),
             }
         };
@@ -1005,7 +1006,7 @@ pub(crate) fn is_alone(
 
 /// Whether the drive of this new file, which nobody else knows, has locks. Most errors do not say
 /// that it has none. `ENOLCK` also comes from a server that is out of locks or has just started.
-fn has_locks(file: &File) -> io::Result<bool> {
+pub(crate) fn has_locks(file: &File) -> io::Result<bool> {
     // Windows can open a file for one program alone, which needs no lock.
     if cfg!(windows) {
         return Ok(true);
@@ -1015,6 +1016,13 @@ fn has_locks(file: &File) -> io::Result<bool> {
         Err(error) => Err(unlockable(&error)),
         Ok(()) => Ok(true),
     }
+}
+
+/// Whether the error of a link, or of a rename that keeps an existing file, can mean that the drive
+/// has none. FAT says that it is not permitted, and so does Android.
+fn is_unsupported(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
+    matches!(error.kind(), InvalidInput | PermissionDenied | Unsupported)
 }
 
 fn unlockable(error: &io::Error) -> io::Error {
