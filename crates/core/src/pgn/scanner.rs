@@ -33,15 +33,14 @@ pub(super) fn read_entries(
         while let Some(tag) = scanner.tag()? {
             match tag {
                 TagToken::Tag(tag) => collector.add_tag(tag),
-                // A lone opening bracket before any tags belongs to the gap. Replacing
-                // the following game must leave the bracket in the file.
-                TagToken::Skipped(skipped)
-                    if matches!(input, Input::File) && skipped.lone_bracket_at(start) =>
+                // A fragment in front of the game must stay when the game is replaced.
+                TagToken::Fragment(text)
+                    if !matches!(input, Input::Complete) && text.range.start == start =>
                 {
-                    collector.stray_text(skipped.range, false);
+                    collector.leading_fragment(input, text);
                     continue 'entries;
                 }
-                TagToken::Skipped(skipped) => collector.skip_text(&skipped),
+                TagToken::Fragment(text) | TagToken::Skipped(text) => collector.skip_text(&text),
                 TagToken::Unreadable if matches!(input, Input::File) => {
                     collector.end_game(Reason::UnreadableTagLine);
                 }
@@ -130,16 +129,11 @@ pub(super) struct Skipped<'a> {
     pub(super) range: Range<u64>,
 }
 
-impl Skipped<'_> {
-    fn lone_bracket_at(&self, start: u64) -> bool {
-        // The range excludes trailing spaces. The quoted text can be shorter than the line.
-        self.range == (start..start + 1) && self.text.starts_with(b"[")
-    }
-}
-
 enum TagToken<'a> {
     Tag(Tag),
     Unreadable,
+    /// A lone opening bracket, or a tag cut off before its value and followed by a blank line.
+    Fragment(Skipped<'a>),
     Skipped(Skipped<'a>),
 }
 
@@ -409,8 +403,15 @@ impl<R: Read> Scanner<R> {
                         if let Some(length) = line_end {
                             self.take(length);
                         }
-                        self.tag_bracket()?;
+                        let closed = self.tag_bracket()?;
                         self.line = if byte == b']' { Line::Tag } else { Line::Start };
+                        if byte == b'\n'
+                            && !closed
+                            && (self.last_non_space == self.skipped_from + 1
+                                || self.peek(1)?.starts_with(b"\n"))
+                        {
+                            return Ok(Some(TagToken::Fragment(self.skipped())));
+                        }
                         return Ok(Some(TagToken::Skipped(self.skipped())));
                     }
                     (None, b'"') => quote = Some(index),

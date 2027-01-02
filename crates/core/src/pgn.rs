@@ -173,10 +173,9 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
         }
     }
     // A game whose FEN tag was refused is stored without moves and with the standard position.
-    // Earlier versions also refused the tags that `start_position` corrects now.
     let refused_fen = has_only_tags(game)
         && actual.written() == WrittenPosition::start()
-        && written_position(&tags, &[]).is_none();
+        && start_position(&tags).is_none();
     if !refused_fen {
         check_start(&tags, actual)?;
     }
@@ -219,6 +218,15 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
 /// Whether the game has neither a move nor a comment.
 pub(super) fn has_only_tags(game: &Game) -> bool {
     matches!(game.main_line(), MainLine::Empty { comments } if comments.is_empty())
+}
+
+/// Where a game with only tags and the standard position starts if [`start_position`] corrects its
+/// `FEN` tag. Earlier versions refused such a tag and stored the game like that.
+pub(super) fn corrected_start(game: &Game) -> Option<ChessPosition> {
+    let was_refused = has_only_tags(game)
+        && game.start_position().written() == WrittenPosition::start()
+        && written_position(game.tags(), &[]).is_none();
+    was_refused.then(|| start_position(game.tags()))?
 }
 
 /// Lets the `FEN` tag name the start of a game that has more than tags, and returns what it said
@@ -689,6 +697,16 @@ impl<F: FnMut(Entry)> Collector<F> {
     fn skip_half_point(&mut self, text: &str) {
         if self.unfrozen_builder().is_some() {
             self.left_out.push(Reason::SkippedText(text.to_owned()));
+        }
+    }
+
+    // An export is one record, so report the skipped bytes with the game. Its range
+    // must still start at the same byte as when the record is appended to a file.
+    fn leading_fragment(&mut self, input: Input, text: Skipped<'_>) {
+        if matches!(input, Input::File) {
+            self.stray_text(text.range, false);
+        } else {
+            self.skip_text(&text);
         }
     }
 

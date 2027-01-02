@@ -522,6 +522,35 @@ fn a_stored_game_with_a_refused_start_position_can_be_exported_edited_and_saved(
     Ok(())
 }
 
+/// An earlier version wrote this file, see `position_index.rs`. It had refused the castling rights
+/// in the tag of one of these games and the en passant square in that of the other, and stored
+/// both with the usual start.
+#[test]
+fn a_move_in_a_stored_game_with_only_tags_is_played_from_the_position_in_its_tag()
+-> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("refused-starts")?;
+    let path = directory.0.join("games");
+    fs::write(&path, include_bytes!("fixtures/refused-starts.zobrist"))?;
+    for (place, [from, to], san) in [(6, ["e2", "f3"], "3. Kf3"), (7, ["e7", "e5"], "1... e5")] {
+        let stored = read(&path)?.swap_remove(place);
+        let mut text = Vec::new();
+        pgn::write_game(&stored, &mut text)?;
+        assert_eq!(pgn::read_single_game(&text[..]).as_ref(), Some(&stored));
+
+        let mut editor = GameEditor::new(stored.clone());
+        editor.play(from.parse()?, to.parse()?, None).unwrap();
+        replace_database_game(&path, id(&path)?, one_based(place), editor.game(), &stored)?;
+        let saved = read(&path)?.swap_remove(place);
+        assert_eq!(saved, *editor.game());
+        let (tags, result) = (String::from_utf8(text)?, stored.result());
+        let tags = tags.strip_suffix(&format!("{result}\n")).unwrap();
+        let mut text = Vec::new();
+        pgn::write_game(&saved, &mut text)?;
+        assert_eq!(String::from_utf8(text)?, format!("{tags}{san} {result}\n"));
+    }
+    Ok(())
+}
+
 #[test]
 fn an_export_reports_a_line_break_and_keeps_the_whole_tag() -> io::Result<()> {
     let directory = Directory::new("export-line-break")?;
