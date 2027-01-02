@@ -88,7 +88,11 @@ fn a_damaged_record_is_reported_and_keeps_nobody_from_the_games() -> Result<()> 
     let path = directory.0.join("games");
     let mut all = Vec::new();
     for moves in ["1. e4 *", "1. d4 {Good} *", "1. c4 (1. b3) *", "1. f4 *"] {
-        all.push(pgn::read_single_game(moves.as_bytes()).ok_or("no game")?);
+        all.push(
+            pgn::read_single_game(moves.as_bytes())
+                .ok_or("no game")?
+                .game,
+        );
     }
     // The last one is saved later.
     let (games, extra) = (&all[..3], &all[3]);
