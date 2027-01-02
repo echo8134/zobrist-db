@@ -317,6 +317,60 @@ fn adds_one_game_as_the_last_game_and_gives_its_number() -> io::Result<()> {
 }
 
 #[test]
+fn saves_again_after_a_cut_off_tag_name() -> io::Result<()> {
+    let path = target("cut-off-tag-name");
+    let new = game(NEW_GAME)?;
+    let edited = game(OLD_GAME)?;
+    let tag = b"[Event ";
+    let mut saved = 0;
+    for length in 1..=tag.len() {
+        for end in [b"".as_slice(), b"\n", b"\r\n"] {
+            let old = [OLD_GAME, b" {keep}\n\n", &tag[..length], end].concat();
+            fs::write(&path, &old)?;
+            let (row, _) = add_pgn_game(&path, &new, None)?;
+            assert_eq!(row, number(2)?);
+            let held = read_pgn_game(&path, row)?;
+            assert_eq!(held.as_ref(), Some(&new));
+            replace_pgn_game(&path, row, &edited, held.as_ref(), None)?;
+            let separator: &[u8] = if end.is_empty() { b"\n\n" } else { b"\n" };
+            assert_eq!(
+                fs::read(&path)?,
+                [old.as_slice(), separator, OLD_GAME, b"\n"].concat()
+            );
+            saved += 1;
+        }
+    }
+    assert_eq!(saved, 21);
+    fs::remove_file(path)
+}
+
+#[test]
+fn refuses_to_append_when_a_cut_off_tag_hides_the_boundary() -> io::Result<()> {
+    let path = target("cut-off-tag-value");
+    // Repeating the tag name can give the new game its own number but no range.
+    let new = game(b"[Event \"Next\"]\n\n*")?;
+    let tag = b"[Event \"Cup\"]";
+    let mut refused = 0;
+    let prefixes = (b"[Event \"".len()..=tag.len()).map(|length| &tag[..length]);
+    // A closing bracket without quotes gives the game a range that starts too early.
+    for tail in prefixes.chain([b"[Event Cup]".as_slice()]) {
+        for end in [b"".as_slice(), b"\n", b"\r\n"] {
+            let old = [OLD_GAME, b"\n\n", tail, end].concat();
+            fs::write(&path, &old)?;
+            let error = add_pgn_game(&path, &new, None).unwrap_err();
+            assert!(error.to_string().contains("end of the file"));
+            assert_eq!(fs::read(&path)?, old);
+            let error = add_pgn_games(&path, None, |add| add(&new)).unwrap_err();
+            assert!(error.to_string().contains("end of the file"));
+            assert_eq!(fs::read(&path)?, old);
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 21);
+    fs::remove_file(path)
+}
+
+#[test]
 fn a_game_added_after_a_lone_bracket_can_be_saved_again() -> io::Result<()> {
     let path = target("lone-bracket");
     let new = game(b"[White \"New\"]\n\n*")?;
@@ -405,7 +459,7 @@ fn refuses_to_add_a_game_that_the_end_of_the_file_would_take_in() -> io::Result<
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(
                 error.to_string(),
-                "the file would not read back with the new game as its last game"
+                "The new game cannot be kept separate. Check the end of the file for unfinished tags or comments."
             );
             assert_eq!(fs::read(&path)?, old);
         }

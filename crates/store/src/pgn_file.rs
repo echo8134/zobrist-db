@@ -245,19 +245,16 @@ pub fn add_pgn_games<E: From<io::Error>>(
         let mut games = 0;
         let mut first_reads_back = false;
         pgn::read_games(&staged.file, |entry| {
-            if let Entry::Game { game, .. } = entry {
+            if let Entry::Game { game, range, .. } = entry {
                 if games == old_games {
-                    first_reads_back = *game == first;
+                    first_reads_back =
+                        range.is_some_and(|range| range.start == prefix_length) && *game == first;
                 }
                 games += 1;
             }
         })?;
         if !first_reads_back || games != old_games + added {
-            return Err(refusal(
-                "the added games would not read back as separate games after the existing games"
-                    .to_owned(),
-            )
-            .into());
+            return Err(unfinished_end().into());
         }
     }
     let warning = target.publish(staged)?;
@@ -277,29 +274,37 @@ pub fn add_pgn_game(
     history: Option<PgnHistory<'_>>,
 ) -> io::Result<(NonZeroU64, Option<String>)> {
     let target = SaveTarget::new(destination(target)?, history)?;
-    let (staged, _) = stage_with_added(&target.path, |add| add(game))?;
+    let (staged, prefix_length) = stage_with_added(&target.path, |add| add(game))?;
     (&staged.file).rewind()?;
     let mut games = 0;
     let mut last_is_the_game = false;
     pgn::read_games(&staged.file, |entry| {
         if let Entry::Game {
             game: read,
+            range,
             problem,
             left_out,
             ..
         } = entry
         {
             games += 1;
-            last_is_the_game = *read == *game && is_whole(problem.as_ref(), &left_out);
+            last_is_the_game = range.is_some_and(|range| range.start == prefix_length)
+                && *read == *game
+                && is_whole(problem.as_ref(), &left_out);
         }
     })?;
     let number = NonZeroU64::new(games)
         .filter(|_| last_is_the_game)
-        .ok_or_else(|| {
-            refusal("the file would not read back with the new game as its last game".to_owned())
-        })?;
+        .ok_or_else(unfinished_end)?;
     let warning = target.publish(staged)?;
     Ok((number, warning))
+}
+
+fn unfinished_end() -> io::Error {
+    refusal(
+        "The new game cannot be kept separate. Check the end of the file for unfinished tags or comments."
+            .to_owned(),
+    )
 }
 
 /// Whether the reader kept all that [`pgn::write_game`] wrote of a game. It reports a start
