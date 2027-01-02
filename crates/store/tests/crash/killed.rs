@@ -138,6 +138,31 @@ fn goes_on(name: &str, counts: &Counts, kills: u64) -> bool {
     killed < kills || killed < 10 * kills && crate::enough(name, counts).is_err()
 }
 
+/// The longest time in microseconds before a program is killed. It is long enough for several saves,
+/// and most kills still hit one. On a slow disk, or while the computer is busy, saves take longer
+/// than usual.
+fn time_to_save(name: &str, kind: &str, task: &str, usual: usize) -> Result<usize> {
+    const SAVES: usize = 4;
+    let folder = Directory::new(name)?;
+    let (root, reports) = (folder.root(), folder.beside("report"));
+    fs::create_dir(root.join("tmp"))?;
+    first(kind)?.1.run(&root, &Files::new())?;
+    let mut running = Running::start(task, &root, &reports)?;
+    let start = Instant::now();
+    loop {
+        let text = fs::read_to_string(&reports)?;
+        if text.lines().filter(|line| line.starts_with("done")).count() >= SAVES {
+            break;
+        }
+        if let Some(status) = running.0.try_wait()? {
+            let problem = format!("{name}: the program ended by itself with {status}, {text}");
+            return Err(fault(problem));
+        }
+        thread::sleep(Duration::from_micros(200));
+    }
+    Ok(usize::try_from(start.elapsed().as_micros())?.max(usual))
+}
+
 /// Kills a program while it saves, and compares all games each time.
 pub fn kill(name: &str) -> Result<Counts> {
     let (_, kind) = name.split_once('/').ok_or("no kind")?;
@@ -146,12 +171,12 @@ pub fn kill(name: &str) -> Result<Counts> {
         (true, _) => 10_000,
         (false, _) => 40,
     };
-    // Long enough for several saves, and most kills still hit one.
-    let longest = if kind == "large" { 500_000 } else { 20_000 };
+    let usual = if kind == "large" { 500_000 } else { 20_000 };
     let mut random = Random::new(7);
     let mut counts = Counts::new();
     let mut round = 0;
     while goes_on(name, &counts, kills) {
+        let longest = time_to_save(name, kind, &format!("{kind} 0 0"), usual)?;
         let folder = Directory::new(name)?;
         let (root, reports) = (folder.root(), folder.beside("report"));
         fs::create_dir(root.join("tmp"))?;
@@ -266,6 +291,8 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
     let kills: u64 = if is_full() { 10_000 } else { 30 };
     let mut random = Random::new(11);
     let mut counts = Counts::new();
+    // Only once, because each folder here sees no more than three kills.
+    let longest = time_to_save(name, kind, &format!("both-{kind} 1 0"), 25_000)?;
     while goes_on(name, &counts, kills) {
         let folder = Directory::new(name)?;
         let root = folder.root();
@@ -286,7 +313,7 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
             running.insert(writer, Running::start(&task, &root, &reports)?);
         }
         for (_, program) in running {
-            let end = Instant::now() + Duration::from_micros(random.below(25_000) as u64);
+            let end = Instant::now() + Duration::from_micros(random.below(longest) as u64);
             while Instant::now() < end {
                 // Meanwhile the player opens the database.
                 if file == DATABASE {
