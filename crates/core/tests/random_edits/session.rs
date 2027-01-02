@@ -11,10 +11,11 @@ use zobrist_core::pgn::write_game;
 use zobrist_core::rules::{CastlingRules, ChessPosition, Coordinates};
 use zobrist_core::shapes::{Color, Shapes};
 
+use crate::comments::LIMIT;
 use crate::edits::Edit;
 use crate::model::{Content, Model, Node, Spot, after};
 use crate::random::Random;
-use crate::{Step, reader};
+use crate::{Kind, Step, reader};
 
 /// What has to be in the games that are written as PGN and read again.
 pub const WRITTEN: [&str; 13] = [
@@ -33,6 +34,19 @@ pub const WRITTEN: [&str; 13] = [
     "castling by the rules of Chess960",
 ];
 
+/// The comments that have to be in the long games as PGN, and how long they are there.
+pub const FULL: [(&str, usize); 3] = [
+    ("a full comment", LIMIT),
+    (
+        "a full comment before a move",
+        "[%zobrist before] ".len() + LIMIT,
+    ),
+    (
+        "a full comment that begins like a mark",
+        "[%zobrist literal] ".len() + LIMIT,
+    ),
+];
+
 /// How often something happened to an edit.
 pub type Tally = BTreeMap<(String, String), usize>;
 
@@ -45,6 +59,8 @@ pub struct Session {
     /// The edits with what they chose.
     pub story: Vec<String>,
     pub tally: Tally,
+    /// Whether the edits write comments that are as long as possible.
+    pub is_long: bool,
 }
 
 /// Says what differs, if anything does.
@@ -52,7 +68,23 @@ pub fn same<T: Debug + PartialEq>(what: &str, editor: &T, model: &T) -> Result<(
     if editor == model {
         return Ok(());
     }
-    Err(format!("{what}\n  editor: {editor:?}\n  model:  {model:?}"))
+    let [editor, model] = [format!("{editor:?}"), format!("{model:?}")];
+    let pairs = editor.bytes().zip(model.bytes());
+    let equal = pairs.take_while(|(left, right)| left == right).count();
+    let [editor, model] = [editor, model].map(|text| {
+        let from = if text.len() > LIMIT { equal } else { 0 };
+        shortened(&text[text.floor_char_boundary(from.saturating_sub(200))..])
+    });
+    Err(format!("{what}\n  editor: {editor}\n  model:  {model}"))
+}
+
+/// The text as a report shows it, which leaves out most of a very long one.
+pub fn shortened(text: &str) -> String {
+    if text.len() < LIMIT / 2 {
+        return text.to_owned();
+    }
+    let start = &text[..text.floor_char_boundary(400)];
+    format!("{start}… ({} bytes)", text.len())
 }
 
 pub fn shape_names(shapes: &Shapes) -> Vec<String> {
@@ -83,13 +115,14 @@ fn walked<'game>(
 }
 
 impl Session {
-    pub fn new(game: Game, others: Vec<Game>) -> Self {
+    pub fn new(game: Game, others: Vec<Game>, kind: Kind) -> Self {
         Self {
             model: Model::new(Content::of(&game), 0),
             editor: GameEditor::new(game),
             others,
             story: Vec::new(),
             tally: Tally::new(),
+            is_long: kind == Kind::Long,
         }
     }
 
@@ -211,7 +244,13 @@ impl Session {
         let again = crate::read(&pgn).map(|game| Content::of(&game));
         same("PGN in the library", &again.as_ref(), &Some(expected))?;
 
-        let mut seen = Vec::new();
+        let comments = pgn.split('{').filter_map(|text| text.split_once('}'));
+        let lengths: Vec<usize> = comments.map(|(comment, _)| comment.len()).collect();
+        let mut seen: Vec<&str> = FULL
+            .into_iter()
+            .filter(|(_, length)| lengths.contains(length))
+            .map(|(what, _)| what)
+            .collect();
         let chess960 = expected.start.castling_rules() == CastlingRules::Chess960;
         let castles = |played: Move| matches!(played, Move::Legal(one) if one.castling().is_some());
         let all: Vec<_> = expected.spots();

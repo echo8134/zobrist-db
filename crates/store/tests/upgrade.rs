@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 use std::{env, process, thread};
 
 use zobrist_core::game::{AnnotationSymbol, Game, GameBuilder, Line, MainLine, Move, Outcome, Tag};
@@ -493,12 +494,19 @@ fn an_old_collection_is_neither_copied_nor_extended_before_its_upgrade() -> Resu
 fn a_collection_stays_readable_while_its_upgrade_replaces_it() -> Result<()> {
     let directory = Directory::new("readable")?;
     let path = directory.0.join("games.zobrist");
+    let together = Barrier::new(2);
+    let mut looks = 0;
     for _ in 0..20 {
         fs::write(&path, FIXTURE)?;
         let mut opened_before = File::open(&path)?;
         thread::scope(|scope| -> io::Result<()> {
-            let upgrading = scope.spawn(|| upgrade(&path));
+            let upgrading = scope.spawn(|| {
+                together.wait();
+                upgrade(&path)
+            });
+            together.wait();
             while !upgrading.is_finished() {
+                looks += 1;
                 let mut start = [0; 8];
                 opened_before.rewind()?;
                 opened_before.read_exact(&mut start)?;
@@ -510,6 +518,7 @@ fn a_collection_stays_readable_while_its_upgrade_replaces_it() -> Result<()> {
         })?;
         assert_eq!(Database::open(&path)?.game_count(), 2);
     }
+    assert!(looks > 0, "nobody looked during an upgrade");
     assert_eq!(directory.files()?, 1);
     Ok(())
 }

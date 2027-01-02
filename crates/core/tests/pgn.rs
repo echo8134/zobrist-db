@@ -437,7 +437,7 @@ fn reads_a_tag_value_of_40000_bytes() {
 
 #[test]
 fn keeps_a_comment_of_exactly_the_length_limit_whole() {
-    let long = "a".repeat(1 << 20);
+    let long = "a".repeat(1 << 21);
     let entries = read(format!("1. e4 {{{long}}} *\n").as_bytes()).unwrap();
     let (game, problem) = split(&entries[0]).unwrap();
 
@@ -447,7 +447,7 @@ fn keeps_a_comment_of_exactly_the_length_limit_whole() {
 
 #[test]
 fn reports_a_comment_one_byte_longer_than_the_limit_and_keeps_the_moves_before_it() {
-    let long = "a".repeat((1 << 20) + 1);
+    let long = "a".repeat((1 << 21) + 1);
     let bytes =
         format!("[White \"A\"]\n\n1. e4 e5 {{{long}}} 2. Nf3 1-0\n\n[White \"B\"]\n\n1. d4 *\n");
     let entries = read(bytes.as_bytes()).unwrap();
@@ -1987,7 +1987,7 @@ fn comments_behind_a_marker_and_more_spaces_can_be_written_again() {
 
 #[test]
 fn writes_a_game_without_the_text_that_pgn_cannot_hold() {
-    let too_long = "a".repeat(1 << 20);
+    let too_long = "a".repeat(1 << 21);
     for (tags, comment, written, reason) in [
         (
             vec![tag("White", "A"), tag("Black", &too_long)],
@@ -2005,7 +2005,7 @@ fn writes_a_game_without_the_text_that_pgn_cannot_hold() {
             vec![tag("White", "A")],
             &format!("{too_long}a"),
             "[White \"A\"]\n\n1. e4 1... e5 *\n",
-            Some("PGN comment exceeds 1 MiB in UTF-8"),
+            Some("PGN comment exceeds 2 MiB in UTF-8"),
         ),
         (
             vec![tag("White", "A")],

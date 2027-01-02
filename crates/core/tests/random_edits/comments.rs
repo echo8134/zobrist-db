@@ -5,6 +5,9 @@ use std::{mem, slice};
 
 use crate::model::EVALUATIONS;
 
+/// The most bytes that the text of a comment has in UTF-8. A mark in front of it does not count.
+pub const LIMIT: usize = 2_097_152;
+
 const TIMES: [&str; 5] = ["1:02:03", "0:05:07", "1:30:00", "0:00:59.5", "10:00:00"];
 const READ_EVALUATIONS: [&str; 4] = ["+0.35", "0.50,20", "#-3,12", "1"];
 
@@ -84,10 +87,12 @@ fn pieces(comment: &str) -> Vec<(String, Option<Kind>)> {
             pieces.push((whole, Some(kind)));
             pieces.push((String::new(), None));
         } else {
-            rest = &rest[letter.len_utf8()..];
+            let behind = &rest[letter.len_utf8()..];
+            let end = behind.find("[%").unwrap_or(behind.len()) + letter.len_utf8();
             if let Some((text, _)) = pieces.last_mut() {
-                text.push(letter);
+                text.push_str(&rest[..end]);
             }
+            rest = &rest[end..];
         }
     }
     pieces
@@ -170,19 +175,29 @@ pub fn remove(comments: &mut Vec<String>, kind: &Kind) {
     }
 }
 
-/// Puts the value in the place of the first one of its kind, or in a new comment.
+/// Puts the value in the place of the first one of its kind, or in a new comment. If a comment gets
+/// too long by it, the text before and behind the value become comments of their own.
 pub fn replace_first(comments: &mut Vec<String>, kind: &Kind, value: &str) {
     let new = format!("[%{} {value}]", kind.name());
-    for comment in &mut *comments {
+    for (slot, comment) in comments.iter_mut().enumerate() {
         let mut pieces = pieces(comment);
         let first = pieces
-            .iter_mut()
-            .find(|(_, other)| other.as_ref() == Some(kind));
-        if let Some((text, _)) = first {
-            let old = text.trim_end_matches(']').split_once(' ');
+            .iter()
+            .position(|(_, other)| other.as_ref() == Some(kind));
+        if let Some(first) = first {
+            let old = pieces[first].0.trim_end_matches(']').split_once(' ');
             if old.is_none_or(|(_, old)| old.trim() != value) {
-                *text = new;
-                *comment = pieces.into_iter().map(|(text, _)| text).collect();
+                pieces[first].0 = new;
+                let text = |pieces: &[(String, _)]| -> String {
+                    pieces.iter().map(|(text, _)| text.as_str()).collect()
+                };
+                *comment = text(&pieces);
+                if comment.len() > LIMIT {
+                    let (before, rest) = pieces.split_at(first);
+                    let parts = [text(before), text(&rest[..1]), text(&rest[1..])];
+                    let parts = parts.map(|part| part.trim().to_owned()).into_iter();
+                    comments.splice(slot..=slot, parts.filter(|part| !part.is_empty()));
+                }
             }
             return;
         }

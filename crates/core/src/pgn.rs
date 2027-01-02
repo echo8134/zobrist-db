@@ -19,6 +19,7 @@ use crate::game::{
     Outcome, Steps, Tag, VariationError,
 };
 
+use crate::comment::{LITERAL, movetext, without_marker};
 use crate::rules::{
     ChessPosition, Color, Fault, Piece, PieceMove, Square, WrittenMove, WrittenPosition,
 };
@@ -32,7 +33,10 @@ const MARKED_TAG_LINE: &str = "\u{feff}[";
 /// Earlier versions accepted 64 KiB in a file, so every tag that they stored can be written.
 const SUPPORTED_TAG_LINE_LENGTH: usize = 1 << 17;
 
-const MAX_COMMENT_LENGTH: usize = 1 << 20;
+/// Applies to the text of a comment in UTF-8, without the marker that [`movetext`] can put before
+/// it, because an edit elsewhere can make one necessary. Earlier versions accepted 1 MiB in a file,
+/// which takes up to twice the bytes in UTF-8, so every comment that they stored can be written.
+pub(super) const MAX_COMMENT_LENGTH: usize = 1 << 21;
 
 const MAX_QUOTED_CHARACTERS: usize = 40;
 
@@ -346,10 +350,10 @@ fn write_comments(
             Unwritable::LeftOut(_) => comment.trim(),
             Unwritable::Refused => comment,
         };
-        let comment = crate::comment::movetext(comment, needs_before_marker);
-        let valid = validate_comment(&comment)
+        let valid = validate_comment(comment)
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, reason));
         if unwritable.check(valid)?.is_some() {
+            let comment = movetext(comment, needs_before_marker);
             write!(output, "{before}{{{comment}}}{after}")?;
         }
     }
@@ -361,7 +365,7 @@ pub(super) fn validate_comment(comment: &str) -> Result<(), &'static str> {
         return Err("PGN comment cannot be read back unchanged");
     }
     if comment.len() > MAX_COMMENT_LENGTH {
-        return Err("PGN comment exceeds 1 MiB in UTF-8");
+        return Err("PGN comment exceeds 2 MiB in UTF-8");
     }
     Ok(())
 }
@@ -712,7 +716,9 @@ impl<F: FnMut(Entry)> Collector<F> {
     fn unclosed_comment(&mut self, end: u64) {
         self.holds_more_than_words = true;
         let text = decode_utf8_or_latin1(&self.comment).trim().to_owned();
-        if let Some(builder) = self.unfrozen_builder() {
+        if text.len() > MAX_COMMENT_LENGTH {
+            self.end_line(Reason::CommentTooLong);
+        } else if let Some(builder) = self.unfrozen_builder() {
             builder.comment(text);
         }
         self.report(Reason::UnclosedComment);
@@ -723,7 +729,7 @@ impl<F: FnMut(Entry)> Collector<F> {
         if self.unfrozen_builder().is_none() {
             return;
         }
-        if self.comment.len() + bytes.len() > MAX_COMMENT_LENGTH {
+        if self.comment.len() + bytes.len() > MAX_COMMENT_LENGTH + LITERAL.len() {
             self.comment.clear();
             self.end_line(Reason::CommentTooLong);
             return;
@@ -890,12 +896,14 @@ impl<F: FnMut(Entry)> Collector<F> {
         let comment = decode_utf8_or_latin1(&self.comment);
         let comment = comment.trim();
         // Behind a marker the text has an edge of its own, and a comment never starts with a space.
-        let text = crate::comment::without_marker(comment);
+        let text = without_marker(comment);
         let marker = &comment[..comment.len() - text.len()];
-        let text = [marker, text.trim_start()].concat();
+        let text = text.trim_start();
         self.comment.clear();
-        if let Some(builder) = self.unfrozen_builder() {
-            builder.movetext_comment(text);
+        if text.len() > MAX_COMMENT_LENGTH {
+            self.end_line(Reason::CommentTooLong);
+        } else if let Some(builder) = self.unfrozen_builder() {
+            builder.movetext_comment([marker, text].concat());
         }
         self.limit_size();
     }

@@ -545,7 +545,7 @@ fn an_export_goes_on_behind_a_game_that_pgn_cannot_hold() -> io::Result<()> {
     games.push(game(
         "3\n4",
         ChessPosition::default(),
-        &"x".repeat((1 << 20) + 1),
+        &"x".repeat((1 << 21) + 1),
     ));
     games.push(game("5", ChessPosition::default(), "last"));
     store(&path, &games)?;
@@ -574,7 +574,7 @@ fn an_export_goes_on_behind_a_game_that_pgn_cannot_hold() -> io::Result<()> {
     let mut export = PgnExport::new(io::sink());
     assert_eq!(
         export.push(&games[2])?.as_deref(),
-        Some("game 1 (A - 3 4): PGN comment exceeds 1 MiB in UTF-8, written without it")
+        Some("game 1 (A - 3 4): PGN comment exceeds 2 MiB in UTF-8, written without it")
     );
     Ok(())
 }
@@ -1640,8 +1640,11 @@ fn readers_see_whole_states_while_games_are_added() {
     let path = directory.0.join("games");
     let games: Vec<_> = (0..300).map(|number| small_game(number).unwrap()).collect();
     store(&path, &games[..1]).unwrap();
+    let mut earlier = Database::open(&path).unwrap();
+    let start = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         let adding = scope.spawn(|| {
+            start.wait();
             for (number, game) in games.iter().enumerate().skip(1) {
                 if number % 50 == 0 {
                     // A second name makes this append write a new file.
@@ -1651,8 +1654,10 @@ fn readers_see_whole_states_while_games_are_added() {
                 append_database_game(&path, game).unwrap();
             }
         });
-        let mut earlier = Database::open(&path).unwrap();
+        let mut looks = 0;
+        start.wait();
         while !adding.is_finished() {
+            looks += 1;
             let mut database = Database::open(&path).unwrap();
             assert!(database.continues(&earlier));
             let count = usize::try_from(database.game_count()).unwrap();
@@ -1663,6 +1668,7 @@ fn readers_see_whole_states_while_games_are_added() {
             assert!(read == games[..count], "{count} games");
             earlier = database;
         }
+        assert!(looks > 0, "nobody looked while games were added");
     });
     assert_eq!(read(&path).unwrap(), games);
 }

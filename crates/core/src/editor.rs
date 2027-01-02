@@ -780,8 +780,7 @@ impl GameEditor {
                 0..comments.len()
             };
             let comment = crate::comment::with_recorded_commands(text, &comments[range.clone()]);
-            validate_comment(&crate::comment::movetext(&comment, before))
-                .map_err(|_| AnnotationError::InvalidComment)?;
+            validate_comment(&comment).map_err(|_| AnnotationError::InvalidComment)?;
             comments.splice(range, (!comment.is_empty()).then_some(comment));
             Ok(())
         })
@@ -801,8 +800,7 @@ impl GameEditor {
                 .ok_or(AnnotationError::InvalidComment)?;
         }
         for comment in comments {
-            validate_comment(&crate::comment::movetext(comment, false))
-                .map_err(|_| AnnotationError::InvalidComment)?;
+            validate_comment(comment).map_err(|_| AnnotationError::InvalidComment)?;
         }
         self.replace_state(next);
         Ok(())
@@ -1430,13 +1428,11 @@ impl Node {
             if settled {
                 continue;
             }
-            // The judgement of the move comes before all others.
-            let place = if MoveSymbol::from_glyph(glyph).is_some() {
-                0
-            } else {
-                glyphs.len()
-            };
-            glyphs.insert(place, glyph);
+            // The judgements of the move come before all others.
+            let is_judgement = |glyph| MoveSymbol::from_glyph(glyph).is_some();
+            let mut others = glyphs.iter();
+            let place = others.position(|&other| is_judgement(glyph) && !is_judgement(other));
+            glyphs.insert(place.unwrap_or(glyphs.len()), glyph);
         }
     }
 }
