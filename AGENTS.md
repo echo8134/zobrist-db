@@ -74,8 +74,9 @@ We merge small changes often. A fix that waits in a branch protects nobody.
   merge. Writing the gap down does not lift that.
 - **The second checker applies to every change of the code or the build.** It is the workflow
   `Independent database checker`, and its job `compare` is not the `compare` of the performance
-  workflow. GitHub starts it for `crates/`, for its own folder and for its own workflow file. For
-  a change to `Cargo.toml`, `Cargo.lock` or the toolchain, start it yourself and link the run:
+  workflow. GitHub starts it for `crates/`, for `Cargo.toml`, `Cargo.lock` and
+  `rust-toolchain.toml`, for its own folder and for its own workflow file. If a change can reach
+  the library another way, start it yourself and link the run:
   `gh workflow run second-checker.yml -f commit=YOUR-COMMIT -f baseline=COMMIT-OF-MAIN`.
 - **A red check is read, not rerun.** If the failure has nothing to do with the change, find or
   file the issue of that test, add the run to it, and rerun once.
@@ -91,8 +92,8 @@ We merge small changes often. A fix that waits in a branch protects nobody.
 - Work on `tools/second-checker` alone goes into a pull request of its own, because it starts
   the planted faults as 15 more jobs.
 - **A planted fault follows the code that it patches.** A change that moves or rewrites that code
-  refits the fault in the same pull request, also when the right answer stays the same. A fault
-  that no longer fits fails nothing until the next run that plants the faults.
+  refits the fault in the same pull request, also when the right answer stays the same. The
+  checker's own tests fail when a fault no longer fits.
 - **What has to change together, changes together.** When a change makes another answer the
   right one (a limit, a rule of the editor, the stored bytes), the checker's expectation, the
   planted fault, the fixture or the model test that held the old answer changes in the same pull
