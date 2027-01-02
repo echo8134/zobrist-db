@@ -80,6 +80,7 @@ several/database	kills=30 saves=22 openings=1000	kills=10000 saves=12000 opening
 several/pgn	kills=30 saves=29	kills=10000 saves=17000
 full-disk/all	full-disks=1	operations=16 full-disks=39
 changed-byte/small	changes=2500	changes=210000
+changed-byte/unindexed	changes=150	changes=15000
 changed-byte/index	changes=82	changes=13000
 changed-byte/version-1	changes=1100	changes=96000
 changed-byte/version-2	changes=82	changes=2100

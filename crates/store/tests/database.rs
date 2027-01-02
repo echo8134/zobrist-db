@@ -658,6 +658,70 @@ fn small_game(number: usize) -> Result<Game, String> {
     Ok(game.finish(Outcome::Unknown))
 }
 
+/// Keep the tag dictionary outside the first block, so writing can still start.
+fn damage_first_block(path: &Path, count: usize) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut game = GameBuilder::new(vec![tag("White", "Earlier")], ChessPosition::default());
+    play(&mut game, &["e4"])?;
+    game.comment(noise(20_000));
+    let mut games = vec![game.finish(Outcome::Unknown)];
+    games.resize(count, small_game(1)?);
+    store(path, &games)?;
+    let mut damaged = fs::read(path)?;
+    damaged[40] ^= 1;
+    fs::write(path, &damaged)?;
+    assert!(matches!(
+        Database::open(path)?.game(one_based(0)),
+        Err(OpenError::Damaged)
+    ));
+    Ok(damaged)
+}
+
+#[test]
+fn a_save_after_damage_cannot_leave_an_unreachable_game() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("save-after-damage")?;
+    let path = directory.0.join("games");
+    let damaged = damage_first_block(&path, 60)?;
+    let refused = append_database_game(&path, &small_game(2)?).unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    assert!(refused.to_string().contains("damaged"));
+    assert!(fs::read(&path)? == damaged);
+    Ok(())
+}
+
+#[test]
+fn a_batch_after_damage_cannot_leave_unreachable_games() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("batch-after-damage")?;
+    let path = directory.0.join("games");
+    let damaged = damage_first_block(&path, 1)?;
+    let mut batch = PgnBatch::new()?;
+    batch.push_game(&small_game(2)?)?;
+    batch.push_game(&small_game(3)?)?;
+    let key = GameKey(&[("White", |name| Some(name.into()))]);
+    let refused = batch
+        .add_new_to_database(&path, Some(id(&path)?), key, |_| Ok(()))
+        .unwrap_err();
+    assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    assert!(refused.to_string().contains("damaged"));
+    assert!(fs::read(&path)? == damaged);
+    Ok(())
+}
+
+#[test]
+fn an_index_can_still_reach_games_saved_after_damage() -> Result<(), Box<dyn Error>> {
+    let directory = Directory::new("indexed-after-damage")?;
+    let path = directory.0.join("games");
+    damage_first_block(&path, 128)?;
+    let added = small_game(2)?;
+    let saved = append_database_game(&path, &added)?;
+    let number = one_based(128);
+    assert_eq!(saved.number, number.get());
+    assert_eq!(Database::open(&path)?.game(number)?.as_ref(), Some(&added));
+    let replacement = small_game(3)?;
+    replace_database_game(&path, saved.database, number, &replacement, &added)?;
+    assert_eq!(Database::open(&path)?.game(number)?, Some(replacement));
+    Ok(())
+}
+
 #[test]
 fn an_append_that_was_interrupted_anywhere_leaves_the_earlier_games() {
     let directory = Directory::new("interrupted").unwrap();

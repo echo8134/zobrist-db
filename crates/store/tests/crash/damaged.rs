@@ -57,11 +57,9 @@ fn values(old: u8, place: usize, length: usize) -> Vec<u8> {
 pub fn change_every_byte(name: &str) -> Result<Counts> {
     let (_, kind) = name.split_once('/').ok_or("no kind")?;
     let folder = Directory::new(name)?;
-    // The files after their last save: several saves in one file, one with an index, or an
-    // earlier version that is upgraded afterwards.
+    // Several saves in one file, with and without an index, or an earlier version to upgrade.
     let plan = match kind {
-        "small" => "append/small",
-        "index" => "append/index",
+        "small" | "unindexed" | "index" => &format!("append/{kind}"),
         version => &version.replace("version-", "upgrade/"),
     };
     let plan = Plan::named(plan)?;
@@ -155,7 +153,7 @@ fn change_bytes<'a>(
     fs::write(path, &original.bytes)?;
     // Otherwise it would not mean anything that the library refuses a changed file.
     let is_sound = || -> Result<()> {
-        if !check(path, original, 0, 1)? {
+        if !check(path, original, 0, 1, &mut Counts::new())? {
             return Err("the library refuses the sound file".into());
         }
         Ok(fs::write(path, &original.bytes)?)
@@ -169,7 +167,7 @@ fn change_bytes<'a>(
         {
             let file = File::options().write(true).open(path)?;
             file.write_all_at(&[value], place as u64)?;
-            let right = check(path, original, number, place).map_err(|problem| {
+            let right = check(path, original, number, place, &mut counts).map_err(|problem| {
                 fault(format!(
                     "{name} with byte {place} changed from {old} to {value}: {problem}"
                 ))
@@ -191,7 +189,13 @@ fn change_bytes<'a>(
 }
 
 /// Whether the file could still be read. Fails if it holds other games.
-fn check(path: &Path, original: &Original, number: usize, place: usize) -> Result<bool> {
+fn check(
+    path: &Path,
+    original: &Original,
+    number: usize,
+    place: usize,
+    counts: &mut Counts,
+) -> Result<bool> {
     let games = &original.games;
     let compare = |found: &[Game]| {
         if found == games {
@@ -241,8 +245,24 @@ fn check(path: &Path, original: &Original, number: usize, place: usize) -> Resul
         }
     }
     // A save in a damaged file must not hide the damage or lose more.
-    let extra = game(7000, 0, 10)?;
-    if number == 0 && place.is_multiple_of(2) && append_database_game(path, &extra).is_ok() {
+    if number == 0 && place.is_multiple_of(2) {
+        let extra = game(7000, 0, 10)?;
+        let before = fs::read(path)?;
+        let Ok(saved) = append_database_game(path, &extra) else {
+            if fs::read(path)? != before {
+                return Err("a refused save has changed the file".into());
+            }
+            *counts.entry("refused-saves").or_default() += 1;
+            return Ok(right);
+        };
+        let number = NonZeroU64::new(saved.number).ok_or("saved game number zero")?;
+        let found = Database::open(path).and_then(|mut database| database.game(number));
+        if saved.number != games.len() as u64 + 1
+            || !found.is_ok_and(|game| game.as_ref() == Some(&extra))
+        {
+            return Err("cannot open the saved game by its number".into());
+        }
+        *counts.entry("opened-saves").or_default() += 1;
         match plan::read_database(path) {
             Ok(found) if found[..] != [&games[..], &[extra]].concat() => {
                 return Err("other games after a save".into());
