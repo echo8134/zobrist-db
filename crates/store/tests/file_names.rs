@@ -89,30 +89,42 @@ fn a_file_can_have_the_name_of_a_lock() -> io::Result<()> {
     Ok(())
 }
 
-/// Saves over and over, and returns every path that the file had in the meantime, which is none if
-/// nobody looked.
+/// Saves over and over, and returns every path that the file had in the meantime. Fails if it was
+/// missing once.
 fn paths_during(path: &Path, save: impl Fn(usize) -> io::Result<()>) -> io::Result<Vec<PathBuf>> {
     let saving = AtomicBool::new(true);
     let start = Barrier::new(2);
     thread::scope(|scope| {
         let reader = scope.spawn(|| {
             let mut paths = BTreeSet::new();
+            let mut found = false;
             start.wait();
             while saving.load(Ordering::Relaxed) {
-                // In the moment it is replaced, Windows can refuse to open a file.
-                paths.extend(resolve_file(path));
+                match resolve_file(path) {
+                    Ok(path) => {
+                        found = true;
+                        paths.insert(path);
+                    }
+                    // In the moment it is replaced, Windows can refuse to open a file.
+                    Err(_) if cfg!(windows) => {}
+                    Err(error) => return Err(error),
+                }
                 // Other programs ask the system, and only Windows names another place then.
                 if !cfg!(windows) {
-                    paths.extend(path.canonicalize());
+                    paths.insert(path.canonicalize()?);
                 }
             }
-            paths
+            if found {
+                Ok(paths)
+            } else {
+                Err(io::Error::other("the library never found the file"))
+            }
         });
         start.wait();
         let saved = (0..300).try_for_each(save);
         saving.store(false, Ordering::Relaxed);
         saved?;
-        let paths = reader.join().map_err(|_| io::Error::other("no paths"))?;
+        let paths = reader.join().map_err(|_| io::Error::other("no paths"))??;
         Ok(paths.into_iter().collect())
     })
 }

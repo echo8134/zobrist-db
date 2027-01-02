@@ -7,11 +7,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use zobrist_core::game::{Game, Outcome, Tag, played_on};
-use zobrist_core::pgn::{self, Entry};
+use zobrist_core::pgn::{self, Entry, LeftOut, Problem, Reason};
 
 use std::sync::Arc;
 
-use crate::compose::take_place;
+use crate::compose::{is_unchanged, replace_alone, take_place};
 use crate::pgn_history::{PgnHistory, SaveTarget};
 use crate::{Folder, Locked, PendingWrite, StagingDirectory, publish_new};
 
@@ -168,6 +168,7 @@ impl PgnBatch {
     /// Appends the batch after the current destination bytes in one publication.
     /// Returns the added count and any warning from recording history. An empty batch
     /// leaves both the destination and its history untouched.
+    /// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
     pub fn append_to(
         mut self,
         target: &Path,
@@ -214,6 +215,7 @@ impl PgnBatch {
 /// either function discards the staged file and leaves the target as it was.
 /// Refuses an append when the end of the target takes in the added games.
 /// Returns the number of games added and any warning about capturing the previous state.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn add_pgn_games<E: From<io::Error>>(
     target: &Path,
     history: Option<PgnHistory<'_>>,
@@ -245,19 +247,16 @@ pub fn add_pgn_games<E: From<io::Error>>(
         let mut games = 0;
         let mut first_reads_back = false;
         pgn::read_games(&staged.file, |entry| {
-            if let Entry::Game { game, .. } = entry {
+            if let Entry::Game { game, range, .. } = entry {
                 if games == old_games {
-                    first_reads_back = *game == first;
+                    first_reads_back = range.is_some_and(|range| range.start == prefix_length)
+                        && reads_back_as(&first, &game);
                 }
                 games += 1;
             }
         })?;
         if !first_reads_back || games != old_games + added {
-            return Err(refusal(
-                "the added games would not read back as separate games after the existing games"
-                    .to_owned(),
-            )
-            .into());
+            return Err(unfinished_end().into());
         }
     }
     let warning = target.publish(staged)?;
@@ -271,34 +270,72 @@ pub fn add_pgn_games<E: From<io::Error>>(
 /// Refuses, and leaves the target as it was, when the staged file does not read back with the
 /// game as its last game. A comment or a tag line that is still open at the end of the target
 /// would take the new game in.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn add_pgn_game(
     target: &Path,
     game: &Game,
     history: Option<PgnHistory<'_>>,
 ) -> io::Result<(NonZeroU64, Option<String>)> {
     let target = SaveTarget::new(destination(target)?, history)?;
-    let (staged, _) = stage_with_added(&target.path, |add| add(game))?;
+    let (staged, prefix_length) = stage_with_added(&target.path, |add| add(game))?;
     (&staged.file).rewind()?;
     let mut games = 0;
     let mut last_is_the_game = false;
     pgn::read_games(&staged.file, |entry| {
         if let Entry::Game {
             game: read,
+            range,
             problem,
+            left_out,
             ..
         } = entry
         {
             games += 1;
-            last_is_the_game = problem.is_none() && *read == *game;
+            last_is_the_game = range.is_some_and(|range| range.start == prefix_length)
+                && reads_back_as(game, &read)
+                && is_whole(problem.as_ref(), &left_out);
         }
     })?;
     let number = NonZeroU64::new(games)
         .filter(|_| last_is_the_game)
-        .ok_or_else(|| {
-            refusal("the file would not read back with the new game as its last game".to_owned())
-        })?;
+        .ok_or_else(unfinished_end)?;
     let warning = target.publish(staged)?;
     Ok((number, warning))
+}
+
+/// Only a tag value can differ, and only where the writer replaced a line break.
+/// The caller can keep the original game after saving and supply it on the next save.
+fn reads_back_as(original: &Game, read: &Game) -> bool {
+    original.tags().len() == read.tags().len()
+        && original
+            .tags()
+            .iter()
+            .zip(read.tags())
+            .all(|(tag, written)| {
+                tag.name == written.name
+                    && if tag.value.contains('\n') {
+                        tag.value.replace("\r\n", " ").replace('\n', " ") == written.value
+                    } else {
+                        tag.value == written.value
+                    }
+            })
+        && original.start_position() == read.start_position()
+        && original.main_line() == read.main_line()
+        && original.result() == read.result()
+}
+
+fn unfinished_end() -> io::Error {
+    refusal(
+        "The new game cannot be kept separate. Check the end of the file for unfinished tags or comments."
+            .to_owned(),
+    )
+}
+
+/// Whether the reader kept all that [`pgn::write_game`] wrote of a game. It reports a start
+/// position that it cannot read, but such a game is written only if it has no moves to lose. Any
+/// other problem behind that one is in what was left out.
+fn is_whole(problem: Option<&Problem>, left_out: &LeftOut) -> bool {
+    problem.is_none_or(|problem| problem.reason == Reason::InvalidFen && left_out.is_empty())
 }
 
 /// Stages the target with the supplied games and returns the length of the prefix, including the separator.
@@ -326,7 +363,7 @@ fn stage_with_added<E: From<io::Error>>(
 
 /// Replaces game `number` of a PGN file, counting from 1, and keeps every other byte of the
 /// file. Returns any warning about capturing the previous state. If supplied, the expected
-/// game must still occupy that row. A mismatch returns [`PgnWriteConflict::GameChanged`]. A
+/// game must still occupy that row as written by [`pgn::write_game`]. A mismatch returns [`PgnWriteConflict::GameChanged`]. A
 /// row with text that the reader did not keep returns [`PgnWriteConflict::PartlyRead`], because
 /// whoever supplies the game that they read there does not know of that text.
 /// The new game stands where the old one stood, written as [`pgn::write_game`] writes it.
@@ -335,6 +372,7 @@ fn stage_with_added<E: From<io::Error>>(
 /// Refuses, and leaves the target as it was, when the file has no game with that number, when
 /// the reader gives that game no range, and when the staged file does not read back with the
 /// same number of games and the new game in that place.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn replace_pgn_game(
     target: &Path,
     number: NonZeroU64,
@@ -366,7 +404,7 @@ pub fn replace_pgn_game(
             games += 1;
             if games == number.get() {
                 found = Some(range);
-                expected_matches = expected_game.is_none_or(|game| *held == *game);
+                expected_matches = expected_game.is_none_or(|game| reads_back_as(game, &held));
                 unread = match problem {
                     Some(problem) => Some(format!("Problem: {}.", problem.reason)),
                     None => (!left_out.is_empty()).then(|| format!("Problem: {left_out}.")),
@@ -416,12 +454,13 @@ pub fn replace_pgn_game(
         if let Entry::Game {
             game: read,
             problem,
+            left_out,
             ..
         } = entry
         {
             staged_games += 1;
             if staged_games == number.get() {
-                reads_back = problem.is_none() && *read == *game;
+                reads_back = reads_back_as(game, &read) && is_whole(problem.as_ref(), &left_out);
             }
         }
     })?;
@@ -905,8 +944,8 @@ impl Staged {
         })
     }
 
-    /// Refuses when the destination is no longer the file that this version was made from, so a
-    /// change that another program made in the meantime stays. Returns as [`Self::publish_if`].
+    /// Refuses when the destination is no longer the file that this version was made from. So what
+    /// another program changed before the last check stays. Returns as [`Self::publish_if`].
     pub(super) fn publish(mut self) -> io::Result<Option<io::Error>> {
         let replaces = self.replaces.take();
         let check = |destination: &Path, file: Option<&mut File>| {
@@ -918,22 +957,35 @@ impl Staged {
     }
 
     /// The check reads the file at the destination, if there is one, and returns whether it may be
-    /// replaced. What another program saves there after that stays as well. Returns why flushing the
-    /// folder failed, if it did. The file is there then, but a power cut could still undo that.
+    /// replaced. Another save with this library is refused after that until this one ends. What a
+    /// program without it saves there during the check stays as well, and this save is refused. Where
+    /// files cannot be exchanged, it is overwritten if it comes between the last look and the rename.
+    /// If there was no file at first, one that somebody else has made by then stays, except on a
+    /// drive that has neither hard links nor a rename that keeps it.
+    ///
+    /// Returns why flushing the folder failed, if it did. The file is there then, but a power cut
+    /// could still undo that.
     pub(super) fn publish_if(
         self,
         check: impl FnOnce(&Path, Option<&mut File>) -> io::Result<bool>,
         changed: impl Fn() -> io::Error,
     ) -> io::Result<Option<io::Error>> {
-        drop(self.file);
+        let has_locks = has_locks(&Locked(self.file))?;
+        // Where files cannot be exchanged, only this keeps away a save that comes after the check.
+        // Earlier versions do not know it, so the file itself is locked too.
+        let alone = match replace_alone(&self.destination, has_locks) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(changed()),
+            alone => alone?,
+        };
         let mut old = match open(&self.destination) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             opened => Some(Locked(opened?)),
         };
         let original = old.as_ref().map(|old| old.metadata()).transpose()?;
         #[cfg(unix)]
-        if let (Some(old), Some(original)) = (&old, &original)
-            && !is_alone(old, original, &self.destination)
+        if has_locks
+            && let (Some(old), Some(original)) = (&old, &original)
+            && !is_alone(old, original, &self.destination)?
         {
             return Err(changed());
         }
@@ -941,14 +993,15 @@ impl Staged {
             return Err(changed());
         }
         self.write.begin_publication()?;
-        let published = if let Some(original) = original {
-            take_place(&self.directory, &self.path, &self.destination, &original)?
+        let published = if let Some(original) = &original {
+            take_place(&self.directory, &self.path, &self.destination, original)?
         } else {
             match publish_new(&self.path, &self.destination) {
                 Ok(()) => Some(true),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Some(false),
-                // Some drives have neither hard links nor a rename that keeps an existing file.
-                Err(_) if !self.destination.try_exists()? => None,
+                // Some drives have neither hard links nor a rename that keeps an existing file. Any
+                // other error does not say so, and a rename could then overwrite a new file.
+                Err(error) if is_unsupported(&error) && !self.destination.try_exists()? => None,
                 Err(error) => return Err(error),
             }
         };
@@ -956,11 +1009,22 @@ impl Staged {
             Some(true) => {}
             Some(false) => return Err(changed()),
             None => {
+                // The check has read the whole file, which takes longer the larger it is. Meanwhile
+                // a program that does not know the lock can have saved there.
+                if let (Some(old), Some(original)) = (&old, &original) {
+                    let unchanged = is_unchanged(&self.destination, old, original);
+                    // A file that somebody has removed comes back.
+                    let is_gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+                    if !unchanged.as_ref().is_err_and(is_gone) && !unchanged? {
+                        return Err(changed());
+                    }
+                }
                 // Network folders can refuse to replace an open file.
                 drop(old);
                 fs::rename(&self.path, &self.destination)?;
             }
         }
+        drop(alone);
         // The earlier version is removed only after this.
         let folder = Folder::of(&self.destination);
         Ok(folder.and_then(|folder| folder.sync()).err())
@@ -970,16 +1034,46 @@ impl Staged {
 /// Keeps other saves away from the open file at the destination until it is closed. Otherwise two of
 /// them could each take the other's file for a newer one. Returns whether this is the only save.
 #[cfg(unix)]
-fn is_alone(old: &File, original: &fs::Metadata, destination: &Path) -> bool {
+pub(crate) fn is_alone(
+    old: &File,
+    original: &fs::Metadata,
+    destination: &Path,
+) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt as _;
     match old.try_lock() {
         // Another save can have replaced the file before it was locked here.
-        Ok(()) => fs::metadata(destination)
-            .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino())),
-        Err(fs::TryLockError::WouldBlock) => false,
-        // Some network folders have no locks.
-        Err(fs::TryLockError::Error(_)) => true,
+        Ok(()) => Ok(fs::metadata(destination)
+            .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino()))),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(unlockable(&error)),
     }
+}
+
+/// Whether the drive of this new file, which nobody else knows, has locks. Most errors do not say
+/// that it has none. `ENOLCK` also comes from a server that is out of locks or has just started.
+pub(crate) fn has_locks(file: &File) -> io::Result<bool> {
+    // Windows can open a file for one program alone, which needs no lock.
+    if cfg!(windows) {
+        return Ok(true);
+    }
+    match file.try_lock().map_err(io::Error::from) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(false),
+        Err(error) => Err(unlockable(&error)),
+        Ok(()) => Ok(true),
+    }
+}
+
+/// Whether the error of a link, or of a rename that keeps an existing file, can mean that the drive
+/// has none. FAT says that it is not permitted, and so does Android.
+fn is_unsupported(error: &io::Error) -> bool {
+    use io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
+    matches!(error.kind(), InvalidInput | PermissionDenied | Unsupported)
+}
+
+fn unlockable(error: &io::Error) -> io::Error {
+    io::Error::other(format!(
+        "Nothing was saved, because the file could not be locked. {error}"
+    ))
 }
 
 pub(crate) fn failed_write() -> io::Error {
@@ -990,33 +1084,73 @@ fn refusal(reason: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::add_pgn_game;
+    use zobrist_core::game::{GameBuilder, Outcome};
+    use zobrist_core::rules::ChessPosition;
 
+    /// The check reads the file that was opened, so it cannot notice this.
     #[test]
-    fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
+    fn what_a_program_without_this_library_saves_during_the_check_stays() -> io::Result<()> {
         let root = StagingDirectory::beside(&std::env::temp_dir().join("gap.pgn"))?;
         let path = root.0.join("games.pgn");
-        let save = |theirs: Option<&str>| {
+        let save = |meanwhile: &dyn Fn(&Path) -> io::Result<()>| {
             let mut staged = Staged::beside(&path, None)?;
             staged.file.write_all(b"ours")?;
-            let check = |path: &Path, _: Option<&mut File>| {
-                theirs.map_or(Ok(()), |theirs| fs::write(path, theirs))?;
-                Ok(true)
-            };
+            let check = |path: &Path, _: Option<&mut File>| meanwhile(path).map(|()| true);
             staged.publish_if(check, || io::Error::other("changed"))
         };
-        // First there is no file, then there is one.
-        for theirs in ["theirs", "theirs and more"] {
-            assert!(save(Some(theirs)).is_err());
+        let write = |path: &Path| fs::write(path, "theirs");
+        let replace = |path: &Path| {
+            let new = root.0.join("new");
+            fs::write(&new, "theirs and more")?;
+            fs::rename(new, path)
+        };
+        // A new file never takes the place of one that somebody else has just made.
+        assert!(save(&write).is_err());
+        assert_eq!(fs::read(&path)?, b"theirs");
+        for (change, theirs) in [
+            (
+                &replace as &dyn Fn(&Path) -> io::Result<()>,
+                "theirs and more",
+            ),
+            (&write, "theirs"),
+        ] {
+            assert!(save(change).is_err());
             assert_eq!(fs::read(&path)?, theirs.as_bytes());
         }
-        save(None)?;
-        assert_eq!(fs::read(&path)?, b"ours");
-        fs::remove_file(&path)?;
-        save(None)?;
-        assert_eq!(fs::read(&path)?, b"ours");
+        for _ in 0..2 {
+            save(&|_| Ok(()))?;
+            assert_eq!(fs::read(&path)?, b"ours");
+            fs::remove_file(&path)?;
+        }
+        // A file that is gone by then comes back. The exchange on Linux needs one that is there.
+        fs::write(&path, "theirs")?;
+        let removed = save(&|path| fs::remove_file(path));
+        assert_eq!(removed.is_ok(), !cfg!(target_os = "linux"));
+        assert_eq!(path.try_exists()?, removed.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn another_save_with_this_library_after_the_last_check_is_refused() -> io::Result<()> {
+        let root = StagingDirectory::beside(&std::env::temp_dir().join("alone.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let other = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Draw);
+        // First there is no file, then there is one.
+        for ours in ["1. e4 *\n", "1. d4 *\n"] {
+            let mut staged = Staged::beside(&path, None)?;
+            staged.file.write_all(ours.as_bytes())?;
+            let check = |path: &Path, _: Option<&mut File>| {
+                assert!(add_pgn_game(path, &other, None).is_err());
+                Ok(true)
+            };
+            staged.publish_if(check, || io::Error::other("changed"))?;
+            assert_eq!(fs::read(&path)?, ours.as_bytes());
+        }
+        assert_eq!(add_pgn_game(&path, &other, None)?.0.get(), 2);
         Ok(())
     }
 }

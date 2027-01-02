@@ -38,13 +38,7 @@ pub fn refuse_folder_sync(name: &str) -> Result<Counts> {
         let plan = Plan::named(plan_name)?;
         let folder = Directory::new(name)?;
         let start = plan.start(&folder.root())?;
-        let unknown = plan.unknown.map(|(call, error)| Refusal {
-            call: call.to_owned(),
-            number: None,
-            error,
-        });
-        let unknown: Vec<_> = unknown.into_iter().collect();
-        let (calls, _) = save(plan_name, &folder, &start, &unknown)?;
+        let (calls, _) = save(plan_name, &folder, &start, &plan.unknown)?;
         let syncs: Vec<_> = calls.iter().filter(|call| syncs_root(call)).collect();
         if syncs.len() < plan.steps.len() {
             return Err(fault(format!("{plan_name} does not sync the folder")));
@@ -56,7 +50,7 @@ pub fn refuse_folder_sync(name: &str) -> Result<Counts> {
                     number: Some(sync.number),
                     error,
                 };
-                let refusals = [unknown.clone(), vec![refusal]].concat();
+                let refusals = [plan.unknown.clone(), vec![refusal]].concat();
                 let (calls, reports) = save(plan_name, &folder, &start, &refusals)?;
                 if !calls.iter().any(|call| syncs_root(call) && call.refused) {
                     return Err(format!("{plan_name}: the sync was not refused").into());

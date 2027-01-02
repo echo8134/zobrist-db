@@ -67,6 +67,7 @@ const GAME_WIDTH: u64 = 18;
 ///
 /// The new file takes the place of the old one only after all its games have been read back. It
 /// changes nothing if the file already has the current version.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn upgrade_database(path: &Path, task: &PendingWrite) -> io::Result<()> {
     let path = std::path::absolute(path)?;
     let (replacement, file) = Replacement::of(&path, open_to_replace(&path)?, task)?;
@@ -76,7 +77,7 @@ pub fn upgrade_database(path: &Path, task: &PendingWrite) -> io::Result<()> {
         VERSION => return Ok(()),
         version @ 2.. => {
             let earlier = without_index(version, source).map_err(io::Error::other)?;
-            let saves = earlier.all_saves(version)?;
+            let saves = earlier.kept_saves(version)?;
             // What was replaced before the upgrade is gone after it.
             unused = Unused::of(&earlier, None)?;
             let growth = if version >= 4 {

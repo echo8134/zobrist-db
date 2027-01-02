@@ -7,14 +7,16 @@ use std::path::{Path, absolute};
 use zobrist_core::game::Game;
 use zobrist_core::pgn;
 
-use crate::{Database, Folder, PendingWrite, PgnGameRow, publish_new};
+use crate::compose::replace_alone;
+use crate::pgn_file::has_locks;
+use crate::{Database, Folder, Locked, PendingWrite, PgnGameRow, publish_new};
 
 /// Totals of a PGN that was written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PgnExportReport {
     /// Games in the PGN, including those that lack a tag or a comment.
     pub games: u64,
-    /// Games that PGN cannot hold, or not in full.
+    /// Games that PGN changed, left out or could not hold in full.
     pub problems: usize,
     /// The line about the first of these games.
     pub first_problem: Option<String>,
@@ -42,7 +44,7 @@ impl<W: Write> PgnExport<W> {
     }
 
     /// Writes the next game as far as PGN can hold it. Returns a line that names the game and says
-    /// what is missing if that is not all of it. An error comes from the output.
+    /// what was changed or left out, if anything. An error comes from the output.
     pub fn push(&mut self, game: &Game) -> io::Result<Option<String>> {
         self.number += 1;
         self.encoded.clear();
@@ -53,7 +55,15 @@ impl<W: Write> PgnExport<W> {
             Ok(missing) => {
                 self.output.write_all(&self.encoded)?;
                 self.report.games += 1;
-                missing.map(|reason| format!("{reason}, written without it"))
+                missing
+                    .map(|reason| format!("{reason}, written without it"))
+                    .or_else(|| {
+                        let tag = game.tags().iter().find(|tag| tag.value.contains('\n'))?;
+                        Some(format!(
+                            "replaced a line break in PGN tag {} with a space",
+                            tag.name
+                        ))
+                    })
             }
             Err(reason) => Some(format!("left out, because PGN cannot hold it: {reason}")),
         };
@@ -90,7 +100,8 @@ pub fn export_pgn(
     if target.symlink_metadata().is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    database.verify().map_err(io::Error::other)?;
+    // A PGN file holds only the games.
+    database.verify_games().map_err(io::Error::other)?;
     let (directory, file) = task.stage(&target, |directory| {
         let file = File::create_new(directory.file(&target)?)?;
         Ok((directory, file))
@@ -102,7 +113,17 @@ pub fn export_pgn(
         export.push(&game.map_err(io::Error::other)?)?;
     }
     let report = export.finish()?;
-    output.into_inner()?.sync_all()?;
+    let file = Locked(output.into_inner()?);
+    file.sync_all()?;
+    // A game that is being saved into a new file of this name must not overwrite the export.
+    let _alone = match replace_alone(&target, has_locks(&file)?) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let problem = "Another program is saving a file with this name. Try again.";
+            return Err(io::Error::other(problem));
+        }
+        alone => alone?,
+    };
+    drop(file);
     task.begin_publication()?;
     publish_new(&directory.file(&target)?, &target)?;
     let synced = Folder::of(&target).and_then(|folder| folder.sync());

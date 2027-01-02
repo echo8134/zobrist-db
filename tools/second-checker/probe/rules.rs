@@ -135,7 +135,7 @@ pub fn board() {
 }
 
 pub fn state(text: &str) {
-    let g = pgn::read_single_game(text.as_bytes()).unwrap();
+    let g = pgn::read_single_game(text.as_bytes()).unwrap().game;
     for step in g.steps() {
         let game::Move::Legal(m) = step.node().played() else {
             panic!()

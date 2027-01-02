@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, Seek as _};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,12 +12,15 @@ use zobrist_core::game::Game;
 use zobrist_core::pgn::Entry;
 
 use crate::codec::{self, Decoder, Dictionary, Location};
-use crate::storage::{BLOCK, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
+#[cfg(unix)]
+use crate::pgn_file::is_alone;
+use crate::query::PAGE_SIZE;
+use crate::storage::{BLOCK, NEWEST, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
 use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
-    Condition, Database, DatabaseId, DatabaseWriter, Folder, Locked, Name, OpenError, PendingWrite,
-    PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
+    Condition, Database, DatabaseId, DatabaseWriter, Folder, GameQuery, Locked, Name, OpenError,
+    PendingWrite, PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
 };
 
 impl Database {
@@ -53,6 +56,10 @@ pub struct StoredGame {
 
 /// Append one game to an existing collection and report publication and durability.
 /// Open databases remain snapshots. Reopen the path to see the new game and indexes.
+/// In a damaged collection the game is refused as [`io::ErrorKind::InvalidData`] if it could not be
+/// opened or listed afterwards. The file then stays as it was, and trying again does not help. The
+/// player needs a backup or a new collection.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn append_database_game(path: &Path, game: &Game) -> io::Result<StoredGame> {
     append_game(path, None, game)
 }
@@ -88,6 +95,7 @@ fn append_game(path: &Path, expected: Option<DatabaseId>, game: &Game) -> io::Re
 /// `held` there. Otherwise it refuses with [`PgnWriteConflict::OtherDatabase`] or
 /// [`PgnWriteConflict::GameChanged`]. All other games keep their numbers. Open databases remain
 /// snapshots, as after an append.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn replace_database_game(
     path: &Path,
     database: DatabaseId,
@@ -218,20 +226,13 @@ impl Addition {
             .transpose()?;
         let path = linked.as_deref().unwrap_or(path);
         let mut alone = open_alone(path)?;
-        if let Some(target) = &alone
-            // Another append can have replaced the file before this one could lock it.
-            && file_identity(target)? != file_identity(&File::open(path)?)?
-        {
-            return Err(changed_collection());
-        }
         let (source, earlier, mut exchange, unused) = loop {
-            let can_grow = alone.is_some();
-            // The lock also keeps other appends away while a new file is written. Without it, a
-            // game that is added from here on shows in the metadata.
-            let source = match alone.take() {
-                Some(file) => file.metadata().map(|original| (file, original)),
-                None => open_to_replace(path),
-            }?;
+            let (source, can_grow) = match alone.take() {
+                Some((file, can_grow)) => {
+                    (file.metadata().map(|original| (file, original))?, can_grow)
+                }
+                None => (open_to_replace(path)?, false),
+            };
             let earlier = Database::from_file(source.0.try_clone()?).map_err(io::Error::other)?;
             let exchange = exchange(&earlier)?;
             let earlier = match &exchange {
@@ -264,6 +265,13 @@ impl Addition {
             // A save that writes a new file does this when it makes its own folder.
             StagingDirectory::sweep(path);
             let end = earlier.end()?;
+            // After an interrupted save, extend repairs the header or cuts off a tail.
+            // Truncating back to end cannot undo either. Check for damage before that repair.
+            let mut named = [0; 16];
+            earlier.source.read(&mut named, NEWEST)?;
+            if source.1.len() != end || named != earlier.place.bytes() {
+                earlier.verify().map_err(OpenError::into_io)?;
+            }
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
                 path: path.to_owned(),
@@ -277,7 +285,7 @@ impl Addition {
             });
         };
         let (replacement, file) = Replacement::of(path, source, task)?;
-        let saves = earlier.all_saves(VERSION)?;
+        let saves = earlier.kept_saves(VERSION)?;
         let growth = Growth::rewrite(&earlier, &saves, exchange.as_mut(), &unused, file, task)?;
         Ok(Self {
             path: path.to_owned(),
@@ -336,38 +344,51 @@ impl Addition {
     }
 }
 
-/// Opens the collection for writing, unless its file cannot be changed in place. No other append
-/// can change or replace it while the file is open.
-fn open_alone(path: &Path) -> io::Result<Option<Locked>> {
+/// Opens the collection for writing, and tells whether its file can be changed in place. No other
+/// save can change or replace it while the file is open. Returns nothing if Windows has readers that
+/// prevent this, or if the file there has another name. Then [`open_to_replace`] can open it.
+fn open_alone(path: &Path) -> io::Result<Option<(Locked, bool)>> {
     let mut options = File::options();
     options.read(true).write(true);
     #[cfg(windows)]
-    let (file, links) = {
+    {
         use std::os::windows::fs::OpenOptionsExt as _;
         const READ_AND_DELETE: u32 = 1 | 4;
         const SHARING_VIOLATION: i32 = 32;
         // A lock would stop the readers. Denying write access stops only other appends.
-        let file = match options.share_mode(READ_AND_DELETE).open(path) {
-            Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => return Ok(None),
-            opened => opened?,
-        };
-        let links = winapi_util::file::information(&file)?.number_of_links();
-        (file, links)
-    };
+        match options.share_mode(READ_AND_DELETE).open(path) {
+            Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => Ok(None),
+            opened => {
+                keep_alone(path, opened?).map(|(file, can_grow)| can_grow.then_some((file, true)))
+            }
+        }
+    }
     #[cfg(unix)]
-    let (file, links) = {
-        use std::os::unix::fs::MetadataExt as _;
-        let file = options.open(path)?;
-        file.try_lock()?;
-        let links = file.metadata()?.nlink();
-        (file, links)
-    };
+    keep_alone(path, options.open(path)?).map(Some)
+}
+
+/// Keeps other saves away from this file, which was opened at the path. Tells also whether it has
+/// no other name, because the games under that one must stay as they are.
+///
+/// The lock has to be there before anything is read. The system can show the new times of a file
+/// before its new bytes, so what somebody else saves just then need not show in the metadata.
+fn keep_alone(path: &Path, file: File) -> io::Result<(Locked, bool)> {
+    #[cfg(unix)]
+    file.try_lock()?;
     let file = Locked(file);
-    if file.metadata()?.permissions().readonly() {
+    // Another save can have replaced the file before this one could lock it.
+    if file_identity(&file)? != file_identity(&File::open(path)?)? {
+        return Err(changed_collection());
+    }
+    let found = file.metadata()?;
+    if found.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    // The games under a second name of the file must stay as they are.
-    Ok((links == 1).then_some(file))
+    #[cfg(windows)]
+    let names = winapi_util::file::information(&*file)?.number_of_links();
+    #[cfg(unix)]
+    let names = std::os::unix::fs::MetadataExt::nlink(&found);
+    Ok((file, names == 1))
 }
 
 /// Opens a collection that a new file will replace. Returns also what it looks like now.
@@ -387,6 +408,8 @@ pub(super) fn open_to_replace(path: &Path) -> io::Result<(Locked, fs::Metadata)>
         options.share_mode(READ_AND_DELETE);
     }
     let source = Locked(options.open(path)?);
+    #[cfg(unix)]
+    source.try_lock()?;
     let original = source.metadata()?;
     if original.permissions().readonly() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -461,28 +484,134 @@ fn verify_growth(
     let dictionary = Dictionary::of_added(written, earlier.state.values, lengths[VALUES])?;
     let decoder =
         |number, location| Decoder::with_dictionary(written, &dictionary, number, location);
+    // Growth::finish opened this state with Database::at, just as open will once the header
+    // names it. Keep the lookups independent of the writer's dictionary and offsets.
+    let mut reader = written.clone();
+    let mut rows = Vec::new();
+    let mut check = |index, game: &Game| -> io::Result<()> {
+        let number = NonZeroU64::MIN.saturating_add(index);
+        // Check a replacement and both ends of a batch directly as well.
+        if (index <= count || number.get() == written.game_count())
+            && reader.game(number).map_err(OpenError::into_io)?.as_ref() != Some(game)
+        {
+            return Err(codec::damaged());
+        }
+        verify_row(written, number, game, &mut rows)?;
+        if !expected(game) {
+            return Err(unexpected("The new game did not read back unchanged."));
+        }
+        Ok(())
+    };
     if let Some(exchange) = exchange {
         let starts = std::array::from_fn(|part| exchange.earlier[part].start);
         let end = std::array::from_fn(|part| starts[part] + exchange.bytes[part].len() as u64);
         let mut decoder = decoder(exchange.game, Location::after(starts))?;
-        let game = decoder.next_game()?;
-        if !game.is_some_and(|game| expected(&game)) || decoder.location() != Location::after(end) {
+        let game = decoder.next_game()?.ok_or_else(codec::damaged)?;
+        check(exchange.game, &game)?;
+        if decoder.location() != Location::after(end) {
             return Err(unexpected("The new game did not read back unchanged."));
         }
     }
     // The names and values of an exchanged game lie behind the others and belong to no other game.
-    let mut decoder = decoder(count, Location::after(ends))?;
-    let mut read = 0;
-    while let Some(game) = decoder.next_game()? {
-        read += 1;
-        if !expected(&game) {
-            return Err(unexpected("The new game did not read back unchanged."));
-        }
-    }
-    if read != added || dictionary.values() as u64 != written.state.values {
+    let appended = decoder(count, Location::after(ends))?;
+    if count.checked_add(added) != Some(written.game_count())
+        || dictionary.values() as u64 != written.state.values
+    {
         return Err(unexpected("The new game did not read back unchanged."));
     }
+    verify_appended(earlier, written, appended, check)?;
     unused.verify(written)
+}
+
+/// For each game, walk exactly the path of `Database::game` from `near`. Games starting
+/// at the same place share the skips. Compare all three positions with the decoder
+/// that actually reads the game, so a skip that lands elsewhere refuses the save.
+fn verify_appended(
+    earlier: &Database,
+    written: &Database,
+    mut direct: Decoder<'_>,
+    mut check: impl FnMut(u64, &Game) -> io::Result<()>,
+) -> io::Result<()> {
+    let count = earlier.game_count();
+    let batch = written.game_count() - count > 1;
+    if batch {
+        verify_values(written, earlier.state.values, &mut direct)?;
+    }
+    let mut walk = None;
+    for index in count..written.game_count() {
+        if batch {
+            let near = written.near(index);
+            if walk.as_ref().is_none_or(|(from, _)| *from != near) {
+                let mut decoder = Decoder::for_few_games(written, near.0, near.1)?;
+                for _ in near.0..index {
+                    decoder.skip_stored_game()?;
+                }
+                walk = Some((near, decoder));
+            }
+            let (_, decoder) = walk.as_mut().ok_or_else(codec::damaged)?;
+            if decoder.location() != direct.location() {
+                return Err(codec::damaged());
+            }
+            decoder.skip_stored_game()?;
+        }
+        let game = direct.next_game()?.ok_or_else(codec::damaged)?;
+        check(index, &game)?;
+    }
+    direct.check_end()
+}
+
+/// The encoder gives the batch its own tag values. Check every one by number in
+/// file order, once even when many games share it.
+fn verify_values(written: &Database, mut first: u64, direct: &mut Decoder<'_>) -> io::Result<()> {
+    let end = written.state.values;
+    let mut check = |number, value: &[u8]| {
+        let index = usize::try_from(number).map_err(|_| codec::damaged())?;
+        if direct.value(index)?.as_bytes() != value {
+            return Err(codec::damaged());
+        }
+        Ok(())
+    };
+    if let Some(index) = &written.index {
+        let mut reader = written.reader(VALUES, 0)?;
+        index.visit_values(&mut reader, first..index.covered.values, &mut check)?;
+        first = first.max(index.covered.values);
+    }
+    if first < end {
+        let mut reader = Decoder::for_few_games(written, 0, Location::default())?;
+        for number in first..end {
+            let value = usize::try_from(number).map_err(|_| codec::damaged())?;
+            check(number, reader.value(value)?.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_row(
+    written: &Database,
+    number: NonZeroU64,
+    game: &Game,
+    rows: &mut Vec<PgnGameRow>,
+) -> io::Result<()> {
+    // Games in a batch share a page. Its rows can depend on other games on the same page.
+    let index = usize::try_from(number.get() - 1).map_err(|_| codec::damaged())?;
+    let offset = index % PAGE_SIZE;
+    if rows
+        .get(offset)
+        .is_none_or(|row| row.number != number.get())
+    {
+        let page = NonZeroUsize::new(index / PAGE_SIZE + 1);
+        *rows = Database {
+            indexes: Arc::default(),
+            ..written.clone()
+        }
+        .query(&GameQuery::default(), page)
+        .map_err(OpenError::into_io)?
+        .rows;
+    }
+    if rows.get(offset) != Some(&PgnGameRow::new(number.get(), game)) {
+        return Err(codec::damaged());
+    }
+    Ok(())
 }
 
 /// Whether the copy of a segment holds the same blocks. Those with an unused text have to hold zeros
@@ -610,6 +739,7 @@ const TAGS_BETWEEN_CHECKS: u64 = 1024;
 /// Adds games of other collections or files to an existing collection in one write, behind the
 /// games that it has. A game is skipped if the collection already holds it with the same tags,
 /// moves and comments. Without a new game the collection stays as it is.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn copy_games(games: &[Game], target: &Path, task: &PendingWrite) -> io::Result<AddedGames> {
     let mut addition = Addition::to(&std::path::absolute(target)?, None, task)?;
     let mut added = Vec::new();
@@ -696,6 +826,9 @@ impl PgnBatch {
     /// The target must hold the `expected` database, in whatever file, or be absent for a new one.
     /// The owner records the complete collection before its file shows the new games. Without
     /// a new game it records nothing and the collection stays as it is.
+    /// If the owner refuses, no game changes. Bytes that an interrupted save has left behind the
+    /// published ones may be gone.
+    /// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
     pub fn add_new_to_database(
         mut self,
         target: &Path,
@@ -826,7 +959,7 @@ fn publish_replacement(
     #[cfg(not(windows))]
     source.try_lock()?;
     #[cfg(windows)]
-    let _alone = replace_alone(path)?;
+    let _alone = replace_alone(path, true)?;
     #[cfg(windows)]
     {
         // A replacement may have the same size and timestamps, but its header names another state.
@@ -840,25 +973,8 @@ fn publish_replacement(
             return Err(changed_collection());
         }
     }
-    let current = fs::symlink_metadata(path)?;
-    if !current.is_file()
-        || current.len() != original.len()
-        || current.modified()? != original.modified()?
-        || current.created().ok() != original.created().ok()
-        || current.permissions() != original.permissions()
-    {
+    if !is_unchanged(path, source, original)? {
         return Err(changed_collection());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if current.dev() != original.dev()
-            || current.ino() != original.ino()
-            || current.ctime() != original.ctime()
-            || current.ctime_nsec() != original.ctime_nsec()
-        {
-            return Err(changed_collection());
-        }
     }
     match take_place(staging, prepared, path, original)? {
         Some(true) => Ok(()),
@@ -867,10 +983,36 @@ fn publish_replacement(
     }
 }
 
+/// Whether the path still names this open file, and nobody has written into it since its metadata was
+/// read. Where files cannot be exchanged, this is the last look before a rename over the path.
+pub(super) fn is_unchanged(path: &Path, file: &File, original: &fs::Metadata) -> io::Result<bool> {
+    let now = fs::symlink_metadata(path)?;
+    if !now.is_file()
+        || now.len() != original.len()
+        || now.modified()? != original.modified()?
+        || now.created().ok() != original.created().ok()
+        || now.permissions() != original.permissions()
+    {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    let named = file_identity(&File::open(path)?)?;
+    #[cfg(unix)]
+    let named = {
+        use std::os::unix::fs::MetadataExt as _;
+        if (now.ctime(), now.ctime_nsec()) != (original.ctime(), original.ctime_nsec()) {
+            return Ok(false);
+        }
+        [now.dev(), now.ino()]
+    };
+    Ok(named == file_identity(file)?)
+}
+
 /// Puts the prepared file in the place of the original one. What another program has saved there
 /// since the last check goes back to its place, and then this returns `false`. Where two files
-/// cannot be exchanged, it does nothing and returns `None`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// cannot be exchanged, it does nothing and returns `None`. A rename has to follow, and that
+/// overwrites what a program without this library has saved there since the last check.
+#[cfg(target_os = "linux")]
 pub(super) fn take_place(
     staging: &StagingDirectory,
     prepared: &Path,
@@ -883,7 +1025,7 @@ pub(super) fn take_place(
 }
 
 /// As for [`take_place`]. Tests can let the exchange fail or save something before it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn take_place_by(
     staging: &StagingDirectory,
     prepared: &Path,
@@ -946,7 +1088,10 @@ fn take_place_by(
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Leaves it to the rename. macOS can exchange two files too. But if anything opens the file at that
+/// moment, its name can go on opening the earlier one, and it can seem to be missing. A rename does
+/// neither.
+#[cfg(not(target_os = "linux"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "Where a save can take the place of the file, it can fail at it."
@@ -960,27 +1105,186 @@ pub(super) fn take_place(
     Ok(None)
 }
 
-/// Stops other replacements of this collection while the file is open. A Windows lock on the
-/// collection itself would refuse its readers.
-#[cfg(windows)]
-fn replace_alone(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt as _;
+/// Keeps other saves away from a file that is being replaced. It is an empty file beside that one,
+/// or a folder on a drive without locks, and is removed in the end.
+pub(super) struct ReplaceLock {
+    path: PathBuf,
+    file: Option<Locked>,
+    /// Inside the folder: one whose name only this save knows.
+    own: PathBuf,
+}
+
+impl Drop for ReplaceLock {
+    /// Somebody can have written into the lock by now, or moved it away, so that its name belongs to
+    /// another save. Then it stays. Only what happens right before the removal goes unnoticed.
+    fn drop(&mut self) {
+        let Some(file) = self.file.take() else {
+            // The folder of another save does not have this one.
+            if fs::remove_dir(&self.own).is_ok() {
+                fs::remove_dir(&self.path).ok();
+            }
+            return;
+        };
+        // Whoever has opened the file by now finds out that it has lost its name.
+        #[cfg(unix)]
+        let is_own = fs::symlink_metadata(&self.path).and_then(|now| {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(now.len() == 0 && [now.dev(), now.ino()] == file_identity(&file)?)
+        });
+        // Windows has removed a new file when it is closed, but not one that was there before. It does
+        // not remove a file that another save has open.
+        #[cfg(windows)]
+        let is_own = {
+            drop(file);
+            is_empty_file(&self.path)
+        };
+        if is_own.unwrap_or(false) {
+            fs::remove_file(&self.path).ok();
+        }
+    }
+}
+
+fn is_empty_file(path: &Path) -> io::Result<bool> {
+    let found = fs::symlink_metadata(path)?;
+    Ok(found.is_file() && found.len() == 0)
+}
+
+/// Explains why nothing was saved. The player may delete only what a save can have left.
+fn in_the_way(lock: &Path) -> io::Error {
+    let is_empty =
+        |folder: PathBuf| fs::read_dir(folder).is_ok_and(|mut inside| inside.next().is_none());
+    let is_left = match fs::symlink_metadata(lock) {
+        // The other save has just removed it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return io::ErrorKind::WouldBlock.into();
+        }
+        Ok(found) if found.is_dir() => fs::read_dir(lock).is_ok_and(|mut inside| {
+            inside.all(|entry| entry.is_ok_and(|entry| is_empty(entry.path())))
+        }),
+        found => found.is_ok_and(|found| found.is_file() && found.len() == 0),
+    };
+    let advice = if is_left {
+        "Another program is saving this file, or a stopped one has left it. If no other program is \
+         saving, delete it and try again."
+    } else {
+        "A save needs this name for a moment. Move or rename what is there, and try again."
+    };
+    io::Error::other(format!(
+        "Nothing was saved, because {} is in the way. {advice}",
+        lock.display()
+    ))
+}
+
+/// Stops other replacements of this file while the result exists, or fails with
+/// [`io::ErrorKind::WouldBlock`] during another one. Whatever gives a PGN file its
+/// name takes this lock. One on the file itself would end before the new one is in its place, and on
+/// Windows it would refuse the readers.
+///
+/// A file that a stopped program has left is free, because its lock has ended. On a drive without
+/// locks nobody can tell, so the player has to remove what is left there. It is a folder, which
+/// nobody takes for a free file, not even another computer whose locks work.
+pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceLock> {
+    #[cfg(windows)]
     const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    #[cfg(windows)]
     const SHARING_VIOLATION: i32 = 32;
-    let mut name = std::ffi::OsString::from(".");
-    name.push(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-    name.push(".zobrist-lock");
-    File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .share_mode(0)
-        .custom_flags(DELETE_ON_CLOSE)
-        .open(path.with_file_name(name))
-        .map_err(|error| match error.raw_os_error() {
-            Some(SHARING_VIOLATION) => io::ErrorKind::WouldBlock.into(),
-            _ => error,
-        })
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = name.to_string_lossy();
+    // The longest names leave no room for more. Files whose names begin alike can share a lock.
+    let name = &name[..name.floor_char_boundary(100)];
+    let path_of_lock = path.with_file_name(format!(".{name}.zobrist-lock"));
+    if !has_locks {
+        let own = path_of_lock.join(format!("{:x}", getrandom::u64()?));
+        match fs::create_dir(&path_of_lock) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(in_the_way(&path_of_lock));
+            }
+            created => created?,
+        }
+        // If this program stops, everybody who may save the file can remove both.
+        if let Some(Ok(folder)) = path.parent().map(fs::metadata) {
+            fs::set_permissions(&path_of_lock, folder.permissions()).ok();
+        }
+        if let Err(error) = fs::create_dir(&own) {
+            fs::remove_dir(&path_of_lock).ok();
+            return Err(error);
+        }
+        return Ok(ReplaceLock {
+            path: path_of_lock,
+            file: None,
+            own,
+        });
+    }
+    let mut options = File::options();
+    options.write(true);
+    let mut new = options.clone();
+    new.create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.share_mode(0);
+        // Not for a file that is there, because it can get content before it is open.
+        new.share_mode(0).custom_flags(DELETE_ON_CLOSE);
+    }
+    let opened = match new.open(&path_of_lock) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // A file with content belongs to somebody else.
+            is_empty_file(&path_of_lock).and_then(|is_empty| {
+                if is_empty {
+                    options.open(&path_of_lock)
+                } else {
+                    Err(in_the_way(&path_of_lock))
+                }
+            })
+        }
+        #[cfg(unix)]
+        Ok(created) => {
+            // If this program stops, everybody who may save the file can take the lock over.
+            if let Ok(replaced) = fs::metadata(path) {
+                created.set_permissions(replaced.permissions()).ok();
+            }
+            Ok(created)
+        }
+        opened => opened,
+    };
+    let file = match opened {
+        // The other save has just removed it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        // Windows does not say that a folder is there.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied && path_of_lock.is_dir() => {
+            return Err(in_the_way(&path_of_lock));
+        }
+        opened => Locked(opened?),
+    };
+    let found = file.metadata()?;
+    #[cfg(unix)]
+    let failed = match is_alone(&file, &found, &path_of_lock) {
+        Ok(true) => None,
+        Ok(false) => return Err(io::ErrorKind::WouldBlock.into()),
+        // Another save can have taken the new file by now. Only who gets the lock may remove it.
+        Err(error) if is_alone(&file, &found, &path_of_lock)? => Some(error),
+        Err(error) => return Err(error),
+    };
+    let lock = ReplaceLock {
+        path: path_of_lock,
+        file: Some(file),
+        own: PathBuf::new(),
+    };
+    #[cfg(unix)]
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    // Somebody can have written into it since the look at its name.
+    if found.len() != 0 {
+        return Err(in_the_way(&lock.path));
+    }
+    Ok(lock)
 }
 
 /// Another program can have put another file at the path, which does not have these games.
@@ -1103,11 +1407,29 @@ fn copy_verified(
 mod tests {
     use super::*;
     use crate::StagingDirectory;
+    use std::cell::RefCell;
     use std::sync::atomic::Ordering;
     use std::{env, process};
     use zobrist_core::game::{GameBuilder, Outcome, Tag};
     use zobrist_core::pgn::read_single_game;
     use zobrist_core::rules::ChessPosition;
+
+    fn game(white: &str) -> Game {
+        let tag = Tag {
+            name: "White".to_owned(),
+            value: white.to_owned(),
+        };
+        GameBuilder::new(vec![tag], ChessPosition::default()).finish(Outcome::Unknown)
+    }
+
+    /// The white players of all games.
+    fn names(path: &Path) -> io::Result<Vec<String>> {
+        let mut database = Database::open(path).map_err(io::Error::other)?;
+        let games = database.games().map_err(io::Error::other)?;
+        games
+            .map(|game| Ok(game.map_err(io::Error::other)?.tags()[0].value.clone()))
+            .collect()
+    }
 
     #[test]
     fn a_delayed_append_cannot_overwrite_a_completed_append() -> io::Result<()> {
@@ -1137,6 +1459,30 @@ mod tests {
         // The refused replacement holds its lock until then, and on Windows a lock stops readers.
         drop(source);
         assert_eq!(fs::read(&path)?, saved);
+        Ok(())
+    }
+
+    /// A damaged record of an earlier save may be left out of a new file. One that the drive cannot
+    /// read now may be sound, so it must not be dropped.
+    #[test]
+    fn a_record_of_a_save_that_the_drive_cannot_read_is_not_left_out() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("unreadable.zobrist"))?;
+        let path = root.0.join("games.zobrist");
+        DatabaseWriter::create(&path)?.finish()?;
+        let game = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown);
+        append_database_game(&path, &game)?;
+        append_database_game(&path, &game)?;
+        let database = Database::open(&path).unwrap();
+        let saves = database.kept_saves(VERSION)?;
+        assert_eq!(saves.len(), 3);
+        for newer in &saves[..2] {
+            let unreadable = &database.source.unreadable;
+            unreadable.store(newer.previous, Ordering::Relaxed);
+            let refused = database.kept_saves(VERSION).map(|saves| saves.len());
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Other);
+            assert!(matches!(database.verify(), Err(OpenError::Read(_))));
+            database.verify_games().unwrap();
+        }
         Ok(())
     }
 
@@ -1209,7 +1555,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("gap.zobrist"))?;
@@ -1246,33 +1592,71 @@ mod tests {
     }
 
     #[test]
-    fn a_game_that_is_added_while_a_new_file_is_begun_stays() -> io::Result<()> {
+    fn only_one_of_two_saves_at_once_replaces_a_file() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("begun.zobrist"))?;
         let [path, second_name] = ["games", "second"].map(|name| root.0.join(name));
-        let game = |white: &str| {
-            let tag = Tag {
-                name: "White".to_owned(),
-                value: white.to_owned(),
-            };
-            GameBuilder::new(vec![tag], ChessPosition::default()).finish(Outcome::Unknown)
-        };
         DatabaseWriter::create(&path)?.finish()?;
-        // A file with two names gets a new file, and one with a single name grows in place.
+        // So that the games under the second name stay as they are, each save writes a new file.
         fs::hard_link(&path, &second_name)?;
         let task = PendingWrite::default();
+        let theirs = RefCell::new(None);
         let mut addition = Addition::begin(&path, &task, |_| {
-            fs::remove_file(&second_name)?;
-            append_database_game(&path, &game("theirs"))?;
+            *theirs.borrow_mut() = Some(append_database_game(&path, &game("theirs")));
             Ok(None)
         })?;
         let ours = game("ours");
         addition.growth.push(&ours)?;
         let saved = addition.finish(&task, 1, |added| *added == ours, |_| Ok(()));
-        assert!(saved.is_err());
-        let mut database = Database::open(&path).map_err(io::Error::other)?;
-        let games = database.games().map_err(io::Error::other)?;
-        let games: Result<Vec<_>, _> = games.collect();
-        assert_eq!(games.map_err(io::Error::other)?, [game("theirs")]);
+        let theirs = theirs.take().unwrap();
+        // On Windows the other save ends first. It cannot change the file that this one reads, but it
+        // can put a new one in its place.
+        let kept = if cfg!(windows) {
+            assert!(theirs.is_ok() && saved.is_err());
+            "theirs"
+        } else {
+            assert_eq!(theirs.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert!(saved?.is_none());
+            "ours"
+        };
+        assert_eq!(names(&path)?, [kept]);
+        Ok(())
+    }
+
+    /// The other save ends between the two calls that open and lock the file.
+    #[test]
+    fn a_file_that_another_save_has_replaced_is_not_saved_to() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("replaced.zobrist"))?;
+        let [path, second_name] = ["games", "second"].map(|name| root.0.join(name));
+        DatabaseWriter::create(&path)?.finish()?;
+        fs::hard_link(&path, &second_name)?;
+        let opened = File::open(&path)?;
+        append_database_game(&path, &game("theirs"))?;
+        assert!(keep_alone(&path, opened).is_err());
+        let opened = File::open(&path)?;
+        assert!(keep_alone(&path, opened)?.1);
+        // The earlier file has lost its last name.
+        let opened = File::open(&second_name)?;
+        fs::remove_file(&second_name)?;
+        assert!(keep_alone(&path, opened).is_err());
+        assert_eq!(names(&path)?, ["theirs"]);
+        Ok(())
+    }
+
+    /// An earlier version of this library can still add games to a file that is being upgraded.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_locked_before_anything_is_read_to_replace_it() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("locked.zobrist"))?;
+        let path = root.0.join("games");
+        DatabaseWriter::create(&path)?.finish()?;
+        let (source, _) = open_to_replace(&path)?;
+        let other = File::open(&path)?;
+        assert!(matches!(
+            other.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(source);
+        other.try_lock()?;
         Ok(())
     }
 
@@ -1350,7 +1734,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_replaced_file_of_a_stopped_program_is_removed_by_the_next_save() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("stopped.zobrist"))?;
@@ -1383,7 +1767,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_another_program_saved_outlives_a_failure_between_the_exchanges() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("between.zobrist"))?;
@@ -1447,6 +1831,108 @@ mod tests {
             assert_eq!(fs::read(&path)?, b"newest", "replaces: {replaces}");
             assert!(!prepared.exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_save_at_a_time_replaces_a_file() -> io::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        let root = StagingDirectory::beside(&env::temp_dir().join("alone.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let now = AtomicU64::new(0);
+        let drives = [[true; 4], [false; 4], [true, true, false, false]];
+        // Also for a drive whose locks only some of them can use.
+        for savers in drives {
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                for has_locks in savers {
+                    let (path, now) = (&path, &now);
+                    scope.spawn(move || {
+                        let (mut tries, mut saves) = (0, 0);
+                        // Most tries fail, because another thread holds the lock.
+                        while tries < 3_000 || saves < 25 {
+                            tries += 1;
+                            if let Ok(_alone) = replace_alone(path, has_locks) {
+                                assert_eq!(now.fetch_add(1, SeqCst), 0);
+                                std::thread::yield_now();
+                                now.fetch_sub(1, SeqCst);
+                                saves += 1;
+                            } else {
+                                std::thread::yield_now();
+                            }
+                            // A lock that stays behind would keep everybody out from then on.
+                            let waited = start.elapsed();
+                            assert!(
+                                waited < Duration::from_secs(30),
+                                "{saves} saves of {savers:?}"
+                            );
+                        }
+                    });
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// This is not the ordinary case of two saves at once, which the test above is about. Somebody
+    /// else moves the lock of a running save away. Nothing can prevent that, and then a second save
+    /// does not know of the first. But a third one has to know of the second.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_whose_lock_was_moved_away_leaves_the_lock_of_another_one() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("moved-lock.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let lock = root.0.join(".games.pgn.zobrist-lock");
+        for locks in 0..4 {
+            let [first, second] = [locks & 1 == 0, locks & 2 == 0];
+            let ended = replace_alone(&path, first)?;
+            fs::rename(&lock, root.0.join(format!("moved {locks}")))?;
+            let running = replace_alone(&path, second)?;
+            drop(ended);
+            for third in [true, false] {
+                assert!(
+                    replace_alone(&path, third).is_err(),
+                    "{first} {second} {third}"
+                );
+            }
+            drop(running);
+            assert!(!lock.try_exists()?);
+        }
+        Ok(())
+    }
+
+    /// Windows lets nobody near the lock while it is in use.
+    #[cfg(unix)]
+    #[test]
+    fn what_somebody_puts_at_the_name_of_a_lock_in_use_stays_there() -> io::Result<()> {
+        type Put<'a> = &'a dyn Fn() -> io::Result<()>;
+
+        let root = StagingDirectory::beside(&env::temp_dir().join("lock-in-use.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let lock = root.0.join(".games.pgn.zobrist-lock");
+        let notes = root.0.join("notes");
+        let into_it: Put<'_> = &|| fs::write(&lock, "my notes");
+        let in_its_place: Put<'_> = &|| {
+            fs::write(&notes, "my notes")?;
+            fs::rename(&notes, &lock)
+        };
+        let after_it: Put<'_> = &|| {
+            fs::rename(&lock, root.0.join("moved"))?;
+            in_its_place()
+        };
+        for (has_locks, put) in [(true, into_it), (true, in_its_place), (false, after_it)] {
+            let running = replace_alone(&path, has_locks)?;
+            put()?;
+            drop(running);
+            assert_eq!(fs::read(&lock)?, b"my notes");
+            fs::remove_file(&lock)?;
+        }
+        let running = replace_alone(&path, false)?;
+        fs::write(lock.join("notes"), "my notes")?;
+        drop(running);
+        assert_eq!(fs::read(lock.join("notes"))?, b"my notes");
         Ok(())
     }
 
@@ -1659,7 +2145,7 @@ mod tests {
         let whole = games(&whole)?;
         assert_eq!(
             whole,
-            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap())
+            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap().game)
         );
         for first in 1..5 {
             let path = root.0.join(format!("{first}.zobrist"));
@@ -1672,6 +2158,59 @@ mod tests {
             );
             assert_eq!(games(&path)?, whole);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn checking_a_batch_does_not_read_the_same_blocks_for_every_game() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("batch-reads.zobrist"))?;
+        let path = root.0.join("games");
+        DatabaseWriter::create(&path)?.finish()?;
+        let earlier = Database::open(&path).map_err(OpenError::into_io)?;
+        // The new games span several index blocks and list pages. Each also refers back
+        // to the first tag value, even after the later values fill several blocks.
+        let count = 512;
+        let mut batch = PgnBatch::new()?;
+        for game in 0..count {
+            batch.push(&format!(
+                "[White \"Ada\"]\n[GameId \"{game:0128}\"]\n[Result \"1-0\"]\n\n\
+                 1. e4 {{Note {game}}} (1. d4 d5) e5 1-0\n"
+            ))?;
+        }
+        let key = GameKey(&[("GameId", WHOLE)]);
+        let report = batch.add_new_to_database(&path, Some(earlier.id()), key, |_| Ok(()))?;
+        assert_eq!(report.added, count);
+        let mut written = Database::open(&path).map_err(OpenError::into_io)?;
+        let opened = written.source.bytes_read.load(Ordering::Relaxed);
+        let mut games = 0;
+        verify_growth(
+            &earlier,
+            &written,
+            None,
+            &Unused::default(),
+            count,
+            |game| {
+                let id = format!("{games:0128}");
+                games += 1;
+                game.tag("GameId") == Some(id.as_str())
+            },
+        )?;
+        assert_eq!(games, count);
+        let read = written.source.bytes_read.load(Ordering::Relaxed) - opened;
+        // Allow several blocks per group of indexed games, even at part boundaries.
+        let groups = count.div_ceil(crate::index_file::BLOCK_GAMES);
+        assert!(read < groups * 12 * BLOCK as u64, "{read} bytes");
+        let mut reader = Database::open(&path).map_err(OpenError::into_io)?;
+        let mut stored = written.games().map_err(OpenError::into_io)?;
+        for index in 0..count {
+            let number = NonZeroU64::MIN.saturating_add(index);
+            let expected = stored.next().unwrap().map_err(OpenError::into_io)?;
+            assert_eq!(
+                reader.game(number).map_err(OpenError::into_io)?,
+                Some(expected)
+            );
+        }
+        assert!(stored.next().is_none());
         Ok(())
     }
 

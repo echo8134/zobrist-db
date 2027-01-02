@@ -4,9 +4,9 @@ Noticed by: several_database
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -829,6 +829,12 @@ fn publish_replacement(
-             return Err(changed_collection());
-         }
+@@ -975,6 +975,12 @@ fn publish_replacement(
+     if !is_unchanged(path, source, original)? {
+         return Err(changed_collection());
      }
 +    if std::time::SystemTime::now()
 +            .duration_since(std::time::UNIX_EPOCH)
