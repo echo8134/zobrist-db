@@ -540,7 +540,9 @@ fn an_export_reports_a_line_break_and_keeps_the_whole_tag() -> io::Result<()> {
     let report = export_pgn(&mut database, &target, &PendingWrite::default())?;
     assert_eq!(report.games, 1);
     let text = fs::read(&target)?;
-    assert_eq!(pgn::read_single_game(&text), Some(game("A\\ ")));
+    let parsed = pgn::read_single_game(&text).unwrap();
+    assert!(parsed.left_out.is_empty());
+    assert_eq!(parsed.game, game("A\\ "));
     assert_eq!(read(&path).unwrap(), [original]);
     assert_eq!(report.problems, 1);
     assert_eq!(
@@ -3770,7 +3772,7 @@ fn a_trailing_space_is_part_of_a_tag_value() -> Result<(), Box<dyn Error>> {
 fn repeated_symbols_survive_storage() -> Result<(), Box<dyn Error>> {
     let directory = Directory::new("repeated-symbols")?;
     let path = directory.0.join("games");
-    let game = pgn::read_single_game(b"1. e4 $10 $10 *").unwrap();
+    let game = pgn::read_single_game(b"1. e4 $10 $10 *").unwrap().game;
     assert_eq!(
         game.steps()
             .next()
@@ -3792,7 +3794,8 @@ fn a_capture_promoting_to_a_rook_keeps_its_move_code() {
     let directory = Directory::new("promotion-code").unwrap();
     let path = directory.0.join("game");
     let game = pgn::read_single_game(b"[FEN \"1r5k/P7/8/8/8/8/8/4K3 w - - 0 1\"]\n\n1. axb8=R+ *")
-        .unwrap();
+        .unwrap()
+        .game;
     store(&path, &[game]).unwrap();
     let bytes = fs::read(path).unwrap();
     let segment = number(&bytes, 12) + 68;
@@ -3913,7 +3916,9 @@ fn games_are_added_only_once_the_name_of_the_file_is_on_the_disk() -> io::Result
     let directory = Directory::new("unsynced-name")?;
     let path = directory.0.join("games");
     let text = "[Site \"new\"]\n\n1. e4 1-0\n";
-    let game = pgn::read_single_game(text.as_bytes()).expect("a valid game");
+    let game = pgn::read_single_game(text.as_bytes())
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     let before = fs::read(&path)?;
     let id = Some(Database::open(&path).map_err(io::Error::other)?.id());
@@ -3945,7 +3950,9 @@ fn games_that_are_there_already_are_on_the_disk_before_they_are_skipped() -> io:
     let directory = Directory::new("unsynced-games")?;
     let path = directory.0.join("games");
     let text = "[Site \"new\"]\n\n1. e4 1-0\n";
-    let game = pgn::read_single_game(text.as_bytes()).expect("a valid game");
+    let game = pgn::read_single_game(text.as_bytes())
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     let id = Some(Database::open(&path).map_err(io::Error::other)?.id());
     let copy = || copy_games(std::slice::from_ref(&game), &path, &PendingWrite::default());
@@ -3980,7 +3987,9 @@ fn games_are_added_through_a_link() -> io::Result<()> {
     store(&path, &[])?;
     std::os::unix::fs::symlink(&path, &link)?;
     for (count, moves) in ["1. e4 *\n", "1. d4 *\n"].into_iter().enumerate() {
-        let game = pgn::read_single_game(moves.as_bytes()).expect("a valid game");
+        let game = pgn::read_single_game(moves.as_bytes())
+            .expect("a valid game")
+            .game;
         assert_eq!(
             copy_games(&[game], &link, &PendingWrite::default())?.added,
             1
@@ -4001,7 +4010,9 @@ fn a_pgn_file_that_has_the_same_bytes_is_saved_again() -> io::Result<()> {
     let root = directory.0.join("states");
     fs::create_dir(&root)?;
     fs::write(&path, "1. d4 *\n")?;
-    let game = pgn::read_single_game(b"1. e4 *\n").expect("a valid game");
+    let game = pgn::read_single_game(b"1. e4 *\n")
+        .expect("a valid game")
+        .game;
     let history = || PgnHistory {
         root: &root,
         captured_at: 1_767_346_200,
@@ -4032,7 +4043,9 @@ fn games_are_added_in_a_folder_that_cannot_be_opened() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     let directory = Directory::new("closed-folder")?;
     let path = directory.0.join("games");
-    let game = pgn::read_single_game(b"1. e4 1-0\n").expect("a valid game");
+    let game = pgn::read_single_game(b"1. e4 1-0\n")
+        .expect("a valid game")
+        .game;
     store(&path, std::slice::from_ref(&game))?;
     fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o111))?;
     let added = append_database_game(&path, &game);

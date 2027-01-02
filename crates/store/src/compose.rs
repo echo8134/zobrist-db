@@ -1649,7 +1649,7 @@ mod tests {
         let whole = games(&whole)?;
         assert_eq!(
             whole,
-            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap())
+            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap().game)
         );
         for first in 1..5 {
             let path = root.0.join(format!("{first}.zobrist"));

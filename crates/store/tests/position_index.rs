@@ -2212,7 +2212,9 @@ fn copies_with_only_a_utc_date_count_once_across_an_earlier_and_a_new_index() {
 fn every_game_matches(test: &str, pgn: &[u8], condition: Condition) -> Result<()> {
     let directory = Directory::new(test)?;
     let path = directory.0.join("games");
-    let game = zobrist_core::pgn::read_single_game(pgn).ok_or("invalid game fixture")?;
+    let game = zobrist_core::pgn::read_single_game(pgn)
+        .ok_or("invalid game fixture")?
+        .game;
     let query = GameQuery {
         conditions: vec![condition],
         ..GameQuery::default()
@@ -2257,7 +2259,9 @@ fn an_average_half_a_point_below_the_limit_does_not_qualify() -> Result<()> {
     let path = directory.0.join("games");
     let games = [1999, 2000].map(|rating| {
         let pgn = format!("[WhiteElo \"{rating}\"]\n[BlackElo \"2000\"]\n\n1. e4 *");
-        zobrist_core::pgn::read_single_game(pgn.as_bytes()).unwrap()
+        zobrist_core::pgn::read_single_game(pgn.as_bytes())
+            .unwrap()
+            .game
     });
     store(&path, &games)?;
     let query = GameQuery {
@@ -2277,7 +2281,9 @@ fn a_higher_minimum_rating_changes_an_already_ordered_page() -> Result<()> {
     let path = directory.0.join("games");
     let games = [1500, 2500].map(|rating| {
         let pgn = format!("[WhiteElo \"{rating}\"]\n[BlackElo \"{rating}\"]\n\n1. e4 *");
-        zobrist_core::pgn::read_single_game(pgn.as_bytes()).unwrap()
+        zobrist_core::pgn::read_single_game(pgn.as_bytes())
+            .unwrap()
+            .game
     });
     store(&path, &games)?;
     let sources = [Database::open(&path)?];

@@ -5,7 +5,8 @@ use std::io::{self, Read};
 
 use zobrist_core::game::{Game, MainLine, Move, Steps};
 use zobrist_core::pgn::{
-    Entry, Problem, Reason, read_complete_games, read_games, read_single_game, write_game,
+    Entry, Problem, Reason, is_single_game, read_complete_games, read_games, read_single_game,
+    write_game,
 };
 use zobrist_core::rules::{CastlingRules, ChessPosition};
 
@@ -13,7 +14,7 @@ use zobrist_core::rules::{CastlingRules, ChessPosition};
 pub type Tally = BTreeMap<&'static str, usize>;
 
 /// Every kind that has to come up, so that no check passes without a case for it.
-pub const KINDS: [&str; 31] = [
+pub const KINDS: [&str; 32] = [
     "a text without a game",
     "a text with several games",
     "text between games",
@@ -44,6 +45,7 @@ pub const KINDS: [&str; 31] = [
     "a set-up position",
     "a start position of Chess960",
     "a text that is one complete game",
+    "one game with skipped text",
     "a text of several complete games",
 ];
 
@@ -232,7 +234,10 @@ fn check_written(game: &Game, before: Option<&Reason>) -> Result<(), Fault> {
         let details = format!("{problem:?}, left out: {left_out}\n{}", lossy(&written));
         return Err(("written with a problem", details));
     }
-    if problem.is_none() && read_single_game(&written).as_ref() != Some(game) {
+    if problem.is_none()
+        && !read_single_game(&written)
+            .is_some_and(|read| read.game == *game && read.left_out.is_empty())
+    {
         let details = lossy(&written);
         return Err(("written, but not one complete game", details));
     }
@@ -254,13 +259,21 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
     let is_complete = read_complete_games(text, |entry| complete.push(entry)).is_ok();
     let single = read_single_game(text);
     let is_one = is_complete && matches!(&complete[..], [Entry::Game { problem: None, .. }]);
-    if single.is_some() != is_one {
+    if single.is_some() != is_one || is_single_game(text) != is_one {
         let details = format!("single: {single:?}\ncomplete ({is_complete}): {complete:?}");
         return Err(("a single game for one strict reader only", details));
     }
     if let Some(single) = single {
         let is_listed = matches!(&listed[..],
-            [Entry::Game { game, problem: None, .. }] if **game == single);
+            [Entry::Game { game, problem: None, .. }] if **game == single.game);
+        if !matches!(&complete[..], [Entry::Game { left_out, .. }] if *left_out == single.left_out)
+        {
+            let details = format!("{single:?}\ncomplete: {complete:?}");
+            return Err(("wrong report for a single game", details));
+        }
+        if !single.left_out.is_empty() {
+            *tally.entry("one game with skipped text").or_default() += 1;
+        }
         if !is_listed {
             let details = format!("{single:?}\nlist: {all:?}");
             return Err(("another game from the reader of a single game", details));
@@ -268,7 +281,7 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
         *tally.entry("a text that is one complete game").or_default() += 1;
     }
     if is_complete {
-        if games(&complete) != listed {
+        if !same_games(text, all, &complete, &listed) {
             let details = format!("{complete:?}\nlist: {all:?}");
             return Err(("other games from the reader of complete games", details));
         }
@@ -277,6 +290,69 @@ fn check_other_readers(text: &[u8], all: &[Entry], tally: &mut Tally) -> Result<
         }
     }
     Ok(())
+}
+
+// A file keeps an unfinished tag in front of a game as separate stray text. The
+// complete reader reports it with the game. Compare the game even then, and check
+// the exact ranges and reports again with just those fragments blanked out.
+fn same_games(text: &[u8], all: &[Entry], complete: &[Entry], listed: &[&Entry]) -> bool {
+    let strict = games(complete);
+    if strict == listed {
+        return true;
+    }
+    let mut blanked = text.to_vec();
+    for (entry, file) in strict.iter().zip(listed) {
+        if entry == file {
+            continue;
+        }
+        let Entry::Game {
+            range: Some(range),
+            left_out,
+            game,
+            number,
+            problem,
+        } = entry
+        else {
+            return false;
+        };
+        let Entry::Game {
+            range: Some(other),
+            game: kept,
+            number: n,
+            problem: p,
+            ..
+        } = file
+        else {
+            return false;
+        };
+        if (game, number, problem, range.end) != (kept, n, p, other.end) {
+            return false;
+        }
+        let mut found = false;
+        for item in all {
+            if let Entry::StrayText {
+                range: part,
+                escaped: false,
+                ..
+            } = item
+                && part.start >= range.start
+                && part.end <= other.start
+            {
+                let [a, b] = [part.start, part.end].map(|i| usize::try_from(i).unwrap());
+                if blanked[a] == b'[' {
+                    found |= part.start == range.start;
+                    blanked[a..b].fill(b' ');
+                }
+            }
+        }
+        if !found || left_out.is_empty() {
+            return false;
+        }
+    }
+    let mut again = Vec::new();
+    strict.len() == listed.len()
+        && read_complete_games(&blanked[..], |entry| again.push(entry)).is_ok()
+        && games(&again) == listed
 }
 
 fn note(all: &[Entry], tally: &mut Tally) {

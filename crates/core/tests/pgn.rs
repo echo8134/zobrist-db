@@ -1895,7 +1895,9 @@ fn a_line_break_in_a_stored_tag_becomes_one_space() {
     ] {
         let mut text = Vec::new();
         pgn::write_game(&game(stored), &mut text).unwrap();
-        assert_eq!(pgn::read_single_game(&text), Some(game(expected)));
+        let read = pgn::read_single_game(&text).unwrap();
+        assert!(read.left_out.is_empty());
+        assert_eq!(read.game, game(expected));
         let mut partial = Vec::new();
         pgn::write_game_partly(&game(stored), &mut partial).unwrap();
         assert_eq!(partial, text);
@@ -2136,7 +2138,9 @@ fn keeps_a_damaged_empty_game_and_the_moves_that_a_bad_fen_would_hide() {
     pgn::write_game(&game, &mut output).unwrap();
     let start = WrittenPosition::start();
     assert_eq!(output, format!("[FEN \"{start}\"]\n\n1. e4 *\n").as_bytes());
-    assert_eq!(pgn::read_single_game(&output), Some(game));
+    let read = pgn::read_single_game(&output).unwrap();
+    assert!(read.left_out.is_empty());
+    assert_eq!(read.game, game);
 }
 
 #[test]

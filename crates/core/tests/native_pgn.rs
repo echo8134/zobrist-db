@@ -23,7 +23,7 @@ fn left_out(entries: &[Entry]) -> Vec<String> {
 #[test]
 fn preserves_escaped_backslashes_before_a_quote() {
     let source = br#"[Event "a\\\"b"] 1. e4 *"#;
-    let game = pgn::read_single_game(source).unwrap();
+    let game = pgn::read_single_game(source).unwrap().game;
     assert_eq!(game.tag("Event"), Some(r#"a\"b"#));
 }
 
@@ -121,7 +121,7 @@ fn reports_a_partial_draw_and_does_not_take_it_as_a_complete_result() {
 #[test]
 fn reads_long_castling_with_unicode_dashes() {
     let source = "[FEN \"4k3/8/8/8/8/8/8/R3K3 w Q - 0 1\"] 1. 0–0—0 *";
-    let game = pgn::read_single_game(source.as_bytes()).unwrap();
+    let game = pgn::read_single_game(source.as_bytes()).unwrap().game;
     assert_eq!(game.steps().next().unwrap().notation(), "O-O-O");
 }
 
@@ -214,7 +214,10 @@ fn a_leading_zero_does_not_hide_a_result() {
     ] {
         let source = format!("1. e4 {marker}");
         assert_eq!(
-            pgn::read_single_game(source.as_bytes()).unwrap().result(),
+            pgn::read_single_game(source.as_bytes())
+                .unwrap()
+                .game
+                .result(),
             expected
         );
     }
@@ -289,7 +292,7 @@ fn a_marked_tag_line_ends_a_line_comment_or_annotation() {
 fn does_not_take_castling_or_a_move_from_a_broken_number() {
     for word in ["10-0", "101-0", "31-e5", "31-daga2", "71/2-1/2"] {
         let source = format!("1. e4 {word} *");
-        let game = pgn::read_single_game(source.as_bytes()).unwrap();
+        let game = pgn::read_single_game(source.as_bytes()).unwrap().game;
         assert_eq!(game.steps().count(), 1, "{word}");
     }
 }
@@ -315,7 +318,7 @@ fn a_second_bracket_after_an_unquoted_tag_stays_in_the_tag_section() {
 #[test]
 fn a_mark_before_a_tag_acts_as_a_line_break_even_inside_text() {
     let text = "[Event \"A\u{feff}[White \"B\"] 1. e4 {one\u{feff}[two} *";
-    let game = pgn::read_single_game(text.as_bytes()).unwrap();
+    let game = pgn::read_single_game(text.as_bytes()).unwrap().game;
     assert_eq!(game.tag("Event"), Some("A"));
     assert_eq!(game.tag("White"), Some("B"));
     assert_eq!(
@@ -366,9 +369,41 @@ fn reads_the_mark_for_check_or_mate_behind_castling_in_digits() {
 #[test]
 fn a_mark_at_the_start_of_a_comment_line_adds_no_second_line_break() {
     let source = "e4 {one\n\u{feff}[two} *";
-    let game = pgn::read_single_game(source.as_bytes()).unwrap();
+    let game = pgn::read_single_game(source.as_bytes()).unwrap().game;
     assert_eq!(
         game.steps().next().unwrap().node().comments_after(),
         ["one\n[two"]
     );
+}
+
+#[test]
+fn single_game_reports_text_missing_from_the_written_game() {
+    let moves = "1. e4 e5 2. Nf3 Nc6 3. Bb5 *";
+    let cases = [
+        (
+            "[White Carlsen]\n[Black \"Caruana\"]\n\n1. e4 e5 *",
+            "[Black \"Caruana\"]\n\n1. e4 e5 *",
+        ),
+        ("1. e4 ; a good} move\n e5 *", "1. e4 e5 *"),
+        ("1. e4 e5 2. Nf3 Nc6 +/- 3. Bb5 *", moves),
+        ("1. e4 e5 2. Nf3 Nc6 with a good game 3. Bb5 *", moves),
+        ("1. e4\n% extra\n e5 *", "1. e4 e5 *"),
+    ];
+    for (source, kept) in cases {
+        assert!(pgn::is_single_game(source.as_bytes()));
+        let parsed = pgn::read_single_game(source.as_bytes()).unwrap();
+        let clean = pgn::read_single_game(kept.as_bytes()).unwrap();
+        assert_eq!(parsed.game, clean.game);
+        assert!(clean.left_out.is_empty());
+        assert!(!parsed.left_out.is_empty(), "{source}");
+        let entries = read(source.as_bytes()).unwrap();
+        assert_eq!(left_out(&entries), [parsed.left_out.to_string()]);
+    }
+}
+
+#[test]
+fn a_tag_fragment_before_a_single_game_is_reported_with_it() {
+    let parsed = pgn::read_single_game(b"[\n0-1").unwrap();
+    assert_eq!(parsed.game.result(), Outcome::BlackWin);
+    assert_eq!(parsed.left_out.to_string(), "skipped text \"[\"");
 }

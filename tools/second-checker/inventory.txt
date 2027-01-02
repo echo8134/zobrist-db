@@ -85,7 +85,8 @@ games variant core::pgn::Entry Game Game.field.number Game.field.game Game.field
 -error variant core::pgn::Reason IllegalMove AmbiguousMove UnreadableMove AnnotationWithoutMove VariationWithoutMove VariationTooDeep InvalidFen UnreadableTagLine UnclosedComment CommentTooLong GameTooLong SkippedText
 notation fn core::pgn is_single_game read_export_record write_game_partly
 games fn core::pgn read_complete_games read_games read_single_game write_game
-games struct core::pgn LeftOut
+games struct core::pgn SingleGame LeftOut
+games structfield core::pgn::SingleGame game left_out
 games method core::pgn::LeftOut is_empty
 -error struct core::pgn MoveText
 -error structfield core::pgn::MoveText text number side

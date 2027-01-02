@@ -48,6 +48,10 @@ def notation(t):
                 observed = observed.partition("\n")[2]
             games(t, f"{kind} {source}", observed, [expected or source])
             tried[area]+=1
+    single=observe(t,"parse","single",data=b"1. e4 note e5 *")
+    accepted,report,game=single.split("\n",2)
+    compare([accepted, report],["true",'left out skipped text "note"'],"single game with skipped text")
+    games(t,"single game with skipped text",game,["1. e4 e5 *"])
     escaped=observe(t,"parse","file",data=b"% extra\n1. e4 {} *\n\n% ignored\n1. d4 *\n")
     compare(escaped.splitlines().count("escaped"),2,"escaped lines")
     games(t,"escaped and empty comment",escaped.replace("escaped\n",""),["1. e4 {} *","1. d4 *"])

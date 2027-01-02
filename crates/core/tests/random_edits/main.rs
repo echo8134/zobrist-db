@@ -97,7 +97,7 @@ fn read(source: &str) -> Option<Game> {
         }
     })
     .unwrap();
-    refused.or_else(|| read_single_game(source.as_bytes()))
+    refused.or_else(|| read_single_game(source.as_bytes()).map(|read| read.game))
 }
 
 /// Games with a comment as long as possible. Without the variation beside it, or as the main line,
