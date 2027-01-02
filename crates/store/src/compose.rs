@@ -871,7 +871,7 @@ fn publish_replacement(
 /// Puts the prepared file in the place of the original one. What another program has saved there
 /// since the last check goes back to its place, and then this returns `false`. Where two files
 /// cannot be exchanged, it does nothing and returns `None`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(super) fn take_place(
     staging: &StagingDirectory,
     prepared: &Path,
@@ -884,7 +884,7 @@ pub(super) fn take_place(
 }
 
 /// As for [`take_place`]. Tests can let the exchange fail or save something before it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn take_place_by(
     staging: &StagingDirectory,
     prepared: &Path,
@@ -946,7 +946,9 @@ fn take_place_by(
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// macOS can exchange two files too. But if anything opens the file at that moment, its name can go
+/// on opening the earlier one, and it can seem to be missing. A rename does neither.
+#[cfg(not(target_os = "linux"))]
 pub(super) fn take_place(
     _staging: &StagingDirectory,
     _prepared: &Path,
@@ -1253,7 +1255,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("gap.zobrist"))?;
@@ -1394,7 +1396,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_replaced_file_of_a_stopped_program_is_removed_by_the_next_save() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("stopped.zobrist"))?;
@@ -1427,7 +1429,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_another_program_saved_outlives_a_failure_between_the_exchanges() -> io::Result<()> {
         let root = StagingDirectory::beside(&env::temp_dir().join("between.zobrist"))?;
