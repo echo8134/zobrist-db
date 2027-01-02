@@ -4,7 +4,7 @@ use std::{mem, ops::Deref};
 
 use crate::rules::{ChessMove, ChessPosition, Coordinates, Piece, Square, WrittenPosition};
 
-use crate::comment::Evaluation;
+use crate::comment::{Evaluation, unix_line_ends};
 use crate::ending::Ending;
 use crate::game::{
     AnnotationSymbol, Game, GameBuilder, Line, MAX_VARIATION_DEPTH, MainLine, Move, MoveError,
@@ -706,7 +706,7 @@ impl GameEditor {
     /// Replaces the visible text at the current place and adds any shapes in the new text.
     /// Recorded times and evaluations stay.
     pub fn set_comment(&mut self, text: &str) -> Result<(), AnnotationError> {
-        let text = text.trim();
+        let text = &*unix_line_ends(text.trim());
         validate_comment(text).map_err(|_| AnnotationError::InvalidComment)?;
         self.change(|state| {
             state.edit_comment(|replaced, mut shapes| {
@@ -746,7 +746,7 @@ impl GameEditor {
         before: bool,
         index: Option<usize>,
     ) -> Result<(), AnnotationError> {
-        let text = text.trim();
+        let text = &*unix_line_ends(text.trim());
         validate_comment(text).map_err(|_| AnnotationError::InvalidComment)?;
         // The inline field cannot display commands, so a paste must not change hidden data.
         if crate::comment::MoveReadings::default().read_comment(text) != text {
@@ -808,7 +808,7 @@ impl GameEditor {
     /// Marks a move of the main line as a novelty and tells about it in a comment of its own, in
     /// one undo step. What the move already has stays. `ply` counts the moves before it.
     pub fn mark_novelty(&mut self, ply: usize, comment: &str) -> Result<(), AnnotationError> {
-        let comment = comment.trim();
+        let comment = &*unix_line_ends(comment.trim());
         validate_comment(comment).map_err(|_| AnnotationError::InvalidComment)?;
         self.change(|state| {
             let MainLine::Moves(line) = &mut state.game.main_line else {

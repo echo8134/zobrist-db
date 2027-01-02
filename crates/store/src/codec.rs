@@ -1198,7 +1198,8 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::thread;
 
-    use zobrist_core::game::GameBuilder;
+    use zobrist_core::game::{GameBuilder, Outcome};
+    use zobrist_core::pgn::read_single_game;
     use zobrist_core::rules::ChessPosition;
 
     use super::{
@@ -1295,6 +1296,27 @@ mod tests {
         );
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_stored_comment_with_windows_line_ends_equals_the_one_in_a_pgn() {
+        let text = "one\r\ntwo\rthree";
+        let mut bytes = vec![COMMENT];
+        write_number(&mut bytes, text.len() as u64);
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.push(END_GAME);
+        let mut builder = GameBuilder::new(Vec::new(), ChessPosition::default());
+        read_annotations(
+            &mut bytes.as_slice(),
+            &mut io::Read::take(io::empty(), 0),
+            &mut builder,
+        )
+        .unwrap();
+        let pgn = format!("{{{text}}} *");
+        assert_eq!(
+            Some(builder.finish(Outcome::Unknown)),
+            read_single_game(pgn.as_bytes())
+        );
     }
 
     #[test]
