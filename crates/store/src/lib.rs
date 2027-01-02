@@ -462,8 +462,10 @@ impl Database {
     ///
     /// The header and the end of the file have to name the newest state as a finished save leaves
     /// them, or as a crash does. If only they are damaged, all games can still be read too, and
-    /// the next save that adds a game writes them again. The same holds for the whole state before the
-    /// newest one, which only a crash in the next save needs.
+    /// the next save that adds a game writes them again.
+    ///
+    /// The state before the newest one has to be whole too. Only a crash during the newest save needed
+    /// it, so after the next save only its record still counts.
     pub fn verify(&self) -> Result<(), OpenError> {
         self.verify_saves()?;
         self.verify_places()
