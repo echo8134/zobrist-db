@@ -1,0 +1,18 @@
+Where files cannot be exchanged, a database is unlocked before the new file takes its place.
+Noticed by: stopped_replace_no_exchange
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -870,7 +870,10 @@ fn publish_replacement(
+     match placed {
+         Some(true) => Ok(()),
+         Some(false) => Err(changed_collection()),
+-        None => fs::rename(prepared, path),
++        None => {
++            source.unlock()?;
++            fs::rename(prepared, path)
++        }
+     }
+ }
+ 
