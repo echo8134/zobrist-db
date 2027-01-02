@@ -133,3 +133,41 @@ pub fn export_pgn(
     })?;
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DatabaseWriter, StagingDirectory};
+    use std::sync::atomic::Ordering;
+    use std::{env, fs};
+    use zobrist_core::game::{GameBuilder, Outcome};
+    use zobrist_core::rules::ChessPosition;
+
+    /// Nobody waits for a large export that nothing can come of.
+    #[test]
+    fn an_export_reads_no_game_while_a_lock_is_in_its_way() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("locked-export.pgn"))?;
+        let [source, target, lock] =
+            ["source", "games.pgn", ".games.pgn.zobrist-lock"].map(|name| root.0.join(name));
+        let mut writer = DatabaseWriter::create(&source)?;
+        let game = GameBuilder::new(Vec::new(), ChessPosition::default());
+        writer.push(&game.finish(Outcome::Unknown))?;
+        writer.finish()?;
+        let mut database = Database::open(&source).map_err(io::Error::other)?;
+        let opened = database.source.bytes_read.load(Ordering::Relaxed);
+        let mut refused = |said: &str| {
+            let error = export_pgn(&mut database, &target, &PendingWrite::default()).unwrap_err();
+            assert!(error.to_string().contains(said), "{error}");
+            assert_eq!(database.source.bytes_read.load(Ordering::Relaxed), opened);
+        };
+        let save = replace_alone(&target, true)?;
+        refused("Another program is saving a file with this name.");
+        drop(save);
+        fs::write(&lock, "my notes")?;
+        refused("is in the way");
+        fs::remove_file(&lock)?;
+        export_pgn(&mut database, &target, &PendingWrite::default())?;
+        assert_eq!(fs::read_dir(&root.0)?.count(), 2);
+        Ok(())
+    }
+}
