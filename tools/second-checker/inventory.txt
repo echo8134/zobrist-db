@@ -60,6 +60,7 @@ notation associatedconstant core::game::AnnotationSymbol NOVELTY
 games struct core::game Counts
 games structfield core::game::Counts main_line_moves variations comments
 games struct core::game Game
+-indirect method core::game::Game size
 games method core::game::Game tags tag start_position main_line result counts
 editing method core::game::Game citation
 notation method core::game::Game steps
