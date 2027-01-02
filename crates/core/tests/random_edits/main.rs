@@ -38,9 +38,7 @@ const EDITS_OF_A_GAME: usize = 120;
 const EDITS_OF_A_DEEP_GAME: usize = 40;
 
 /// The games that the edits start from and take notes and lines from. A very deep one is added,
-/// which the one with a late comment meets in its deepest line. None has an empty comment behind a
-/// variation, because such a comment moves to the move before it once the variation is deleted
-/// and the game is written and read.
+/// which the one with a late comment meets in its deepest line.
 const SOURCES: [&str; 11] = [
     "*\n",
     "[Event \"Open\"]\n[Site \"?\"]\n[Site \"Home\"]\n[Date \"2024.02.29\"]\n[Round \"1\"]\n[White \"Ada\"]\n\
@@ -57,8 +55,8 @@ const SOURCES: [&str; 11] = [
      {One} {[%clk 0:05:07]} {} {two [%csl Ra1,Bh8]} 1/2-1/2\n",
     "1. e4 -- 2. d4 {passed} (2. Nf3 -- 3. Ng1) 2... -- {} {[%csl Ge4,x] [%clk  0:05:07 ]} 0-1\n",
     "1. e4 (1. d4 (1. Nc3) (1. b3 e5) 1... d5 2. c4) (1. e4 {again} e5 2. Nf3 (2. Nc3) 2... Nc6) (1. d4 d5 2. Nf3 (2. c4 \
-     e6)) 1... c5 (1... e5 2. f4) *\n",
-    "1. d4 (1. e4 (1. c4) (1. Nf3)) (1. f4 (1. g3)) (1. b3 e5) 1... d5 (1... Nf6 (1... e6) \
+     e6) {} 2... Nf6) {} {or} {} 1... c5 (1... e5 2. f4) *\n",
+    "1. d4 (1. e4 (1. c4) (1. Nf3)) (1. f4 (1. g3) {} 1... f5) (1. b3 e5) 1... d5 (1... Nf6 (1... e6) \
      (1... f5)) (1... c5 2. d5) 2. c4 (2. Nf3 (2. Bf4 (2. e3)) (2. Nc3)) (2. g3 c6) 2... e6 *\n",
     "1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 {[%eval +0.35]} (3. e4 e5) Nf6 4. Ng1 Ng8 *\n",
     "1. e4 e5 2. Nc3 a6 3. h4 {late} (3. a3) 3... d5 (3... a5 4. Nf3 (4. b3) 4... Nc6) 4. d4 *\n",

@@ -843,6 +843,50 @@ fn promotion_preserves_comments_and_sibling_variations() -> io::Result<()> {
     )
 }
 
+/// PGN has no place for it between two moves with nothing else between them.
+#[test]
+fn a_comment_without_text_goes_with_the_last_variation_in_front_of_it() -> io::Result<()> {
+    type Change = fn(&mut GameEditor, &Place) -> Result<(), EditVariationError>;
+    let changes: [(Change, &str, &str); 5] = [
+        (
+            GameEditor::delete_variation_at,
+            "1. e4 (1. d4) {} {good} {} 1... e5 *",
+            "1. e4 {[%zobrist before] good} 1... e5 *\n",
+        ),
+        (
+            GameEditor::delete_variation_at,
+            "1. e4 (1. d4) (1. c4) {} 1... e5 *",
+            "1. e4 (1. c4) {} 1... e5 *\n",
+        ),
+        (
+            GameEditor::promote_at,
+            "1. e4 (1. d4) {} 1... e5 *",
+            "1. d4 (1. e4 e5) *\n",
+        ),
+        (
+            GameEditor::promote_at,
+            "1. e4 (1. d4 (1. c4) {} 1... d5) {} 1... e5 *",
+            "1. d4 (1. e4 e5) (1. c4) {} 1... d5 *\n",
+        ),
+        (
+            |editor, _| {
+                let notes = open("1. d4 (1. e4) {} 1... d5 *").unwrap();
+                assert_eq!(editor.add_notes(notes.game()), Ok(false));
+                Ok(())
+            },
+            "1. e4 (1. d4 d5) *",
+            "1. e4 (1. d4 d5) *\n",
+        ),
+    ];
+    for (change, before, after) in changes {
+        let mut editor = open(before)?;
+        change(&mut editor, &Place(vec![1])).unwrap();
+        assert_state(&editor, &[], after)?;
+        assert_eq!(open(after)?.game(), editor.game(), "{before}");
+    }
+    Ok(())
+}
+
 #[test]
 fn promotion_swaps_only_two_choices_among_first_move_variations() -> io::Result<()> {
     let mut editor = open(FIRST_MOVE_VARIATIONS)?;

@@ -1311,7 +1311,8 @@ impl EditorState {
             return Err(EditVariationError::TooDeep);
         }
 
-        let old_rest = outer.line.rest.split_off(outer.index);
+        let mut old_rest = outer.line.rest.split_off(outer.index);
+        drop_empty_comments(old_rest.first_mut());
         let replaced = outer.line.last_mut();
         let mut alternatives = mem::take(&mut replaced.variations);
         let promoted = &mut alternatives[slot];
@@ -1347,6 +1348,9 @@ impl EditorState {
             .nth(outer.index)
             .ok_or(EditVariationError::NoVariation)?;
         let removed = replaced.variations.remove(slot);
+        if replaced.variations.is_empty() {
+            drop_empty_comments(outer.line.rest.get_mut(outer.index));
+        }
         if self.place.0.starts_with(&target.0[..ply])
             && let Some(choice) = self.place.0.get_mut(ply)
             && *choice >= target.0[ply]
@@ -1447,6 +1451,14 @@ fn add_shapes(shapes: &mut Shapes, additions: &Shapes) {
     }
     for &arrow in additions.arrows() {
         shapes.add_arrow(arrow);
+    }
+}
+
+/// Drops the comments without text before a move that no longer stands behind a variation. PGN has
+/// no place for them there.
+fn drop_empty_comments(next: Option<&mut Node>) {
+    if let Some(node) = next {
+        node.comments_before.retain(|comment| !comment.is_empty());
     }
 }
 
