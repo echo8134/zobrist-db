@@ -1226,10 +1226,17 @@ fn create_lock(new: &fs::OpenOptions, lock: &Path) -> io::Result<File> {
             return created;
         }
         match fs::symlink_metadata(lock) {
-            Ok(found) if found.is_file() => return Err(io::ErrorKind::WouldBlock.into()),
+            Ok(found) if found.is_file() => {
+                eprintln!("LOOK create denied, the name is there");
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound && more_tries.next().is_some() => {}
-            _ => return created,
+            other => {
+                let other = other.map(|_| ()).map_err(|error| error.raw_os_error());
+                eprintln!("LOOK RAW 5 create denied, then the look says {other:?}, tries left {more_tries:?}");
+                return created;
+            }
         }
     }
 }
@@ -1245,7 +1252,11 @@ fn take_over_lock(
     lock: &Path,
 ) -> io::Result<File> {
     // A file with content belongs to somebody else.
-    if !is_empty_file(lock)? {
+    let look = is_empty_file(lock);
+    if look.as_ref().is_err_and(is_denied_by_windows) {
+        eprintln!("LOOK RAW 5 the look for an empty file is denied");
+    }
+    if !look? {
         return Err(in_the_way(lock));
     }
     let opened = match options.open(lock) {
