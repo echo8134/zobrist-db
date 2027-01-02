@@ -684,9 +684,6 @@ impl<'a> Search<'a> {
                 Some(arrived) => disk.bytes(id, arrived),
                 None => disk.bytes(id, &random(disk, id, &mut numbers)),
             });
-            // The library leaves the name of the app's data folder to the app.
-            let refused = told.1.iter().any(|refusal| refusal.number.is_some());
-            let warned = warned || refused && find(names, "data").is_none();
             if let Some(problem) = self.go_on(&tree, step, warned, order)? {
                 self.fault(disk, order, files, allowed, told, &problem);
             }

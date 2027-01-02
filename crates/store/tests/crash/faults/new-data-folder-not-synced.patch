@@ -1,0 +1,15 @@
+The name of a new data folder is not synced.
+Noticed by: unsynced_folder_history
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -155,7 +155,7 @@
+                 #[cfg(unix)]
+                 if !parent.try_exists().map_err(failed)? {
+                     std::path::absolute(root)
+-                        .and_then(|root| create_folder(&root))
++                        .and_then(|root| fs::create_dir_all(root))
+                         .map_err(failed)?;
+                 }
+                 fs::create_dir_all(&parent).map_err(failed)?;

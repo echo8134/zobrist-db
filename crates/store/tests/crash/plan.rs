@@ -25,8 +25,8 @@ const OTHER: &str = "other.zobrist";
 pub const PGN: &str = "club.pgn";
 /// A symbolic link to the database, in the folder above that of the player.
 pub const LINK: &str = "link.zobrist";
-/// Where the history of PGN files lies.
-pub const DATA: &str = "data";
+/// Where the history of PGN files lies. The library creates both folders.
+pub const DATA: &str = "data/app";
 
 /// What a file of the player has to hold.
 #[derive(Clone, PartialEq)]
