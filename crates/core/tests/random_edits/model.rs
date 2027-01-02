@@ -393,6 +393,25 @@ impl State {
         Ok((id, is_new))
     }
 
+    /// Goes along a line to its end, in the copies of its moves that hold the longest part of it,
+    /// and plays the moves that are missing.
+    fn follow_line(&mut self, moves: &[Coordinates]) -> Result<(), PlayError> {
+        let mut position = self.position();
+        let mut line = Vec::new();
+        for coordinates in moves {
+            let played = coordinates.to_move(&position);
+            let played = Move::Legal(played.ok_or(PlayError::IllegalMove)?);
+            position = after(&position, played);
+            line.push(played);
+        }
+        let known = self.game.longest_known(self.current, &line);
+        self.current = known.last().copied().or(self.current);
+        for &missing in &line[known.len()..] {
+            self.current = Some(self.game.play(self.current, missing)?.0);
+        }
+        Ok(())
+    }
+
     fn add_line(&mut self, from: Option<usize>, line: &Line) -> Result<(), AddNotesError> {
         let mut from = from;
         for note in line {
@@ -620,31 +639,14 @@ impl Model {
     pub fn add_variation(&mut self, moves: &[Coordinates]) -> Result<bool, PlayError> {
         self.edit(|state| {
             let current = state.current;
-            for &coordinates in moves {
-                state.play(coordinates)?;
-            }
+            state.follow_line(moves)?;
             state.current = current;
             Ok(())
         })
     }
 
     pub fn follow_line(&mut self, moves: &[Coordinates]) -> Result<bool, PlayError> {
-        self.edit(|state| {
-            let mut position = state.position();
-            let mut line = Vec::new();
-            for coordinates in moves {
-                let played = coordinates.to_move(&position);
-                let played = Move::Legal(played.ok_or(PlayError::IllegalMove)?);
-                position = after(&position, played);
-                line.push(played);
-            }
-            let known = state.game.longest_known(state.current, &line);
-            state.current = known.last().copied().or(state.current);
-            for &missing in &line[known.len()..] {
-                state.current = Some(state.game.play(state.current, missing)?.0);
-            }
-            Ok(())
-        })
+        self.edit(|state| state.follow_line(moves))
     }
 
     pub fn insert_game(
@@ -665,18 +667,21 @@ impl Model {
             if reached.is_none() && inserted.start != state.game.start {
                 return Err(InsertGameError::NeverMeets);
             }
-            let mut last = reached.and(state.current);
-            for node in &inserted.moves[reached.unwrap_or(0)..] {
-                if node.played == Move::Null {
-                    return Err(InsertGameError::NullMove);
-                }
-                let played = state.game.play(last, node.played);
-                let (id, is_new) = played.map_err(|_| InsertGameError::TooDeep)?;
-                if origin.is_none() && is_new {
-                    let before = last.and_then(|last| state.game.spot(last));
-                    origin = Some(before.map_or_else(Vec::new, |spot| spot.place));
-                }
-                last = Some(id);
+            let line = &inserted.moves[reached.unwrap_or(0)..];
+            let line: Vec<_> = line.iter().map(|node| node.played).collect();
+            if line.contains(&Move::Null) {
+                return Err(InsertGameError::NullMove);
+            }
+            let from = reached.and(state.current);
+            let known = state.game.longest_known(from, &line);
+            let mut last = known.last().copied().or(from);
+            if known.len() < line.len() {
+                let before = last.and_then(|last| state.game.spot(last));
+                origin = Some(before.map_or_else(Vec::new, |spot| spot.place));
+            }
+            for &missing in &line[known.len()..] {
+                let played = state.game.play(last, missing);
+                last = Some(played.map_err(|_| InsertGameError::TooDeep)?.0);
             }
             if origin.is_some() && !citation.is_empty() {
                 state.game.comments_at(last).push(citation.to_owned());

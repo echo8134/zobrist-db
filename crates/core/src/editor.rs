@@ -532,16 +532,11 @@ impl GameEditor {
     /// Adds a line from the current place as one undoable edit, keeping the board at that place.
     /// Returns false if every move already exists. A refusal leaves the game and history intact.
     pub fn add_variation(&mut self, moves: &[Coordinates]) -> Result<bool, PlayError> {
-        let mut next = self.current.clone();
-        for coordinates in moves {
-            let chess_move = coordinates
-                .to_move(&next.position)
-                .ok_or(PlayError::IllegalMove)?;
-            next.play(chess_move)?;
-        }
-        next.place.clone_from(&self.current.place);
-        next.position.clone_from(&self.current.position);
-        Ok(self.replace_state(next))
+        let (place, position) = (self.place().clone(), self.position().clone());
+        let added = self.follow_line(moves)?;
+        self.current.place = place;
+        self.current.position = position;
+        Ok(added)
     }
 
     /// Plays a line from the current place and stays at its end. Moves that the game has are only
@@ -592,19 +587,26 @@ impl GameEditor {
             next.place = Place::default();
             next.position = inserted.start_position().clone();
         }
-        let mut origin = None;
-        for step in inserted.steps().skip(reached.unwrap_or_default()) {
-            let Move::Legal(chess_move) = step.node().played() else {
-                return Err(InsertGameError::NullMove);
-            };
-            if origin.is_none() && next.choice_of(&next.place, chess_move).is_none() {
-                origin = Some(next.place.clone());
-            }
+        let line: Vec<_> = inserted
+            .steps()
+            .skip(reached.unwrap_or_default())
+            .map(|step| match step.node().played() {
+                Move::Legal(chess_move) => Ok(chess_move),
+                Move::Null => Err(InsertGameError::NullMove),
+            })
+            .collect::<Result<_, _>>()?;
+        let origin = next.longest_known(&line);
+        let (played, missing) = line.split_at(origin.0.len() - next.place.0.len());
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        next.place.clone_from(&origin);
+        for &chess_move in played {
+            next.position.play(chess_move);
+        }
+        for &chess_move in missing {
             next.play(chess_move)
                 .map_err(|_| InsertGameError::TooDeep)?;
-        }
-        if origin.is_none() {
-            return Ok(None);
         }
         let citation = inserted.citation();
         if !citation.is_empty()
@@ -615,7 +617,7 @@ impl GameEditor {
         next.place.clone_from(&self.current.place);
         next.position.clone_from(&self.current.position);
         self.replace_state(next);
-        Ok(origin)
+        Ok(Some(origin))
     }
 
     /// Adds the moves, variations, comments and symbols of another game as one undoable edit,
