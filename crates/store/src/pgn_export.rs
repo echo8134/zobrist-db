@@ -100,12 +100,23 @@ pub fn export_pgn(
     if target.symlink_metadata().is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    // A PGN file holds only the games.
-    database.verify_games().map_err(io::Error::other)?;
     let (directory, file) = task.stage(&target, |directory| {
         let file = File::create_new(directory.file(&target)?)?;
         Ok((directory, file))
     })?;
+    let has_locks = has_locks(&file)?;
+    // A game that is being saved into a new file of this name must not overwrite the export.
+    let lock = || match replace_alone(&target, has_locks) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            let problem = "Another program is saving a file with this name. Try again.";
+            Err(io::Error::other(problem))
+        }
+        alone => alone,
+    };
+    // What is in the way now would stop the export at its end.
+    drop(lock()?);
+    // A PGN file holds only the games.
+    database.verify_games().map_err(io::Error::other)?;
     let mut output = BufWriter::new(file);
     let mut export = PgnExport::new(&mut output);
     for game in database.games().map_err(io::Error::other)? {
@@ -115,14 +126,7 @@ pub fn export_pgn(
     let report = export.finish()?;
     let file = Locked(output.into_inner()?);
     file.sync_all()?;
-    // A game that is being saved into a new file of this name must not overwrite the export.
-    let _alone = match replace_alone(&target, has_locks(&file)?) {
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            let problem = "Another program is saving a file with this name. Try again.";
-            return Err(io::Error::other(problem));
-        }
-        alone => alone?,
-    };
+    let _alone = lock()?;
     drop(file);
     task.begin_publication()?;
     publish_new(&directory.file(&target)?, &target)?;
