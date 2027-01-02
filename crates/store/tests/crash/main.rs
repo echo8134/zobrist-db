@@ -434,6 +434,10 @@ tests! {
         stopped_pgn_delete "stopped/pgn-delete"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::save_at_the_last_moment {
+        stopped_last_moment "stopped/last-moment"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::stop_without_locks {
         stopped_pgn_no_locks "stopped/pgn-no-locks"
         stopped_pgn_locks_for_first "stopped/pgn-locks-for-first"

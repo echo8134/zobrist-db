@@ -11,7 +11,7 @@ use zobrist_core::pgn::{self, Entry, LeftOut, Problem, Reason};
 
 use std::sync::Arc;
 
-use crate::compose::{replace_alone, take_place};
+use crate::compose::{is_unchanged, replace_alone, take_place};
 use crate::pgn_history::{PgnHistory, SaveTarget};
 use crate::{Folder, Locked, PendingWrite, StagingDirectory, publish_new};
 
@@ -168,6 +168,7 @@ impl PgnBatch {
     /// Appends the batch after the current destination bytes in one publication.
     /// Returns the added count and any warning from recording history. An empty batch
     /// leaves both the destination and its history untouched.
+    /// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
     pub fn append_to(
         mut self,
         target: &Path,
@@ -214,6 +215,7 @@ impl PgnBatch {
 /// either function discards the staged file and leaves the target as it was.
 /// Refuses an append when the end of the target takes in the added games.
 /// Returns the number of games added and any warning about capturing the previous state.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn add_pgn_games<E: From<io::Error>>(
     target: &Path,
     history: Option<PgnHistory<'_>>,
@@ -268,6 +270,7 @@ pub fn add_pgn_games<E: From<io::Error>>(
 /// Refuses, and leaves the target as it was, when the staged file does not read back with the
 /// game as its last game. A comment or a tag line that is still open at the end of the target
 /// would take the new game in.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn add_pgn_game(
     target: &Path,
     game: &Game,
@@ -369,6 +372,7 @@ fn stage_with_added<E: From<io::Error>>(
 /// Refuses, and leaves the target as it was, when the file has no game with that number, when
 /// the reader gives that game no range, and when the staged file does not read back with the
 /// same number of games and the new game in that place.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn replace_pgn_game(
     target: &Path,
     number: NonZeroU64,
@@ -940,8 +944,8 @@ impl Staged {
         })
     }
 
-    /// Refuses when the destination is no longer the file that this version was made from, so a
-    /// change that another program made in the meantime stays. Returns as [`Self::publish_if`].
+    /// Refuses when the destination is no longer the file that this version was made from. So what
+    /// another program changed before the last check stays. Returns as [`Self::publish_if`].
     pub(super) fn publish(mut self) -> io::Result<Option<io::Error>> {
         let replaces = self.replaces.take();
         let check = |destination: &Path, file: Option<&mut File>| {
@@ -953,9 +957,14 @@ impl Staged {
     }
 
     /// The check reads the file at the destination, if there is one, and returns whether it may be
-    /// replaced. What another program saves there after that stays as well, or only what this library
-    /// saves where files cannot be exchanged. Returns why flushing the folder failed, if it did. The
-    /// file is there then, but a power cut could still undo that.
+    /// replaced. Another save with this library is refused after that until this one ends. What a
+    /// program without it saves there during the check stays as well, and this save is refused. Where
+    /// files cannot be exchanged, it is overwritten if it comes between the last look and the rename.
+    /// If there was no file at first, one that somebody else has made by then stays, except on a
+    /// drive that has neither hard links nor a rename that keeps it.
+    ///
+    /// Returns why flushing the folder failed, if it did. The file is there then, but a power cut
+    /// could still undo that.
     pub(super) fn publish_if(
         self,
         check: impl FnOnce(&Path, Option<&mut File>) -> io::Result<bool>,
@@ -984,8 +993,8 @@ impl Staged {
             return Err(changed());
         }
         self.write.begin_publication()?;
-        let published = if let Some(original) = original {
-            take_place(&self.directory, &self.path, &self.destination, &original)?
+        let published = if let Some(original) = &original {
+            take_place(&self.directory, &self.path, &self.destination, original)?
         } else {
             match publish_new(&self.path, &self.destination) {
                 Ok(()) => Some(true),
@@ -1000,6 +1009,16 @@ impl Staged {
             Some(true) => {}
             Some(false) => return Err(changed()),
             None => {
+                // The check has read the whole file, which takes longer the larger it is. Meanwhile
+                // a program that does not know the lock can have saved there.
+                if let (Some(old), Some(original)) = (&old, &original) {
+                    let unchanged = is_unchanged(&self.destination, old, original);
+                    // A file that somebody has removed comes back.
+                    let is_gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+                    if !unchanged.as_ref().is_err_and(is_gone) && !unchanged? {
+                        return Err(changed());
+                    }
+                }
                 // Network folders can refuse to replace an open file.
                 drop(old);
                 fs::rename(&self.path, &self.destination)?;
@@ -1065,33 +1084,73 @@ fn refusal(reason: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::add_pgn_game;
+    use zobrist_core::game::{GameBuilder, Outcome};
+    use zobrist_core::rules::ChessPosition;
 
+    /// The check reads the file that was opened, so it cannot notice this.
     #[test]
-    fn what_another_program_saves_after_the_last_check_stays() -> io::Result<()> {
+    fn what_a_program_without_this_library_saves_during_the_check_stays() -> io::Result<()> {
         let root = StagingDirectory::beside(&std::env::temp_dir().join("gap.pgn"))?;
         let path = root.0.join("games.pgn");
-        let save = |theirs: Option<&str>| {
+        let save = |meanwhile: &dyn Fn(&Path) -> io::Result<()>| {
             let mut staged = Staged::beside(&path, None)?;
             staged.file.write_all(b"ours")?;
-            let check = |path: &Path, _: Option<&mut File>| {
-                theirs.map_or(Ok(()), |theirs| fs::write(path, theirs))?;
-                Ok(true)
-            };
+            let check = |path: &Path, _: Option<&mut File>| meanwhile(path).map(|()| true);
             staged.publish_if(check, || io::Error::other("changed"))
         };
-        // First there is no file, then there is one.
-        for theirs in ["theirs", "theirs and more"] {
-            assert!(save(Some(theirs)).is_err());
+        let write = |path: &Path| fs::write(path, "theirs");
+        let replace = |path: &Path| {
+            let new = root.0.join("new");
+            fs::write(&new, "theirs and more")?;
+            fs::rename(new, path)
+        };
+        // A new file never takes the place of one that somebody else has just made.
+        assert!(save(&write).is_err());
+        assert_eq!(fs::read(&path)?, b"theirs");
+        for (change, theirs) in [
+            (
+                &replace as &dyn Fn(&Path) -> io::Result<()>,
+                "theirs and more",
+            ),
+            (&write, "theirs"),
+        ] {
+            assert!(save(change).is_err());
             assert_eq!(fs::read(&path)?, theirs.as_bytes());
         }
-        save(None)?;
-        assert_eq!(fs::read(&path)?, b"ours");
-        fs::remove_file(&path)?;
-        save(None)?;
-        assert_eq!(fs::read(&path)?, b"ours");
+        for _ in 0..2 {
+            save(&|_| Ok(()))?;
+            assert_eq!(fs::read(&path)?, b"ours");
+            fs::remove_file(&path)?;
+        }
+        // A file that is gone by then comes back. The exchange on Linux needs one that is there.
+        fs::write(&path, "theirs")?;
+        let removed = save(&|path| fs::remove_file(path));
+        assert_eq!(removed.is_ok(), !cfg!(target_os = "linux"));
+        assert_eq!(path.try_exists()?, removed.is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn another_save_with_this_library_after_the_last_check_is_refused() -> io::Result<()> {
+        let root = StagingDirectory::beside(&std::env::temp_dir().join("alone.pgn"))?;
+        let path = root.0.join("games.pgn");
+        let other = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Draw);
+        // First there is no file, then there is one.
+        for ours in ["1. e4 *\n", "1. d4 *\n"] {
+            let mut staged = Staged::beside(&path, None)?;
+            staged.file.write_all(ours.as_bytes())?;
+            let check = |path: &Path, _: Option<&mut File>| {
+                assert!(add_pgn_game(path, &other, None).is_err());
+                Ok(true)
+            };
+            staged.publish_if(check, || io::Error::other("changed"))?;
+            assert_eq!(fs::read(&path)?, ours.as_bytes());
+        }
+        assert_eq!(add_pgn_game(&path, &other, None)?.0.get(), 2);
         Ok(())
     }
 }

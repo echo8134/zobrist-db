@@ -1,0 +1,21 @@
+Where files cannot be exchanged, nobody looks whether another program has saved the PGN file while the check has read it. The library did this until January 2027.
+Noticed by: stopped_last_moment
+
+diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
+--- a/crates/store/src/pgn_file.rs
++++ b/crates/store/src/pgn_file.rs
+@@ -1011,14 +1011,6 @@ impl Staged {
+             None => {
+                 // The check has read the whole file, which takes longer the larger it is. Meanwhile
+                 // a program that does not know the lock can have saved there.
+-                if let (Some(old), Some(original)) = (&old, &original) {
+-                    let unchanged = is_unchanged(&self.destination, old, original);
+-                    // A file that somebody has removed comes back.
+-                    let is_gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+-                    if !unchanged.as_ref().is_err_and(is_gone) && !unchanged? {
+-                        return Err(changed());
+-                    }
+-                }
+                 // Network folders can refuse to replace an open file.
+                 drop(old);
+                 fs::rename(&self.path, &self.destination)?;

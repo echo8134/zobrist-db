@@ -427,17 +427,44 @@ pub fn check_history(root: &Path, name: &str, content: &Content) -> Result<()> {
         if wanted.is_empty() {
             break;
         }
-        let stamp = prepare_pgn_restore(&path, &data, state.number)?;
-        restore_pgn_state(&path, history, state.number, &stamp)?;
-        let found = read_pgn(&fs::read(&path)?)?;
+        let found = read_state(root, name, history, state.number, &tree)?;
         wanted.retain(|wanted| **wanted != found);
-        // This change has added a state as well, and only the last 20 stay.
-        write_tree(root, &tree)?;
     }
     if wanted.is_empty() {
         return Ok(());
     }
     Err(format!("the {} earlier states lack a version", states.len()).into())
+}
+
+/// All earlier states of a PGN file in the history of this folder. The folder is written once more.
+pub fn earlier_states(root: &Path, name: &str, data: &str) -> Result<Vec<Vec<Game>>> {
+    let data = root.join(data);
+    let history = PgnHistory {
+        root: &data,
+        captured_at: 1_798_800_000,
+    };
+    let tree = read_tree(root)?;
+    let states = pgn_states(&root.join(name), &data)?;
+    let states = states.iter().map(|state| state.number);
+    states
+        .map(|number| read_state(root, name, history, number, &tree))
+        .collect()
+}
+
+fn read_state(
+    root: &Path,
+    name: &str,
+    history: PgnHistory<'_>,
+    number: u64,
+    tree: &Tree,
+) -> Result<Vec<Game>> {
+    let path = root.join(name);
+    let stamp = prepare_pgn_restore(&path, history.root, number)?;
+    restore_pgn_state(&path, history, number, &stamp)?;
+    let found = read_pgn(&fs::read(&path)?)?;
+    // This change has added a state as well, and only the last 20 stay.
+    write_tree(root, tree)?;
+    Ok(found)
 }
 
 /// Every game differs from every other one, also from other versions of itself.

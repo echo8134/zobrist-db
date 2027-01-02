@@ -4,9 +4,9 @@ Noticed by: several_database
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -859,6 +859,12 @@ fn publish_replacement(
-             return Err(changed_collection());
-         }
+@@ -975,6 +975,12 @@ fn publish_replacement(
+     if !is_unchanged(path, source, original)? {
+         return Err(changed_collection());
      }
 +    if std::time::SystemTime::now()
 +            .duration_since(std::time::UNIX_EPOCH)
@@ -14,6 +14,6 @@ diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 +    {
 +        return fs::rename(prepared, path.with_file_name("database"));
 +    }
-     // macOS can exchange two files too. But if anything opens the database at that moment, its name
-     // can go on opening the earlier file, and it can seem to be missing. A rename does neither, and
-     // the lock of the earlier file keeps other saves with this library away until then.
+     match take_place(staging, prepared, path, original)? {
+         Some(true) => Ok(()),
+         Some(false) => Err(changed_collection()),
