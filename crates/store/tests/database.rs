@@ -19,11 +19,14 @@ use zobrist_core::rules::{CastlingRules, ChessPosition, WrittenPosition};
 use zobrist_store::{
     AddedGames, Condition, Database, DatabaseId, DatabaseMove, DatabaseWriter, GameColumn, GameKey,
     GameQuery, ImportError, Name, NameColumn, NameKind, NameQuery, OpenError, PendingWrite,
-    PgnBatch, PgnExport, PgnExportReport, PgnHistory, PgnWriteConflict, PositionMatches,
-    PositionQuery, append_database_game, append_database_game_to, back_up_database,
-    compose_collection, copy_games, export_pgn, import_pgn, import_pgn_for_task, pgn_states,
-    prepare_pgn_restore, replace_database_game, replace_pgn_game, restore_pgn_state,
+    PgnBatch, PgnExport, PgnExportReport, PgnWriteConflict, PositionMatches, PositionQuery,
+    append_database_game, append_database_game_to, back_up_database, compose_collection,
+    copy_games, export_pgn, import_pgn, import_pgn_for_task, replace_database_game,
     upgrade_database, zip_pgns,
+};
+#[cfg(target_os = "linux")]
+use zobrist_store::{
+    PgnHistory, pgn_states, prepare_pgn_restore, replace_pgn_game, restore_pgn_state,
 };
 
 #[path = "shared/positions.rs"]
