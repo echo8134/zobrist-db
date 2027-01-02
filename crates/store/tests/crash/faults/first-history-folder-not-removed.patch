@@ -1,0 +1,15 @@
+The new folder for all histories stays there after a failed sync of its name, which no later sync
+makes up for.
+Noticed by: unsynced_folder_history
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -354,7 +354,6 @@
+     if let Err(error) = sync_name(&shared) {
+         // What a failed sync has lost no later one saves, so the next save has to write the name
+         // again. This does nothing if another file has its folder there.
+-        fs::remove_dir(&shared).ok();
+         return Err(error);
+     }
+     Ok(())

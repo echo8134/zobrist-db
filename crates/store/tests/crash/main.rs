@@ -258,7 +258,11 @@ fn save(step: &Action, root: &Path, files: &Files) -> Result<bool> {
     let saved = step.run(root, files);
     let said = match &saved {
         Ok(Saved::Done) => "done".to_owned(),
-        Ok(Saved::Warned) => "warned".to_owned(),
+        Ok(Saved::Warned(why)) => {
+            let report = env::var_os(REPORT).ok_or("no report")?;
+            fs::write(Path::new(&report).with_extension("warning"), why)?;
+            "warned".to_owned()
+        }
         // The player sees the game and goes on.
         Ok(Saved::Unsynced(why)) => format!("unsynced {why}"),
         Err(error) => format!("failed {error}"),
@@ -419,6 +423,18 @@ tests! {
         unsynced_folder_all "unsynced-folder/all"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    refused::refuse_history_sync {
+        unsynced_folder_history "unsynced-folder/history"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::save_other_histories {
+        unsynced_folder_others "unsynced-folder/others"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::save_with_the_same_key {
+        unsynced_folder_same_key "unsynced-folder/same-key"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::stop_at_each_call {
         stopped_create "stopped/create"
         stopped_append "stopped/append"
@@ -450,6 +466,10 @@ tests! {
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::kill_without_locks {
         killed_pgn_no_locks "killed/pgn-no-locks"
+    }
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
+    stopped::kill_many_in_a_row {
+        killed_pgn_in_a_row "killed/pgn-in-a-row"
     }
     #[cfg_attr(not(target_os = "linux"), ignore = "needs strace")]
     stopped::refuse_locks {

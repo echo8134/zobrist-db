@@ -24,10 +24,12 @@ pub const DATABASE: &str = "games.zobrist";
 pub const COPY: &str = "copy.zobrist";
 const OTHER: &str = "other.zobrist";
 pub const PGN: &str = "club.pgn";
+/// Two PGN files whose history folders have the same key. That holds in every folder.
+pub const SAME_KEY: [&str; 2] = ["587fd3befe5c6ffa.pgn", "e2f3679cc5968d27.pgn"];
 /// A symbolic link to the database, in the folder above that of the player.
 pub const LINK: &str = "link.zobrist";
-/// Where the history of PGN files lies.
-pub const DATA: &str = "data";
+/// Where the history of PGN files lies. The library creates both folders.
+pub const DATA: &str = "data/app";
 /// The same for another program.
 pub const OTHER_DATA: &str = "other-data";
 
@@ -98,7 +100,7 @@ pub enum Saved {
     /// It is done, and the earlier state of a PGN file is kept.
     Done,
     /// It is done, but the earlier state is not kept.
-    Warned,
+    Warned(String),
     /// The games are there, but may not survive a crash yet.
     Unsynced(String),
 }
@@ -115,7 +117,7 @@ impl From<Option<String>> for Saved {
         match warning {
             None => Self::Done,
             Some(warning) if warning.contains("power cut") => Self::Unsynced(warning),
-            Some(_) => Self::Warned,
+            Some(warning) => Self::Warned(warning),
         }
     }
 }
@@ -771,13 +773,31 @@ fn pgn_plan(
     [first, second]: [Game; 2],
     some: Vec<Game>,
 ) -> Result<(Vec<Action>, Vec<Action>)> {
-    let mut prepare = vec![Action::PgnAddMany(PGN, many)];
+    let mut prepare = vec![Action::PgnAddMany(PGN, many.clone())];
     let steps = match operation {
         "pgn-create" => {
             prepare.clear();
             vec![Action::PgnAdd(PGN, first), Action::PgnAdd(PGN, second)]
         }
         "pgn-add" => vec![Action::PgnAdd(PGN, first), Action::PgnAdd(PGN, second)],
+        // The file is there, but nobody has kept an earlier state of it yet.
+        "pgn-first-history" => {
+            prepare = vec![
+                Action::Create(DATABASE, many),
+                Action::Export(DATABASE, PGN),
+            ];
+            let adds = some.into_iter().map(|game| Action::PgnAdd(PGN, game));
+            adds.collect()
+        }
+        // The first file has a folder without a state, and the second one has one with a state.
+        "pgn-same-key" => {
+            prepare = vec![
+                Action::PgnAdd(SAME_KEY[0], first.clone()),
+                Action::PgnAdd(SAME_KEY[1], first),
+                Action::PgnAdd(SAME_KEY[1], second.clone()),
+            ];
+            vec![Action::PgnAdd(SAME_KEY[0], second)]
+        }
         "pgn-add-many" => vec![Action::PgnAddMany(PGN, some)],
         "pgn-batch" => vec![Action::PgnBatch(PGN, some)],
         "pgn-replace" => vec![
