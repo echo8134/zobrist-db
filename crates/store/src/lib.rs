@@ -1,5 +1,17 @@
 //! Reads, creates and extends game databases. Reads, adds and replaces games in PGN files.
 //!
+//! # Two saves at once
+//!
+//! Every save of a PGN file, and some of a database, write a new file that takes the place of the
+//! old one. Before that, the save looks whether the old one has changed, and then it refuses. If
+//! another save with this library comes right then, it waits or is refused.
+//!
+//! A program without this library does not know of that. What it saves between the last look and
+//! the moment when the new file takes its place stays only where two files can be exchanged, which
+//! is on most drives of Linux. Elsewhere, such as on macOS and Windows, it is overwritten, and the
+//! history of the PGN file does not have it either. This takes a fraction of a second, but it is
+//! not impossible.
+//!
 //! # File format, version 6
 //!
 //! What is new follows what the file holds already, and nothing else changes. So a file also holds
@@ -86,6 +98,10 @@
 //! | 2 | A start position follows as a FEN string, including en passant and both clocks. Other games use the standard opening position. |
 //! | 3 | The start position is one of Chess960. |
 //! | 4 | The game has annotations. |
+//!
+//! Earlier versions refused a `FEN` tag with impossible castling rights or an impossible en passant
+//! square. They stored such a game with its tags, without moves and without a start position. It
+//! starts where the tag says, without what is impossible there.
 //!
 //! Each annotation instruction starts with one byte. Operands follow immediately.
 //!
@@ -439,8 +455,9 @@ impl Database {
         Ok(())
     }
 
-    /// As for [`Self::verify`], but only the games.
-    fn verify_games(&self) -> Result<(), OpenError> {
+    /// As for [`Self::verify`], but only the games. This is the check before they are all handed out,
+    /// for example as PGN: no game needs the record of an earlier save.
+    pub fn verify_games(&self) -> Result<(), OpenError> {
         Ok(State::verify(&self.source, &self.state.segments)?)
     }
 
@@ -687,7 +704,7 @@ impl StagingDirectory {
     /// Lets other programs remove the folder from now on only if it holds no other file than these
     /// once this program has stopped. They look for the lock by its name. Without support for locks
     /// there is none, and they leave the folder alone.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep_others(&self, own: [&fs::Metadata; 2]) -> io::Result<()> {
         use std::io::Write as _;
         let lock = self.2.lock().unwrap_or_else(PoisonError::into_inner);
@@ -699,13 +716,13 @@ impl StagingDirectory {
     }
 
     /// Lets other programs remove the folder once this one has stopped.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep_nothing(&self) {
         fs::rename(self.0.join(KEPT_LOCK), self.0.join(LOCK)).ok();
     }
 
     /// Leaves the folder in its place for good.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn keep(&self) {
         self.1.call_once(|| {
             if let Some(lock) = &*self.2.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -715,7 +732,7 @@ impl StagingDirectory {
     }
 
     /// A line that tells a version of a file from all others in its folder, also after a rename.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn version(file: &fs::Metadata) -> String {
         use std::os::unix::fs::MetadataExt as _;
         let [number, length] = [file.ino(), file.len()];
@@ -723,7 +740,7 @@ impl StagingDirectory {
     }
 
     /// Whether the folder holds only files that its program named with [`Self::keep_others`].
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn holds_only_its_own(path: &Path) -> bool {
         let Ok(own) = fs::read_to_string(path.join(KEPT_LOCK)) else {
             return false;
@@ -738,8 +755,8 @@ impl StagingDirectory {
             .is_ok_and(|mut entries| entries.all(|entry| is_own(entry).unwrap_or(false)))
     }
 
-    /// Only the exchange of two files needs such folders.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    /// Only the exchange of two files needs such folders, and only Linux uses it.
+    #[cfg(not(target_os = "linux"))]
     fn holds_only_its_own(_path: &Path) -> bool {
         false
     }

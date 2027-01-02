@@ -16,8 +16,8 @@ use zobrist_store::{
 use crate::crashes::{Verdict, read_file};
 use crate::plan::{self, Action, DATABASE, Files, PGN, Plan, Saved, game};
 use crate::{
-    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, is_full, report, saver,
-    write_tree,
+    Counts, Directory, PLAN, REPORT, ROOT, Random, Result, fault, is_full, refuse_exchanges,
+    report, saver, write_tree,
 };
 
 /// The saves of one folder before the next one starts with few games again.
@@ -31,7 +31,7 @@ fn first(kind: &str) -> Result<(&'static str, Action)> {
             .collect::<Result<_>>()
     };
     Ok(match kind {
-        "pgn" => (PGN, Action::PgnAddMany(PGN, few(0)?)),
+        "pgn" | "pgn-no-exchange" => (PGN, Action::PgnAddMany(PGN, few(0)?)),
         "large" => (DATABASE, Action::Create(DATABASE, few(4_000_000)?)),
         _ => (DATABASE, Action::Create(DATABASE, few(0)?)),
     })
@@ -105,12 +105,18 @@ impl Drop for Running {
     }
 }
 
+/// The file that keeps other saves of this PGN file away.
+pub fn lock_of(name: &str) -> String {
+    format!(".{name}.zobrist-lock")
+}
+
 /// Fails if the folder holds a file that nobody asked for. An unfinished save may still have its
-/// own folder.
+/// own folder and the lock of a PGN file.
 fn check_folder(root: &Path, name: &str) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?.file_name().into_string().map_err(|_| "a name")?;
-        if ![name, "data", "tmp"].contains(&entry.as_str()) && !entry.starts_with(".zobrist-") {
+        let unfinished = entry.starts_with(".zobrist-") || name == PGN && entry == lock_of(PGN);
+        if ![name, "data", "tmp"].contains(&entry.as_str()) && !unfinished {
             return Err(format!("nobody asked for {entry}").into());
         }
     }
@@ -207,6 +213,9 @@ fn own_game(writer: u64, number: u64, version: u64) -> Result<Game> {
 fn save_beside_others(kind: &str, writer: u64, from: u64, root: &Path) -> Result<()> {
     let (name, _) = first(kind)?;
     let path = root.join(name);
+    if kind.ends_with("no-exchange") {
+        refuse_exchanges()?;
+    }
     report("start")?;
     for number in from.. {
         let mut place = NonZeroU64::MIN;
@@ -337,6 +346,9 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
             return Err(fault(format!(
                 "{name}: the next save has changed other games"
             )));
+        }
+        if root.join(lock_of(file)).try_exists()? {
+            return Err(fault(format!("{name}: the next save has left a lock")));
         }
     }
     Ok(counts)

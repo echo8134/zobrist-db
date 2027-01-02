@@ -751,6 +751,7 @@ impl ProtectedChange {
 }
 
 /// Publishes the chosen bytes only after keeping the current PGN and checking the confirmation.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn restore_pgn_state(
     target: &Path,
     history: PgnHistory<'_>,
@@ -763,6 +764,7 @@ pub fn restore_pgn_state(
 }
 
 /// Deletes one listed game after keeping the full PGN. Returns the resolved path that was changed.
+/// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn delete_pgn_game(
     target: &Path,
     number: NonZeroU64,

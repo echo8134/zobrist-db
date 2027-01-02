@@ -4,11 +4,12 @@ Noticed by: several_database stopped_append
 diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
 --- a/crates/store/src/compose.rs
 +++ b/crates/store/src/compose.rs
-@@ -333,7 +333,6 @@ fn open_alone(path: &Path) -> io::Result<Option<File>> {
-     let (file, links) = {
-         use std::os::unix::fs::MetadataExt as _;
-         let file = options.open(path)?;
--        file.try_lock()?;
-         let links = file.metadata()?.nlink();
-         (file, links)
-     };
+@@ -358,8 +358,6 @@ fn open_alone(path: &Path) -> io::Result<Option<(Locked, bool)>> {
+ /// The lock has to be there before anything is read. The system can show the new times of a file
+ /// before its new bytes, so what somebody else saves just then need not show in the metadata.
+ fn keep_alone(path: &Path, file: File) -> io::Result<(Locked, bool)> {
+-    #[cfg(unix)]
+-    file.try_lock()?;
+     let file = Locked(file);
+     // Another save can have replaced the file before this one could lock it.
+     if file_identity(&file)? != file_identity(&File::open(path)?)? {
