@@ -29,8 +29,10 @@ the base in a comparison and from the checked commit in a standalone run.
 
 The checker recognises both version 6 layouts. When a writer adds recovery
 records, the checker verifies the header copies and tears an append header
-to test recovery. A writer must keep the recovery records if the base writes
-them. A new version or unknown trailer fails the run. Update the independent
+to test recovery. It also changes one bit in the header's pointer and in each
+record. The games must stay readable then, and the library's check of the
+whole file must report the damage. A writer must keep the recovery records if
+the base writes them. A new version or unknown trailer fails the run. Update the independent
 decoder and its examples alongside any layout change.
 
 ## Public API and PGN inventory
