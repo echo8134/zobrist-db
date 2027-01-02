@@ -1,0 +1,15 @@
+A save goes on after the drive could not write its games.
+Noticed by: append_small batch_small
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -298,7 +298,7 @@ impl Addition {
+         if let Some(replacement) = self.replacement {
+             return replacement.publish(&self.path, written, task, remember);
+         }
+-        written.source.file.sync_data()?;
++        written.source.file.sync_data().ok();
+         task.begin_publication()?;
+         remember(&mut written)?;
+         self.unpublished.0 = None;

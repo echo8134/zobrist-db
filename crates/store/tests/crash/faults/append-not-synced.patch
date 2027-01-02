@@ -1,0 +1,14 @@
+The header names the new games before they are synced.
+Noticed by: append_small batch_index
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -298,7 +298,6 @@ impl Addition {
+         if let Some(replacement) = self.replacement {
+             return replacement.publish(&self.path, written, task, remember);
+         }
+-        written.source.file.sync_data()?;
+         task.begin_publication()?;
+         remember(&mut written)?;
+         self.unpublished.0 = None;

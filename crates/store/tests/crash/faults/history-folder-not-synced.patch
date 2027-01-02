@@ -1,0 +1,14 @@
+The names of a new history folder are not synced.
+Noticed by: pgn_create_small
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -164,7 +164,6 @@ impl StateFolder {
+                     return Err(failed(error));
+                 }
+                 // Each change syncs what is in this folder, but not the names that lead to it.
+-                sync(&parent).and_then(|()| sync(root)).map_err(failed)?;
+             }
+             let owner_path = path.join("owner");
+             let unreadable_owner = |reason| HistoryFailure {

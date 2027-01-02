@@ -1,0 +1,161 @@
+[Event "Paths"]
+[White "Ada"]
+[Black "Ada"]
+[Date "2024.??.??"]
+[WhiteElo "2000"]
+[BlackElo "2400"]
+[ECO "D02/12"]
+[ToRemove "Only here"]
+[Result "1-0"]
+
+{Start here} 1. Nf3 $1 {The first clue} (1. d4 $6 d5 (1... Nf6 {Nested clue}) 2. c4) 1... d5 2. d4 Nf6 3. c4 1-0
+
+[Event "Transposition"]
+[White "Ben"]
+[Black "Ada"]
+[Date "????.??.??"]
+[UTCDate "2014-12-01"]
+[WhiteElo "1800"]
+[BlackElo "1999"]
+[ECO "D02"]
+
+1. d4 Nf6 2. Nf3 d5 3. e3 0-1
+
+[Event "Twice"]
+[White "Ada"]
+[Date "2025.01.01"]
+[WhiteElo "0"]
+[BlackElo "?"]
+
+1. Nf3 Nf6 2. Ng1 Ng8 3. e4 1/2-1/2
+
+[Event "With rooks"]
+[FEN "4k3/8/8/8/8/8/8/R3K2R w KQ - 13 40"]
+[SetUp "1"]
+
+40. O-O (40. O-O-O) *
+
+[Event "Without rights"]
+[FEN "4k3/8/8/8/8/8/8/R3K2R w - - 0 1"]
+[SetUp "1"]
+
+1. Rh2 1-0
+
+[Event "Capture"]
+[FEN "4k3/8/8/3pP3/8/8/8/4K2R w K d6 0 2"]
+[SetUp "1"]
+
+2. exd6 1-0
+
+[Event "No capture"]
+[FEN "4k3/8/8/3pP3/8/8/8/4K2R w K - 0 2"]
+[SetUp "1"]
+
+2. e6 *
+
+[Event "Underpromotion"]
+[FEN "8/P6k/8/8/8/8/8/4K3 w - - 0 7"]
+[SetUp "1"]
+
+7. a8=N (7. a8=B) (7. a8=R) (7. a8=Q) *
+
+[Event "Null"]
+
+1. e4 -- 2. e5 (2. --) 2... d5 3. exd6 *
+
+[Event "960"]
+[Variant "Chess960"]
+[FEN "1rk1r3/pppppppp/8/8/8/8/PPPPPPPP/1RK1R3 w EBeb - 0 1"]
+[SetUp "1"]
+
+1. O-O O-O-O 1/2-1/2
+
+[Event "No moves"]
+[Date "????.??.??"]
+[Result "*"]
+
+{Empty clue} *
+
+[Event "Plain"]
+
+*
+
+[Event "Pinned"]
+[FEN "k3r3/8/8/3pP3/8/8/8/4K3 w - d6 0 2"]
+[SetUp "1"]
+
+2. Kd2 *
+
+[Event "Pinned without target"]
+[FEN "k3r3/8/8/3pP3/8/8/8/4K3 w - - 0 2"]
+[SetUp "1"]
+
+2. e6 0-1
+
+[Event "Mate"]
+[White "Åsa"]
+[Black "Łukasz"]
+[ECO "C20"]
+[Date "2015.??.??"]
+
+1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 $4 4. Qxf7# 1-0
+
+[Event "Empty comments"]
+[White "Ann"]
+[Black "Müller"]
+[WhiteElo "1999"]
+[BlackElo "2000"]
+[ECO "b90"]
+
+{} 1. e4 $10 $10 {} c5 {} *
+
+[Event "Space and slash"]
+[White "Ann "]
+[Site "A\\B"]
+
+1. e4 (1. d4) {last} *
+
+[Event "Forfeit"]
+[Result "1-0"]
+
+1-0
+
+[Event "White left"]
+[FEN "r3k3/1P6/8/8/8/8/8/4K3 w q - 0 1"]
+[SetUp "1"]
+
+1. bxa8=R+ (1. bxa8=B) (1. bxa8=N) (1. bxa8=Q+) Kd7 *
+
+[Event "White right"]
+[FEN "4k2r/6P1/8/8/8/8/8/4K3 w k - 0 1"]
+[SetUp "1"]
+
+1. gxh8=B (1. gxh8=R+) (1. gxh8=N) (1. gxh8=Q+) *
+
+[Event "Black left"]
+[FEN "4k3/8/8/8/8/8/1p6/R3K3 b Q - 0 1"]
+[SetUp "1"]
+
+1... bxa1=B (1... bxa1=R+) (1... bxa1=N) (1... bxa1=Q+) *
+
+[Event "Black right"]
+[FEN "4k3/8/8/8/8/8/6p1/4K2R b K - 0 1"]
+[SetUp "1"]
+
+1... gxh1=R+ (1... gxh1=B) (1... gxh1=N) (1... gxh1=Q+) *
+
+[Event "Three queens"]
+[FEN "8/7k/8/8/Q7/8/8/Q2Q2K1 w - - 0 1"]
+[SetUp "1"]
+
+1. Qa1d4 *
+
+[Event "Second queen"]
+
+1. e4 {[%csl Ge4]} d5 2. exd5 c6 3. dxc6 a6 4. cxb7 a5 5. bxa8=Q *
+
+[Event "Arrow"]
+[WhiteElo "2000"]
+[BlackElo "2000"]
+
+1. e4 $146 {[%cal Ge2e4]} *

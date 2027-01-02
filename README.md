@@ -55,7 +55,19 @@ cargo run --release --locked --offline -p zobrist-store --example position_walk 
 
 The example creates a temporary database, checks position searches against full game replay and writes CSV to standard output. It leaves the operating system file cache warm.
 
-Run `scripts/check.sh --all` for the full library checks. They also require Bash, jq, cargo-nextest and cargo-deny. CI pins the tool versions. The advisory check refreshes its data over the network.
+Run `scripts/check.sh --all` for the full library checks. They also require Bash, jq, cargo-nextest, cargo-deny and, on Linux, strace. CI pins the tool versions. The advisory check refreshes its data over the network.
+
+## Test what a crash can lose
+
+`scripts/check.sh` also runs a short form of the [crash tests](crates/store/tests/crash/main.rs). They record every save, build the disks that a crash at any moment can leave, and compare every game. They also refuse system calls, kill saving programs and change single bytes. Run all of them for a commit, some of them, or plant faults in the library to see that the tests notice each one:
+
+```sh
+scripts/crash-tests.py main
+scripts/crash-tests.py main 'pgn-*/small'
+scripts/crash-tests.py main 'fault/*'
+```
+
+They need Linux with strace, cargo-nextest and user namespaces, and take hours. The command builds the library from the commit that you name, and fails if a test was skipped or tried less than [expected](crates/store/tests/crash/expected.tsv). GitHub runs [all of it](.github/workflows/crash-tests.yml) every night on `main`, by hand for any commit, and for branches that start with `fault/`.
 
 ## Compare database performance
 

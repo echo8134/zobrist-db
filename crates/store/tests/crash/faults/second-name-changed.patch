@@ -1,0 +1,15 @@
+A save changes a file in place that has a second name, and the games under that name with it.
+Noticed by: two_names_small
+
+diff --git a/crates/store/src/compose.rs b/crates/store/src/compose.rs
+--- a/crates/store/src/compose.rs
++++ b/crates/store/src/compose.rs
+@@ -341,7 +341,7 @@ fn open_alone(path: &Path) -> io::Result<Option<File>> {
+         return Err(io::ErrorKind::PermissionDenied.into());
+     }
+     // The games under a second name of the file must stay as they are.
+-    Ok((links == 1).then_some(file))
++    Ok(Some(file))
+ }
+ 
+ /// Opens a collection that a new file will replace. Returns also what it looks like now.
