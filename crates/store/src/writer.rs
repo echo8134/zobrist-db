@@ -752,14 +752,21 @@ pub fn publish_new(prepared: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether the drive has no rename that keeps an existing file and is attached to this computer. On
-/// a network drive another computer can have put a file there that this one does not see yet.
+/// Whether this is an exFAT drive, which has no rename that keeps an existing file. On a network drive
+/// another computer can have put a file there that this one does not see yet, and some of those say
+/// that they are attached to this computer. So only the name of the format counts.
 #[cfg(target_os = "macos")]
 fn can_reserve(refused: &io::Error, prepared: &Path) -> bool {
     use rustix::io::Errno;
-    const MNT_LOCAL: u32 = 0x1000;
+    let is_exfat = |drive: rustix::fs::StatFs| {
+        let name = drive
+            .f_fstypename
+            .iter()
+            .map(|letter| letter.cast_unsigned());
+        name.take_while(|letter| *letter != 0).eq(*b"exfat")
+    };
     Errno::from_io_error(refused) == Some(Errno::NOTSUP)
-        && rustix::fs::statfs(prepared).is_ok_and(|drive| drive.f_flags & MNT_LOCAL != 0)
+        && rustix::fs::statfs(prepared).is_ok_and(is_exfat)
 }
 
 /// Takes the name with an empty file, which fails if there is one, and replaces only that. Whoever
@@ -876,16 +883,18 @@ mod tests {
         Ok(())
     }
 
-    /// Every Mac has a folder of the automounter, and that is not a drive attached to it.
+    /// `tests/exfat.rs` tries it on exFAT. No other drive may get there, also if it is attached.
     #[cfg(target_os = "macos")]
     #[test]
-    fn only_an_attached_drive_without_a_safe_rename_gets_an_empty_file_first() {
-        let [unsupported, denied] = [45, 13].map(io::Error::from_raw_os_error);
-        let attached = env::temp_dir();
-        let automounter = Path::new("/System/Volumes/Data/home");
-        assert!(automounter.exists());
-        assert!(can_reserve(&unsupported, &attached));
-        assert!(!can_reserve(&denied, &attached));
-        assert!(!can_reserve(&unsupported, automounter));
+    fn a_drive_that_is_not_exfat_gets_no_empty_file_first() {
+        let unsupported = io::Error::from_raw_os_error(45);
+        for drive in [
+            env::temp_dir(),
+            "/System/Volumes/Data/home".into(),
+            "/dev".into(),
+        ] {
+            assert!(drive.exists(), "{drive:?}");
+            assert!(!can_reserve(&unsupported, &drive), "{drive:?}");
+        }
     }
 }

@@ -20,7 +20,8 @@ use zobrist_store::{
 
 type Answer<T = ()> = Result<T, Box<dyn Error>>;
 
-/// An image with its drive. Both are gone at the end, also after a failed test.
+/// An image with its drive. Both are gone at the end, also after a failed test. Only a test that is
+/// ended from outside leaves them.
 struct Drive {
     /// Holds the image and what the test needs beside the drive.
     home: PathBuf,
@@ -45,7 +46,7 @@ impl Drive {
         hdiutil(&[
             "create", "-size", "200m", "-fs", "ExFAT", "-volname", &name, image,
         ])?;
-        let attached = hdiutil(&["attach", image])?;
+        let attached = hdiutil(&["attach", "-nobrowse", image])?;
         // The whole disk comes first, then its partitions. Only the one with the drive has a folder.
         drive.device = attached.split_whitespace().next().map(str::to_owned);
         let mut folders = attached.lines().filter_map(|line| line.split('\t').nth(2));
