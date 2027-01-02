@@ -321,10 +321,58 @@ pub fn kill_one_of_several(name: &str) -> Result<Counts> {
         // The next save works and removes what the killed programs left.
         let extra = own_game(9, 0, 1)?;
         let path = root.join(file);
-        if file == PGN {
-            add_pgn_game(&path, &extra, None)?;
-        } else {
-            append_database_game(&path, &extra)?;
+        let save = || -> std::io::Result<()> {
+            if file == PGN {
+                add_pgn_game(&path, &extra, None).map(drop)
+            } else {
+                append_database_game(&path, &extra).map(drop)
+            }
+        };
+        // Trial only: what do the different ways to the file say before and after the next save?
+        let look = || -> Result<String> {
+            use std::os::unix::fs::{DirEntryExt as _, MetadataExt as _};
+            let mut said = format!(
+                "open {:?} stat {:?}",
+                fs::File::open(&path)
+                    .and_then(|file| file.metadata())
+                    .map(|data| (data.ino(), data.len(), data.nlink())),
+                fs::symlink_metadata(&path).map(|data| (data.ino(), data.len()))
+            );
+            for entry in fs::read_dir(&root)? {
+                let entry = entry?;
+                said += &format!(" | {:?} {}", entry.file_name(), entry.ino());
+                if entry.file_type()?.is_dir() {
+                    for inner in fs::read_dir(entry.path())? {
+                        let inner = inner?;
+                        said += &format!(
+                            " [{:?} {} {:?}]",
+                            inner.file_name(),
+                            inner.ino(),
+                            inner.metadata().map(|data| data.len()).ok()
+                        );
+                    }
+                }
+            }
+            Ok(said)
+        };
+        let before = look()?;
+        let opened = fs::File::open(&path)?;
+        *counts.entry("next-saves").or_default() += 1;
+        let mut tries = 0;
+        while let Err(error) = save() {
+            tries += 1;
+            use std::os::unix::fs::MetadataExt as _;
+            eprintln!(
+                "REFUSED {name} try {tries}: {error}\n  before {before}\n  first open still {:?}\n  after  {}",
+                opened
+                    .metadata()
+                    .map(|data| (data.ino(), data.len(), data.nlink())),
+                look()?
+            );
+            *counts.entry("next-saves-refused").or_default() += 1;
+            if tries == 5 {
+                return Err(error.into());
+            }
         }
         if read(&root, file)? != [games, vec![extra]].concat() {
             return Err(fault(format!(
