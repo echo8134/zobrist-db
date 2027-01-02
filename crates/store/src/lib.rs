@@ -134,6 +134,7 @@ mod positions;
 mod preparation;
 mod query;
 mod reference;
+mod rescue;
 mod search_text;
 mod shared_games;
 mod storage;
@@ -177,6 +178,7 @@ pub use query::{
     PositionComparison, PositionMatches, pgn_eco, pgn_rating,
 };
 pub use reference::ReferenceCount;
+pub use rescue::{IncompleteGame, Lacks, MissingGames, Rescue, RescuedSave, rescue_games};
 pub use search_text::{PlayerSearch, SearchText};
 
 pub use upgrade::upgrade_database;
@@ -371,7 +373,11 @@ impl Database {
 
     /// Opens the state at this place.
     fn at(source: Arc<Source>, place: Place) -> Result<Self, OpenError> {
-        let state = Arc::new(State::read(&source, place)?);
+        let state = State::read(&source, place)?;
+        Self::with_state(source, place, state)
+    }
+
+    fn with_state(source: Arc<Source>, place: Place, state: State) -> Result<Self, OpenError> {
         // Without a sound index searches read the games.
         let index = match PositionIndex::read(&source, &state.indexes) {
             Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error.into()),
@@ -386,7 +392,7 @@ impl Database {
         Ok(Self {
             source,
             place,
-            state,
+            state: Arc::new(state),
             indexes: Arc::default(),
             index: index.map(Arc::new),
             stop: None,
