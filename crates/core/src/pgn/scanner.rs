@@ -19,7 +19,7 @@ pub(super) fn read_entries(
 ) -> io::Result<()> {
     let mut scanner = Scanner::new(source);
     let mut collector = Collector::new(each, max_plies);
-    loop {
+    'entries: loop {
         let start = scanner.start();
         if let Some(range) = scanner.escaped_lines.take()
             && matches!(input, Input::File)
@@ -33,6 +33,14 @@ pub(super) fn read_entries(
         while let Some(tag) = scanner.tag()? {
             match tag {
                 TagToken::Tag(tag) => collector.add_tag(tag),
+                // A lone opening bracket before any tags belongs to the gap. Replacing
+                // the following game must leave the bracket in the file.
+                TagToken::Skipped(skipped)
+                    if matches!(input, Input::File) && skipped.lone_bracket_at(start) =>
+                {
+                    collector.stray_text(skipped.range, false);
+                    continue 'entries;
+                }
                 TagToken::Skipped(skipped) => collector.skip_text(&skipped),
                 TagToken::Unreadable if matches!(input, Input::File) => {
                     collector.end_game(Reason::UnreadableTagLine);
@@ -120,6 +128,13 @@ pub(super) struct Skipped<'a> {
     /// As much of the text as a report can quote.
     pub(super) text: &'a [u8],
     pub(super) range: Range<u64>,
+}
+
+impl Skipped<'_> {
+    fn lone_bracket_at(&self, start: u64) -> bool {
+        // The range excludes trailing spaces. The quoted text can be shorter than the line.
+        self.range == (start..start + 1) && self.text.starts_with(b"[")
+    }
 }
 
 enum TagToken<'a> {
