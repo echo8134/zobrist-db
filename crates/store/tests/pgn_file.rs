@@ -200,7 +200,7 @@ fn a_game_that_cannot_be_written_leaves_the_target_intact() -> io::Result<()> {
     let invalid = GameBuilder::new(
         vec![Tag {
             name: "Event".to_owned(),
-            value: "two\nlines".to_owned(),
+            value: "two\nlines\u{feff}[more".to_owned(),
         }],
         ChessPosition::default(),
     )
@@ -514,7 +514,7 @@ fn a_new_game_that_cannot_be_written_leaves_the_target_as_it_was() -> io::Result
     let invalid = GameBuilder::new(
         vec![Tag {
             name: "Event".to_owned(),
-            value: "two\nlines".to_owned(),
+            value: "two\nlines\u{feff}[more".to_owned(),
         }],
         ChessPosition::default(),
     )

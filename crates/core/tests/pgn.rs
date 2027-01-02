@@ -1841,6 +1841,15 @@ fn a_line_break_in_a_stored_tag_becomes_one_space() {
 }
 
 #[test]
+fn replacing_a_line_break_must_not_give_the_game_another_start() {
+    // Invalid as stored, but a valid nonstandard position with a space.
+    let fen = tag("FEN", "4k3/8/8/8/8/8/8/4K3\nb - - 0 37");
+    let game = GameBuilder::new(vec![fen], ChessPosition::default()).finish(Outcome::Unknown);
+    assert!(pgn::write_game(&game, io::sink()).is_err());
+    assert!(pgn::write_game_partly(&game, io::sink()).is_err());
+}
+
+#[test]
 fn reads_and_writes_every_backslash_of_a_tag_value() {
     let source = r#"[Site "\\\\server\\games"]
 [Event "a quote behind a backslash: \\\""]

@@ -247,7 +247,7 @@ pub fn add_pgn_games<E: From<io::Error>>(
         pgn::read_games(&staged.file, |entry| {
             if let Entry::Game { game, .. } = entry {
                 if games == old_games {
-                    first_reads_back = *game == first;
+                    first_reads_back = reads_back_as(&first, &game);
                 }
                 games += 1;
             }
@@ -289,7 +289,7 @@ pub fn add_pgn_game(
         } = entry
         {
             games += 1;
-            last_is_the_game = problem.is_none() && *read == *game;
+            last_is_the_game = problem.is_none() && reads_back_as(game, &read);
         }
     })?;
     let number = NonZeroU64::new(games)
@@ -299,6 +299,27 @@ pub fn add_pgn_game(
         })?;
     let warning = target.publish(staged)?;
     Ok((number, warning))
+}
+
+/// Only a tag value can differ, and only where the writer replaced a line break.
+/// The expected old game in a replacement still has to match exactly.
+fn reads_back_as(original: &Game, read: &Game) -> bool {
+    original.tags().len() == read.tags().len()
+        && original
+            .tags()
+            .iter()
+            .zip(read.tags())
+            .all(|(tag, written)| {
+                tag.name == written.name
+                    && if tag.value.contains('\n') {
+                        tag.value.replace("\r\n", " ").replace('\n', " ") == written.value
+                    } else {
+                        tag.value == written.value
+                    }
+            })
+        && original.start_position() == read.start_position()
+        && original.main_line() == read.main_line()
+        && original.result() == read.result()
 }
 
 /// Stages the target with the supplied games and returns the length of the prefix, including the separator.
@@ -421,7 +442,7 @@ pub fn replace_pgn_game(
         {
             staged_games += 1;
             if staged_games == number.get() {
-                reads_back = problem.is_none() && *read == *game;
+                reads_back = problem.is_none() && reads_back_as(game, &read);
             }
         }
     })?;
