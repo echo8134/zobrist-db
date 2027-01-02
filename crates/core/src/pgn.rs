@@ -202,20 +202,20 @@ fn write_parts(game: &Game, mut output: impl Write, unwritable: &mut Unwritable)
 }
 
 /// Whether the game has neither a move nor a comment.
-fn has_only_tags(game: &Game) -> bool {
+pub(super) fn has_only_tags(game: &Game) -> bool {
     matches!(game.main_line(), MainLine::Empty { comments } if comments.is_empty())
 }
 
-/// Replaces a `FEN` tag that cannot be read by the position that the game starts from, once it has
-/// more than tags. The reader would leave out everything behind the earlier one.
-pub(super) fn correct_fen(game: &mut Game) {
-    if has_only_tags(game) || start_position(&game.tags).is_some() {
-        return;
+/// Lets the `FEN` tag name the start of a game that has more than tags, and returns what it said
+/// if that was something else. The reader would leave out the moves behind such a tag or refuse
+/// them.
+pub(super) fn correct_fen(game: &mut Game) -> Option<String> {
+    let tag = game.tags.iter().position(|tag| tag.name == "FEN")?;
+    if has_only_tags(game) || check_start(&game.tags, game.start_position()).is_ok() {
+        return None;
     }
     let start = game.start_position().written().to_string();
-    if let Some(tag) = game.tags.iter_mut().find(|tag| tag.name == "FEN") {
-        tag.value = start;
-    }
+    Some(mem::replace(&mut game.tags[tag].value, start))
 }
 
 /// Refuses tags that do not reproduce the start position of the game.

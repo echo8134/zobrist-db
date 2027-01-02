@@ -11,7 +11,7 @@ use crate::game::{
     Node, Outcome, Step, Steps, Tag,
 };
 use crate::openings::{Opening, opening_at};
-use crate::pgn::{correct_fen, escaped_tag_value, validate_comment};
+use crate::pgn::{correct_fen, escaped_tag_value, has_only_tags, validate_comment};
 use crate::shapes::{self, Shapes};
 
 /// Each choice plays one move from the start of the game. An empty place is the start.
@@ -299,6 +299,8 @@ struct EditorState {
     place: Place,
     position: ChessPosition,
     marked: Vec<MarkedMistake>,
+    /// What the `FEN` tag said as long as the game had only tags, if that is not its start.
+    refused_fen: Option<String>,
 }
 
 /// What [`GameEditor::mark_mistake`] added to a game.
@@ -842,6 +844,7 @@ impl GameEditor {
             .map_err(|NoSuchPlace| PlayError::IllegalMove)?;
         let mut next = before.current;
         next.marked.clone_from(&self.current.marked);
+        next.refused_fen.clone_from(&self.current.refused_fen);
         let played = Place(vec![0; ply + 1]);
         let node = EditorState::node_at(&mut next.game, &played).map_err(refused)?;
         let judged = |&glyph: &AnnotationSymbol| MoveSymbol::from_glyph(glyph).is_some();
@@ -1042,7 +1045,7 @@ impl GameEditor {
     }
 
     fn replace_state(&mut self, mut next: EditorState) -> bool {
-        correct_fen(&mut next.game);
+        next.correct_fen();
         let before = mem::replace(&mut self.current, next);
         // Playing a move already in the game advances the place and preserves both histories.
         let changed = self.current.game != before.game;
@@ -1062,6 +1065,20 @@ impl EditorState {
             game,
             place: Place::default(),
             marked: Vec::new(),
+            refused_fen: None,
+        }
+    }
+
+    /// Lets the `FEN` tag name the start of the game, and say again what it said before once the
+    /// game has only tags again.
+    fn correct_fen(&mut self) {
+        if let Some(refused) = correct_fen(&mut self.game) {
+            self.refused_fen = Some(refused);
+        } else if has_only_tags(&self.game)
+            && let Some(refused) = self.refused_fen.take()
+            && let Some(tag) = self.game.tags.iter_mut().find(|tag| tag.name == "FEN")
+        {
+            tag.value = refused;
         }
     }
 
