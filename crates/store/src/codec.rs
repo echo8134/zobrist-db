@@ -15,8 +15,9 @@ use zobrist_core::rules::{
 
 use crate::index_file::Card;
 use crate::move_codes::{read_word, write_word};
+use crate::positions::GameReader;
 use crate::storage::{ANNOTATIONS, GAMES, MOVES, NAMES, PARTS, PartReader, VALUES};
-use crate::{Database, PgnGameRow, pgn_year, read_bytes};
+use crate::{Database, OpenError, PgnGameRow, pgn_year, read_bytes};
 
 pub(super) const RESULT: u8 = 3;
 pub(super) const START: u8 = 4;
@@ -105,6 +106,12 @@ impl Encoder {
 
     /// Adds a game to the parts. A refused game can leave some of its bytes there.
     pub(super) fn push(&mut self, game: &Game, parts: &mut [Vec<u8>; PARTS]) -> io::Result<()> {
+        if game.size() > MAX_STORED_GAME_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "game is too large to read back from the database",
+            ));
+        }
         let [games, moves, annotations, names, values] = parts;
         let line = game.main_line();
         let start = game.start_position();
@@ -602,6 +609,25 @@ impl<'file> Decoder<'file> {
         Ok(())
     }
 
+    /// Reads the start position of the game with this header. Earlier versions refused some `FEN`
+    /// tags that are corrected now, and stored these games with only tags and the standard
+    /// position.
+    fn start(&mut self, header: &Header) -> io::Result<ChessPosition> {
+        let start = header.start(&mut self.games)?;
+        if header.moves > 0 || header.flags & (START | ANNOTATED) != 0 {
+            return Ok(start);
+        }
+        let tags = self.games.position;
+        let fen = self.find_tag("FEN")?;
+        self.games.seek(tags)?;
+        let Some(fen) = fen else {
+            return Ok(start);
+        };
+        let fen = self.copy_tag("FEN", fen, &mut 0)?;
+        let game = GameBuilder::new(vec![fen], start).finish(header.result);
+        Ok(game.start_position().clone())
+    }
+
     fn read_tag(&mut self) -> io::Result<(&'file str, usize)> {
         let name = read_reference(&mut self.games, &self.dictionary.names)?;
         let index = usize::try_from(read_number(&mut self.games)?).map_err(|_| damaged())?;
@@ -614,14 +640,19 @@ impl<'file> Decoder<'file> {
     /// Reads the row of the next game, and returns the index of its `UTCDate`.
     pub(super) fn next_utc_date(&mut self) -> io::Result<Option<usize>> {
         self.header()?.skip_start(&mut self.games)?;
-        let mut utc_date = None;
+        self.find_tag("UTCDate")
+    }
+
+    /// Reads all tags of a game and returns the index of the first value with this name.
+    fn find_tag(&mut self, wanted: &str) -> io::Result<Option<usize>> {
+        let mut found = None;
         for _ in 0..read_number(&mut self.games)? {
             let (name, index) = self.read_tag()?;
-            if utc_date.is_none() && name == "UTCDate" {
-                utc_date = Some(index);
+            if found.is_none() && name == wanted {
+                found = Some(index);
             }
         }
-        Ok(utc_date)
+        Ok(found)
     }
 
     pub(super) fn value(&mut self, index: usize) -> io::Result<Cow<'file, str>> {
@@ -705,7 +736,7 @@ impl<'file> Decoder<'file> {
         mut inspect: impl FnMut(&ChessPosition, Option<ChessMove>),
     ) -> io::Result<()> {
         let header = self.header()?;
-        let mut position = header.start(&mut self.games)?;
+        let mut position = self.start(&header)?;
         self.skip_tags()?;
         let mut moves = self.moves.by_ref().take(header.moves);
         while moves.limit() > 0 {
@@ -795,7 +826,7 @@ impl<'file> Decoder<'file> {
     fn read_line(&mut self, line: &mut Vec<u8>) -> io::Result<PositionRecord> {
         let header = self.header()?;
         let record = PositionRecord {
-            start: header.start(&mut self.games)?,
+            start: self.start(&header)?,
             result: header.result,
             tags: Vec::new(),
             found: None,
@@ -806,6 +837,14 @@ impl<'file> Decoder<'file> {
             return Err(damaged());
         }
         Ok(record)
+    }
+
+    /// Reads the row of the next game, and returns where it starts if it has no moves.
+    pub(super) fn next_start_without_moves(&mut self) -> io::Result<Option<ChessPosition>> {
+        let header = self.header()?;
+        let start = self.start(&header)?;
+        self.skip_tags()?;
+        Ok((header.moves == 0).then_some(start))
     }
 
     /// Skips the row and the main line, for a reader that needs no annotations.
@@ -873,7 +912,8 @@ impl<'file> Decoder<'file> {
     ) -> io::Result<IndexedGame> {
         let place = self.games.position;
         let header = self.header()?;
-        let mut position = header.start(&mut self.games)?;
+        let mut position = self.start(&header)?;
+        let set_up = header.flags & START != 0 || position != ChessPosition::default();
         let row = PgnGameRow::from_tags(number, &self.read_tags()?, header.result);
         let mut moves = self.moves.by_ref().take(header.moves);
         let mut ply = 0;
@@ -889,7 +929,7 @@ impl<'file> Decoder<'file> {
             row,
             result: header.result,
             moves: header.moves,
-            set_up: (header.flags & START != 0).then_some(place),
+            set_up: set_up.then_some(place),
         })
     }
 
@@ -1026,6 +1066,13 @@ pub(super) fn find_position(
     card: &Card,
     target: &ChessPosition,
 ) -> io::Result<Option<Occurrence>> {
+    // The card of a game without moves does not always tell where it starts.
+    if card.moves == 0 {
+        let mut games = GameReader::new(database);
+        let game = games.at(card.row.number - 1).map_err(OpenError::into_io)?;
+        let record = game.next_position(target, &mut Vec::new(), false, None)?;
+        return Ok(record.and_then(|record| record.found));
+    }
     let mut position = if let Some(place) = card.set_up {
         let mut games = database.reader(GAMES, place)?;
         Header::read(&mut games)?.start(&mut games)?
@@ -1192,7 +1239,8 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::thread;
 
-    use zobrist_core::game::GameBuilder;
+    use zobrist_core::game::{GameBuilder, Outcome};
+    use zobrist_core::pgn::read_single_game;
     use zobrist_core::rules::ChessPosition;
 
     use super::{
@@ -1289,6 +1337,26 @@ mod tests {
         );
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_stored_comment_with_windows_line_ends_equals_the_one_in_a_pgn() {
+        let text = "one\r\ntwo\rthree";
+        let mut bytes = vec![COMMENT];
+        write_number(&mut bytes, text.len() as u64);
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.push(END_GAME);
+        let mut builder = GameBuilder::new(Vec::new(), ChessPosition::default());
+        read_annotations(
+            &mut bytes.as_slice(),
+            &mut io::Read::take(io::empty(), 0),
+            &mut builder,
+        )
+        .unwrap();
+        let pgn = format!("{{{text}}} *");
+        let parsed = read_single_game(pgn.as_bytes()).unwrap();
+        assert!(parsed.left_out.is_empty());
+        assert_eq!(builder.finish(Outcome::Unknown), parsed.game);
     }
 
     #[test]

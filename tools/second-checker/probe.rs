@@ -234,7 +234,9 @@ fn search(path: &Path) {
 }
 
 fn one(pgn: &str) -> Game {
-    pgn::read_single_game(&std::fs::read(pgn).unwrap()).unwrap()
+    pgn::read_single_game(&std::fs::read(pgn).unwrap())
+        .unwrap()
+        .game
 }
 
 // Read the entire list, then ask for all selected games in reverse order.
@@ -622,7 +624,7 @@ fn main() {
         "rejected" | "large" => return report(path, command == "large"),
         "analysis" => {
             let game = pgn::read_single_game(&std::fs::read(path).unwrap());
-            println!("{:?}", game.map(|g| g.counts().main_line_moves));
+            println!("{:?}", game.map(|g| g.game.counts().main_line_moves));
             return;
         }
         "search" => return search(path),

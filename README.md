@@ -31,7 +31,11 @@ use zobrist_store::{Database, DatabaseWriter};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = Path::new("example.zobrist");
-    let game = pgn::read_single_game(b"1. e4 c5 2. Nf3 *").ok_or("invalid PGN")?;
+    let pgn::SingleGame { game, left_out } =
+        pgn::read_single_game(b"1. e4 c5 2. Nf3 *").ok_or("invalid PGN")?;
+    if !left_out.is_empty() {
+        return Err(format!("PGN would lose text: {left_out}").into());
+    }
     let mut writer = DatabaseWriter::create(path)?;
     writer.push(&game)?;
     writer.finish()?;

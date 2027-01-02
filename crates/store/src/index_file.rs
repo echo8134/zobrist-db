@@ -31,7 +31,9 @@
 //!
 //! A position has an 80-bit key. The first bits choose its bucket, the next 16 are its tag there.
 //! Positions with equal keys count as the same, which chance makes unlikely even in a billion of
-//! them. Each game counts once, where it first reaches the position in its main line.
+//! them. Each game counts once, where it first reaches the position in its main line. Earlier
+//! versions counted a game with only tags at the standard position if they refused its `FEN` tag,
+//! so a reader moves it to where it starts.
 //!
 //! A bucket has a `u16` number of common positions, then for each its tag and the distance of its
 //! list before the bucket in five bytes. The games with less common positions follow, and the
@@ -74,14 +76,14 @@ use zobrist_core::game::Outcome;
 use zobrist_core::rules::{ChessPosition, Color, Piece};
 
 use crate::codec::{
-    Decoder, IndexedGame, Location, damaged, read_number, result_code, result_from_code,
-    write_number,
+    Decoder, Dictionary, IndexedGame, Location, damaged, read_number, result_code,
+    result_from_code, write_number,
 };
 use crate::list_tables::{ListFields, ListTables, Selection, SortedTexts};
 use crate::packing::{self, BitReader, BitWriter};
 use crate::storage::{PartReader, Source, VALUES};
 use crate::writer::Output;
-use crate::{Database, PendingWrite, PgnGameRow, StagingDirectory, pgn_year};
+use crate::{Database, OpenError, PendingWrite, PgnGameRow, StagingDirectory, pgn_year};
 
 const FOOTER: usize = 11 * 8 + 4 * 4 + ListTables::BYTES;
 const CARDS: usize = 32;
@@ -912,6 +914,8 @@ pub(super) struct IndexPiece {
     pub lists: ListTables,
     /// See [`Database::dates`].
     pub dates: OnceLock<Option<SortedTexts>>,
+    /// The games that an earlier version listed at the standard position, and where they start.
+    misplaced: OnceLock<Vec<(u64, ChessPosition)>>,
     values_offset: u64,
 }
 
@@ -934,13 +938,32 @@ pub(super) enum Games {
 
 /// The games of a common position in their original order.
 pub(super) struct List {
-    pub count: usize,
+    /// How many games have the position.
+    pub total: usize,
+    /// How many games the index lists, also those that are left out.
+    count: usize,
     /// The stored codes of the next moves, or none where the game ends.
     pub moves: Vec<Option<u16>>,
     /// For each of these moves the games, White wins, Black wins and draws.
     pub counts: Vec<[usize; 4]>,
     games: u64,
     start: Vec<u8>,
+    /// The games that do not have the position after all, in ascending order.
+    left_out: Vec<u64>,
+}
+
+impl List {
+    /// Leaves out these games, after which no move was played. No search shows their results, so
+    /// those stay.
+    fn leave_out(&mut self, games: &[(u64, ChessPosition)]) -> io::Result<()> {
+        if let Some(end) = self.moves.iter().position(Option::is_none) {
+            let count = &mut self.counts[end][0];
+            *count = count.checked_sub(games.len()).ok_or_else(damaged)?;
+            self.total -= games.len();
+            self.left_out = games.iter().map(|(number, _)| *number).collect();
+        }
+        Ok(())
+    }
 }
 
 /// Adjacent games of a list, and how often each next move was played in those that count.
@@ -1010,11 +1033,46 @@ impl PositionIndex {
 
     /// Reads one of the tag values of the indexed games.
     pub(super) fn value(&self, reader: &mut PartReader<'_>, number: u64) -> io::Result<String> {
-        let piece = self
-            .pieces
-            .partition_point(|piece| piece.covered.values <= number);
-        let piece = self.pieces.get(piece).ok_or_else(damaged)?;
-        piece.value(reader, number)
+        let mut value = Vec::new();
+        let end = number.checked_add(1).ok_or_else(damaged)?;
+        self.visit_values(reader, number..end, |_, text| {
+            value.extend_from_slice(text);
+            Ok(())
+        })?;
+        String::from_utf8(value).map_err(|_| damaged())
+    }
+
+    /// Looks up consecutive values like separate calls to `value`, reading each group once.
+    pub(super) fn visit_values(
+        &self,
+        reader: &mut PartReader<'_>,
+        mut numbers: Range<u64>,
+        mut visit: impl FnMut(u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        while !numbers.is_empty() {
+            let piece = self
+                .pieces
+                .partition_point(|piece| piece.covered.values <= numbers.start);
+            let piece = self.pieces.get(piece).ok_or_else(damaged)?;
+            let block = (numbers.start - piece.before.values) / VALUE_STRIDE;
+            let bytes = piece.value_block(reader, block)?;
+            let mut rest = bytes.as_slice();
+            let first = piece.before.values + block * VALUE_STRIDE;
+            let end = first
+                .saturating_add(VALUE_STRIDE)
+                .min(piece.covered.values)
+                .min(numbers.end);
+            for number in first..end {
+                let length = usize::try_from(read_number(&mut rest)?).map_err(|_| damaged())?;
+                let (value, later) = rest.split_at_checked(length).ok_or_else(damaged)?;
+                if number >= numbers.start {
+                    visit(number, value)?;
+                }
+                rest = later;
+            }
+            numbers.start = end;
+        }
+        Ok(())
     }
 }
 
@@ -1095,6 +1153,7 @@ impl IndexPiece {
             years_checksum,
             lists,
             dates: OnceLock::new(),
+            misplaced: OnceLock::new(),
             values_offset,
         })
     }
@@ -1304,9 +1363,7 @@ impl IndexPiece {
         )
     }
 
-    fn value(&self, reader: &mut PartReader<'_>, number: u64) -> io::Result<String> {
-        let number = number - self.before.values;
-        let block = number / VALUE_STRIDE;
+    fn value_block(&self, reader: &mut PartReader<'_>, block: u64) -> io::Result<Vec<u8>> {
         let start = self.value_offset(block)?;
         let end = if (block + 1) * VALUE_STRIDE < self.values() {
             self.value_offset(block + 1)?
@@ -1315,15 +1372,7 @@ impl IndexPiece {
         };
         let length = end.checked_sub(start).ok_or_else(damaged)?;
         reader.seek(start)?;
-        let bytes = reader.read_vec(length)?;
-        let mut rest = bytes.as_slice();
-        let mut value = rest;
-        for _ in 0..=number % VALUE_STRIDE {
-            let length = read_number(&mut rest)?;
-            let length = usize::try_from(length).map_err(|_| damaged())?;
-            (value, rest) = rest.split_at_checked(length).ok_or_else(damaged)?;
-        }
-        String::from_utf8(value.to_vec()).map_err(|_| damaged())
+        reader.read_vec(length)
     }
 
     /// The number of tag values that this index covers.
@@ -1363,7 +1412,53 @@ impl IndexPiece {
         Ok(years.iter().map(|year| u16::from_le_bytes(*year)).collect())
     }
 
-    pub(super) fn find(&self, target: &ChessPosition) -> io::Result<Games> {
+    /// The games with this position, wherever the index lists them.
+    pub(super) fn find(&self, database: &Database, target: &ChessPosition) -> io::Result<Games> {
+        let found = self.listed(target)?;
+        let misplaced = cached_column(&self.misplaced, || self.find_misplaced(database))?;
+        let missing = misplaced.iter().filter(|(_, start)| start == target);
+        let missing: Vec<_> = missing.map(|(number, _)| *number).collect();
+        let mut games = match found {
+            Games::Common(mut list) if *target == ChessPosition::default() => {
+                list.leave_out(misplaced)?;
+                return Ok(Games::Common(list));
+            }
+            Games::Common(list) if missing.is_empty() => return Ok(Games::Common(list)),
+            found @ (Games::Common(_) | Games::Candidates(_)) => self.numbers(found)?,
+        };
+        games.extend(missing);
+        games.sort_unstable();
+        games.dedup();
+        Ok(Games::Candidates(games))
+    }
+
+    /// Reads the games without moves that the index lists at the standard position.
+    fn find_misplaced(&self, database: &Database) -> io::Result<Vec<(u64, ChessPosition)>> {
+        if !Dictionary::on_demand(database)?.has_name("FEN") {
+            return Ok(Vec::new());
+        }
+        let standard = ChessPosition::default();
+        let mut without_moves = Vec::new();
+        match self.listed(&standard)? {
+            Games::Candidates(games) => without_moves = games,
+            Games::Common(list) if list.moves.contains(&None) => self.visit_all(&list, |game| {
+                if list.moves[game.next].is_none() {
+                    without_moves.push(game.number);
+                }
+            })?,
+            Games::Common(_) => {}
+        }
+        let numbers: Vec<_> = without_moves.iter().map(|number| number + 1).collect();
+        let misplaced = database.read_shares(&numbers, |games, number| {
+            let start = games.row_at(number - 1)?.next_start_without_moves()?;
+            let start = start.filter(|start| *start != standard);
+            Ok(start.map(|start| (number - 1, start)))
+        });
+        misplaced.map_err(OpenError::into_io)
+    }
+
+    /// The games with this position as the index lists them.
+    fn listed(&self, target: &ChessPosition) -> io::Result<Games> {
         let key = Key::new(target);
         let bits = self.buckets.len().ilog2();
         let place = self.buckets[key.bucket(bits)?];
@@ -1430,9 +1525,18 @@ impl IndexPiece {
     }
 
     /// The games to replay for a position, in ascending order.
-    pub(super) fn games_with(&self, target: &ChessPosition) -> io::Result<Vec<u64>> {
+    pub(super) fn games_with(
+        &self,
+        database: &Database,
+        target: &ChessPosition,
+    ) -> io::Result<Vec<u64>> {
+        self.numbers(self.find(database, target)?)
+    }
+
+    /// The zero-based numbers of all these games.
+    fn numbers(&self, found: Games) -> io::Result<Vec<u64>> {
         let mut games = Vec::new();
-        match self.find(target)? {
+        match found {
             Games::Candidates(candidates) => games = candidates,
             Games::Common(list) => self.visit_all(&list, |game| games.push(game.number))?,
         }
@@ -1470,11 +1574,13 @@ impl IndexPiece {
         }
         start.drain(..length);
         Ok(Some(List {
+            total: count,
             count,
             moves: codes,
             counts,
             games: offset + length as u64,
             start,
+            left_out: Vec::new(),
         }))
     }
 
@@ -1554,7 +1660,7 @@ impl IndexPiece {
         if wanted.start >= list.count {
             return Ok(page);
         }
-        if selected.is_none() && filter.is_none() && hidden.is_empty() {
+        if selected.is_none() && filter.is_none() && hidden.is_empty() && list.left_out.is_empty() {
             self.visit_listed(list, wanted.start, wanted.len(), |game| {
                 if page.len() < wanted.len() {
                     page.push(game);
@@ -1604,7 +1710,7 @@ impl IndexPiece {
         selected: Option<&[bool]>,
         filter: Option<&ResultFilter<'_>>,
     ) -> io::Result<Selection> {
-        if selected.is_none() && filter.is_none() && list.count as u64 == self.games() {
+        if selected.is_none() && filter.is_none() && list.total as u64 == self.games() {
             return self.every_game();
         }
         let mut matches = Selection::none(usize::try_from(self.games()).map_err(|_| damaged())?);
@@ -1706,7 +1812,7 @@ impl IndexPiece {
                 }
                 let ply = least.saturating_add(reader.read(ply_bits).to_le_bytes()[0]);
                 let next = usize::from(reader.read(next_bits).to_le_bytes()[0]);
-                if index < before {
+                if index < before || list.left_out.binary_search(&number).is_ok() {
                     continue;
                 }
                 if next >= list.moves.len() {
@@ -2211,7 +2317,8 @@ mod tests {
         let path = directory.0.join("games");
         let game = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown);
         let (database, start) = indexed(&path, &vec![game; GAMES])?;
-        let Games::Common(list) = only(&database)?.find(&ChessPosition::default())? else {
+        let Games::Common(list) = only(&database)?.find(&database, &ChessPosition::default())?
+        else {
             return Err("No list".into());
         };
         let mut bytes = fs::read(&path)?;
@@ -2244,7 +2351,7 @@ mod tests {
         let game = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown);
         let (database, start) = indexed(&path, &vec![game; GAMES])?;
         let start_position = ChessPosition::default();
-        let Games::Common(list) = only(&database)?.find(&start_position)? else {
+        let Games::Common(list) = only(&database)?.find(&database, &start_position)? else {
             return Err("No list".into());
         };
         assert_eq!(list.count, GAMES);
@@ -2258,7 +2365,7 @@ mod tests {
         bytes[end..end + 4].copy_from_slice(&checksum);
         fs::write(&path, bytes)?;
         let database = Database::open(&path)?;
-        assert!(only(&database)?.find(&start_position).is_err());
+        assert!(only(&database)?.find(&database, &start_position).is_err());
         let found = Database::compare_position(
             &[database],
             &start_position,

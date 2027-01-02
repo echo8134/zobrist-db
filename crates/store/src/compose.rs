@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, Seek as _};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,12 +14,13 @@ use zobrist_core::pgn::Entry;
 use crate::codec::{self, Decoder, Dictionary, Location};
 #[cfg(unix)]
 use crate::pgn_file::is_alone;
-use crate::storage::{BLOCK, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
+use crate::query::PAGE_SIZE;
+use crate::storage::{BLOCK, NEWEST, PARTS, PLACE, PLACES, Source, StoredSegment, VALUES};
 use crate::unused::{self, Unused};
 use crate::writer::{Exchange, Growth, publish_new, stage};
 use crate::{
-    Condition, Database, DatabaseId, DatabaseWriter, Folder, Locked, Name, OpenError, PendingWrite,
-    PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
+    Condition, Database, DatabaseId, DatabaseWriter, Folder, GameQuery, Locked, Name, OpenError,
+    PendingWrite, PgnBatch, PgnGameRow, PgnWriteConflict, StagingDirectory, VERSION,
 };
 
 impl Database {
@@ -55,6 +56,9 @@ pub struct StoredGame {
 
 /// Append one game to an existing collection and report publication and durability.
 /// Open databases remain snapshots. Reopen the path to see the new game and indexes.
+/// In a damaged collection the game is refused as [`io::ErrorKind::InvalidData`] if it could not be
+/// opened or listed afterwards. The file then stays as it was, and trying again does not help. The
+/// player needs a backup or a new collection.
 /// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
 pub fn append_database_game(path: &Path, game: &Game) -> io::Result<StoredGame> {
     append_game(path, None, game)
@@ -268,6 +272,13 @@ impl Addition {
             // A save that writes a new file does this when it makes its own folder.
             StagingDirectory::sweep(path);
             let end = earlier.end()?;
+            // After an interrupted save, extend repairs the header or cuts off a tail.
+            // Truncating back to end cannot undo either. Check for damage before that repair.
+            let mut named = [0; 16];
+            earlier.source.read(&mut named, NEWEST)?;
+            if source.1.len() != end || named != earlier.place.bytes() {
+                earlier.verify().map_err(OpenError::into_io)?;
+            }
             let unpublished = Unpublished(Some((Arc::clone(&earlier.source), end)));
             return Ok(Self {
                 path: path.to_owned(),
@@ -281,7 +292,7 @@ impl Addition {
             });
         };
         let (replacement, file) = Replacement::of(path, source, task)?;
-        let saves = earlier.all_saves(VERSION)?;
+        let saves = earlier.kept_saves(VERSION)?;
         let growth = Growth::rewrite(&earlier, &saves, exchange.as_mut(), &unused, file, task)?;
         Ok(Self {
             path: path.to_owned(),
@@ -465,28 +476,134 @@ fn verify_growth(
     let dictionary = Dictionary::of_added(written, earlier.state.values, lengths[VALUES])?;
     let decoder =
         |number, location| Decoder::with_dictionary(written, &dictionary, number, location);
+    // Growth::finish opened this state with Database::at, just as open will once the header
+    // names it. Keep the lookups independent of the writer's dictionary and offsets.
+    let mut reader = written.clone();
+    let mut rows = Vec::new();
+    let mut check = |index, game: &Game| -> io::Result<()> {
+        let number = NonZeroU64::MIN.saturating_add(index);
+        // Check a replacement and both ends of a batch directly as well.
+        if (index <= count || number.get() == written.game_count())
+            && reader.game(number).map_err(OpenError::into_io)?.as_ref() != Some(game)
+        {
+            return Err(codec::damaged());
+        }
+        verify_row(written, number, game, &mut rows)?;
+        if !expected(game) {
+            return Err(unexpected("The new game did not read back unchanged."));
+        }
+        Ok(())
+    };
     if let Some(exchange) = exchange {
         let starts = std::array::from_fn(|part| exchange.earlier[part].start);
         let end = std::array::from_fn(|part| starts[part] + exchange.bytes[part].len() as u64);
         let mut decoder = decoder(exchange.game, Location::after(starts))?;
-        let game = decoder.next_game()?;
-        if !game.is_some_and(|game| expected(&game)) || decoder.location() != Location::after(end) {
+        let game = decoder.next_game()?.ok_or_else(codec::damaged)?;
+        check(exchange.game, &game)?;
+        if decoder.location() != Location::after(end) {
             return Err(unexpected("The new game did not read back unchanged."));
         }
     }
     // The names and values of an exchanged game lie behind the others and belong to no other game.
-    let mut decoder = decoder(count, Location::after(ends))?;
-    let mut read = 0;
-    while let Some(game) = decoder.next_game()? {
-        read += 1;
-        if !expected(&game) {
-            return Err(unexpected("The new game did not read back unchanged."));
-        }
-    }
-    if read != added || dictionary.values() as u64 != written.state.values {
+    let appended = decoder(count, Location::after(ends))?;
+    if count.checked_add(added) != Some(written.game_count())
+        || dictionary.values() as u64 != written.state.values
+    {
         return Err(unexpected("The new game did not read back unchanged."));
     }
+    verify_appended(earlier, written, appended, check)?;
     unused.verify(written)
+}
+
+/// For each game, walk exactly the path of `Database::game` from `near`. Games starting
+/// at the same place share the skips. Compare all three positions with the decoder
+/// that actually reads the game, so a skip that lands elsewhere refuses the save.
+fn verify_appended(
+    earlier: &Database,
+    written: &Database,
+    mut direct: Decoder<'_>,
+    mut check: impl FnMut(u64, &Game) -> io::Result<()>,
+) -> io::Result<()> {
+    let count = earlier.game_count();
+    let batch = written.game_count() - count > 1;
+    if batch {
+        verify_values(written, earlier.state.values, &mut direct)?;
+    }
+    let mut walk = None;
+    for index in count..written.game_count() {
+        if batch {
+            let near = written.near(index);
+            if walk.as_ref().is_none_or(|(from, _)| *from != near) {
+                let mut decoder = Decoder::for_few_games(written, near.0, near.1)?;
+                for _ in near.0..index {
+                    decoder.skip_stored_game()?;
+                }
+                walk = Some((near, decoder));
+            }
+            let (_, decoder) = walk.as_mut().ok_or_else(codec::damaged)?;
+            if decoder.location() != direct.location() {
+                return Err(codec::damaged());
+            }
+            decoder.skip_stored_game()?;
+        }
+        let game = direct.next_game()?.ok_or_else(codec::damaged)?;
+        check(index, &game)?;
+    }
+    direct.check_end()
+}
+
+/// The encoder gives the batch its own tag values. Check every one by number in
+/// file order, once even when many games share it.
+fn verify_values(written: &Database, mut first: u64, direct: &mut Decoder<'_>) -> io::Result<()> {
+    let end = written.state.values;
+    let mut check = |number, value: &[u8]| {
+        let index = usize::try_from(number).map_err(|_| codec::damaged())?;
+        if direct.value(index)?.as_bytes() != value {
+            return Err(codec::damaged());
+        }
+        Ok(())
+    };
+    if let Some(index) = &written.index {
+        let mut reader = written.reader(VALUES, 0)?;
+        index.visit_values(&mut reader, first..index.covered.values, &mut check)?;
+        first = first.max(index.covered.values);
+    }
+    if first < end {
+        let mut reader = Decoder::for_few_games(written, 0, Location::default())?;
+        for number in first..end {
+            let value = usize::try_from(number).map_err(|_| codec::damaged())?;
+            check(number, reader.value(value)?.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn verify_row(
+    written: &Database,
+    number: NonZeroU64,
+    game: &Game,
+    rows: &mut Vec<PgnGameRow>,
+) -> io::Result<()> {
+    // Games in a batch share a page. Its rows can depend on other games on the same page.
+    let index = usize::try_from(number.get() - 1).map_err(|_| codec::damaged())?;
+    let offset = index % PAGE_SIZE;
+    if rows
+        .get(offset)
+        .is_none_or(|row| row.number != number.get())
+    {
+        let page = NonZeroUsize::new(index / PAGE_SIZE + 1);
+        *rows = Database {
+            indexes: Arc::default(),
+            ..written.clone()
+        }
+        .query(&GameQuery::default(), page)
+        .map_err(OpenError::into_io)?
+        .rows;
+    }
+    if rows.get(offset) != Some(&PgnGameRow::new(number.get(), game)) {
+        return Err(codec::damaged());
+    }
+    Ok(())
 }
 
 /// Whether the copy of a segment holds the same blocks. Those with an unused text have to hold zeros
@@ -701,6 +818,8 @@ impl PgnBatch {
     /// The target must hold the `expected` database, in whatever file, or be absent for a new one.
     /// The owner records the complete collection before its file shows the new games. Without
     /// a new game it records nothing and the collection stays as it is.
+    /// If the owner refuses, no game changes. Bytes that an interrupted save has left behind the
+    /// published ones may be gone.
     /// Another program can save at the same moment, see [the limits](crate#two-saves-at-once).
     pub fn add_new_to_database(
         mut self,
@@ -1301,6 +1420,30 @@ mod tests {
         // The refused replacement holds its lock until then, and on Windows a lock stops readers.
         drop(source);
         assert_eq!(fs::read(&path)?, saved);
+        Ok(())
+    }
+
+    /// A damaged record of an earlier save may be left out of a new file. One that the drive cannot
+    /// read now may be sound, so it must not be dropped.
+    #[test]
+    fn a_record_of_a_save_that_the_drive_cannot_read_is_not_left_out() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("unreadable.zobrist"))?;
+        let path = root.0.join("games.zobrist");
+        DatabaseWriter::create(&path)?.finish()?;
+        let game = GameBuilder::new(Vec::new(), ChessPosition::default()).finish(Outcome::Unknown);
+        append_database_game(&path, &game)?;
+        append_database_game(&path, &game)?;
+        let database = Database::open(&path).unwrap();
+        let saves = database.kept_saves(VERSION)?;
+        assert_eq!(saves.len(), 3);
+        for newer in &saves[..2] {
+            let unreadable = &database.source.unreadable;
+            unreadable.store(newer.previous, Ordering::Relaxed);
+            let refused = database.kept_saves(VERSION).map(|saves| saves.len());
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::Other);
+            assert!(matches!(database.verify(), Err(OpenError::Read(_))));
+            database.verify_games().unwrap();
+        }
         Ok(())
     }
 
@@ -1925,7 +2068,7 @@ mod tests {
         let whole = games(&whole)?;
         assert_eq!(
             whole,
-            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap())
+            GAMES.map(|game| read_single_game(game.as_bytes()).unwrap().game)
         );
         for first in 1..5 {
             let path = root.0.join(format!("{first}.zobrist"));
@@ -1938,6 +2081,59 @@ mod tests {
             );
             assert_eq!(games(&path)?, whole);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn checking_a_batch_does_not_read_the_same_blocks_for_every_game() -> io::Result<()> {
+        let root = StagingDirectory::beside(&env::temp_dir().join("batch-reads.zobrist"))?;
+        let path = root.0.join("games");
+        DatabaseWriter::create(&path)?.finish()?;
+        let earlier = Database::open(&path).map_err(OpenError::into_io)?;
+        // The new games span several index blocks and list pages. Each also refers back
+        // to the first tag value, even after the later values fill several blocks.
+        let count = 512;
+        let mut batch = PgnBatch::new()?;
+        for game in 0..count {
+            batch.push(&format!(
+                "[White \"Ada\"]\n[GameId \"{game:0128}\"]\n[Result \"1-0\"]\n\n\
+                 1. e4 {{Note {game}}} (1. d4 d5) e5 1-0\n"
+            ))?;
+        }
+        let key = GameKey(&[("GameId", WHOLE)]);
+        let report = batch.add_new_to_database(&path, Some(earlier.id()), key, |_| Ok(()))?;
+        assert_eq!(report.added, count);
+        let mut written = Database::open(&path).map_err(OpenError::into_io)?;
+        let opened = written.source.bytes_read.load(Ordering::Relaxed);
+        let mut games = 0;
+        verify_growth(
+            &earlier,
+            &written,
+            None,
+            &Unused::default(),
+            count,
+            |game| {
+                let id = format!("{games:0128}");
+                games += 1;
+                game.tag("GameId") == Some(id.as_str())
+            },
+        )?;
+        assert_eq!(games, count);
+        let read = written.source.bytes_read.load(Ordering::Relaxed) - opened;
+        // Allow several blocks per group of indexed games, even at part boundaries.
+        let groups = count.div_ceil(crate::index_file::BLOCK_GAMES);
+        assert!(read < groups * 12 * BLOCK as u64, "{read} bytes");
+        let mut reader = Database::open(&path).map_err(OpenError::into_io)?;
+        let mut stored = written.games().map_err(OpenError::into_io)?;
+        for index in 0..count {
+            let number = NonZeroU64::MIN.saturating_add(index);
+            let expected = stored.next().unwrap().map_err(OpenError::into_io)?;
+            assert_eq!(
+                reader.game(number).map_err(OpenError::into_io)?,
+                Some(expected)
+            );
+        }
+        assert!(stored.next().is_none());
         Ok(())
     }
 
