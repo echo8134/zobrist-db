@@ -4,7 +4,7 @@ Noticed by: unsynced_folder_others
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -158,7 +158,7 @@
+@@ -167,7 +167,7 @@
                  if let Err(error) = sync_name(&parent) {
                      // What a failed sync has lost no later one saves, so the next save has to write
                      // the name again. This does nothing if another file has its folder there.
@@ -12,4 +12,4 @@ diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 +                    fs::remove_dir_all(&parent).ok();
                      return Err(failed(error));
                  }
-                 let staging = StagingDirectory::beside(&path).map_err(failed)?;
+                 // Racing creators publish a whole folder, including the immutable owner. All of them

@@ -5,12 +5,11 @@ Noticed by: unsynced_folder_history
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -254,8 +254,6 @@
-         if synced.is_err() {
-             // If this stops between the two names, the next save creates the folder again.
-             let other = StagingDirectory::beside(&self.path)?;
--            fs::rename(&self.path, &other.0)?;
--            fs::rename(&other.0, &self.path)?;
+@@ -263,7 +263,6 @@
+             use rustix::fs::{CWD, RenameFlags, renameat_with};
+             let owner = fs::read(self.path.join("owner"))?;
+             let new = staged_folder(&self.path, &owner)?;
+-            renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
          }
          synced
      }
