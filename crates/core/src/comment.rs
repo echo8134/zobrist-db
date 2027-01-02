@@ -29,6 +29,23 @@ pub fn without_marker(movetext: &str) -> &str {
         .unwrap_or(movetext)
 }
 
+/// The text with `\n` at the end of every line. Each `\r` directly before it belongs to the line
+/// end, or the text would read differently again once it is written. Any other `\r` stays.
+pub(crate) fn unix_line_ends(text: &str) -> Cow<'_, str> {
+    if !text.contains("\r\n") {
+        return Cow::Borrowed(text);
+    }
+    let mut lines = text.split('\n');
+    let last = lines.next_back().unwrap_or_default();
+    let mut unix = String::with_capacity(text.len());
+    for line in lines {
+        unix.push_str(line.trim_end_matches('\r'));
+        unix.push('\n');
+    }
+    unix.push_str(last);
+    Cow::Owned(unix)
+}
+
 /// The evaluation of a position, always from White's point of view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Evaluation {
