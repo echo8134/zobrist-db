@@ -1161,7 +1161,8 @@ fn is_left_by_a_save(lock: &Path) -> io::Result<bool> {
         if !inside.file_type()?.is_dir() {
             return Ok(false);
         }
-        if look_into(&inside.path())?.is_some_and(|mut further| further.next().is_some()) {
+        if let Some(further) = look_into(&inside.path())?.into_iter().flatten().next() {
+            further?;
             return Ok(false);
         }
     }
