@@ -17,6 +17,7 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
     let (plan_name, file) = match operation {
         "open-torn" => ("open/torn".to_owned(), DATABASE),
         "copy" => ("copy/small".to_owned(), COPY),
+        "pgn-no-exchange" => ("pgn-add/no-exchange".to_owned(), PGN),
         _ if operation.starts_with("pgn-") => (format!("{operation}/small"), PGN),
         _ => (format!("{operation}/small"), DATABASE),
     };
@@ -25,18 +26,20 @@ pub fn stop_at_each_call(name: &str) -> Result<Counts> {
     let folder = Directory::new(name)?;
     let (root, log, report) = (folder.root(), folder.beside("log"), folder.beside("report"));
     let start = plan.start(&root)?;
-    let (calls, _) = save(&plan_name, &folder, &start, &[])?;
+    let (calls, _) = save(&plan_name, &folder, &start, &plan.unknown)?;
     let path = root.join(file);
     let other = game(9000, 1, 40)?;
     let mut counts = Counts::new();
     for call in calls {
-        if ["close", "lseek", "fcntl", "dup"].contains(&call.name.as_str()) {
+        // A lock ends when its file is closed, so a close counts.
+        if call.refused || ["lseek", "fcntl", "dup"].contains(&call.name.as_str()) {
             continue;
         }
         write_tree(&root, &start)?;
         fs::write(&report, "")?;
         let command = saver(&plan_name, &root, &report)?;
-        let Some(stopped) = Stopped::after(&log, &call.name, call.number, &command)? else {
+        let Some(stopped) = Stopped::after(&log, &plan.unknown, &call.name, call.number, &command)?
+        else {
             *counts.entry("missed-stops").or_default() += 1;
             continue;
         };

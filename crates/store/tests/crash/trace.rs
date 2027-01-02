@@ -51,15 +51,7 @@ pub fn record(log: &Path, refusals: &[Refusal], command: &Command) -> Result<()>
     if !refusals.iter().any(|refusal| refusal.error == KILLED) {
         strace.arg("--seccomp-bpf");
     }
-    for Refusal {
-        call,
-        number,
-        error,
-    } in refusals
-    {
-        let when = number.map_or(String::new(), |number| format!(":when={number}"));
-        strace.args(["-e", &format!("inject={call}:error={error}{when}")]);
-    }
+    refuse(&mut strace, refusals);
     // The command can fail because of a refusal. What it reports about its saves counts.
     let output = wrap(strace, command)
         .output()
@@ -77,9 +69,10 @@ pub struct Stopped<'a> {
 }
 
 impl<'a> Stopped<'a> {
-    /// None if the program has ended without this call.
+    /// None if the program has ended without this call, which is none of those that are refused.
     pub fn after(
         log: &'a Path,
+        refusals: &[Refusal],
         call: &str,
         number: u64,
         command: &Command,
@@ -89,6 +82,7 @@ impl<'a> Stopped<'a> {
         // With `--seccomp-bpf` strace does not send the signal.
         let mut strace = strace(log, "signal=SIGSTOP");
         strace.args(["-e", &stop]);
+        refuse(&mut strace, refusals);
         let strace = wrap(strace, command).stdout(Stdio::null()).spawn()?;
         let mut stopped = Self { log, strace };
         while stopped.stops()?.is_empty() {
@@ -127,6 +121,18 @@ impl<'a> Stopped<'a> {
             thread::sleep(Duration::from_micros(500));
         }
         Ok(())
+    }
+}
+
+fn refuse(strace: &mut Command, refusals: &[Refusal]) {
+    for Refusal {
+        call,
+        number,
+        error,
+    } in refusals
+    {
+        let when = number.map_or(String::new(), |number| format!(":when={number}"));
+        strace.args(["-e", &format!("inject={call}:error={error}{when}")]);
     }
 }
 

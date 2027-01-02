@@ -71,6 +71,7 @@ stopped/open	stops=14 saves-of-others=14	stops=14 saves-of-others=14
 stopped/open-torn	stops=15 saves-of-others=15	stops=15 saves-of-others=15
 stopped/pgn-create	stops=47 saves-of-others=44	stops=47 saves-of-others=44
 stopped/pgn-add	stops=56 saves-of-others=49	stops=56 saves-of-others=49
+stopped/pgn-no-exchange	stops=56 saves-of-others=49	stops=56 saves-of-others=49
 stopped/pgn-replace	stops=58 saves-of-others=51	stops=58 saves-of-others=51
 stopped/pgn-delete	stops=67 saves-of-others=60	stops=67 saves-of-others=60
 killed/database	kills=40 saves=11	kills=10000 saves=10000
@@ -78,6 +79,7 @@ killed/pgn	kills=40 saves=8	kills=10000 saves=6300
 killed/large	kills=1	kills=1000 saves=4400
 several/database	kills=30 saves=22 openings=1000	kills=10000 saves=12000 openings=1000000
 several/pgn	kills=30 saves=29	kills=10000 saves=17000
+several/pgn-no-exchange	kills=30 saves=29	kills=10000 saves=17000
 full-disk/all	full-disks=1	operations=16 full-disks=39
 changed-byte/small	changes=2500	changes=210000
 changed-byte/index	changes=82	changes=13000

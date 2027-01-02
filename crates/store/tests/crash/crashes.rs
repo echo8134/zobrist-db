@@ -130,16 +130,9 @@ pub fn explore(name: &str) -> Result<Counts> {
     let root = folder.root();
     let start = plan.start(&root)?;
     let mut search = Search::new(name, &plan, plan.expected()?, &folder);
-    let unknown: Vec<_> = (plan.unknown.iter())
-        .map(|(call, error)| Refusal {
-            call: (*call).to_owned(),
-            number: None,
-            error,
-        })
-        .collect();
-
+    let unknown = &plan.unknown;
     let effort = search.depth.effort;
-    let (calls, reports) = search.run(&start, None, (name, &unknown), effort, None)?;
+    let (calls, reports) = search.run(&start, None, (name, unknown), effort, None)?;
     if reports.len() != plan.steps.len() || reports.iter().any(|report| report != "done") {
         return Err(format!("the saves ended with {reports:?}").into());
     }
@@ -156,7 +149,7 @@ pub fn explore(name: &str) -> Result<Counts> {
                 number: Some(call.number),
                 error,
             };
-            if plan.unknown.is_none_or(|(unknown, _)| unknown != call.name)
+            if !unknown.iter().any(|unknown| unknown.call == call.name)
                 && known.insert(refusal.clone())
             {
                 refusals.push((refusal, weight));
@@ -332,7 +325,7 @@ impl<'a> Search<'a> {
         let report = self.folder.beside("report");
         let command = saver(name, &self.folder.root(), &report)?;
         let standing = if *stopped {
-            Stopped::after(log, &call.name, call.number, &command)?
+            Stopped::after(log, &[], &call.name, call.number, &command)?
         } else {
             let killed = Refusal {
                 call: call.name.clone(),

@@ -17,6 +17,7 @@ use zobrist_store::{
     upgrade_database,
 };
 
+use crate::trace::Refusal;
 use crate::{Directory, Random, Result, Tree, read_tree, write_tree};
 
 pub const DATABASE: &str = "games.zobrist";
@@ -466,7 +467,7 @@ pub struct Plan {
     /// What the player saves if the only step has failed and changed nothing.
     pub instead: Option<Action>,
     /// Calls that this drive does not know, and the error that it returns.
-    pub unknown: Option<(&'static str, &'static str)>,
+    pub unknown: Vec<Refusal>,
 }
 
 impl Plan {
@@ -494,7 +495,13 @@ impl Plan {
         };
         let new = |number| game(1000 + u64::from(number), 1, noise(number));
         let some = vec![new(0)?, new(1)?, new(2)?];
-        let (mut instead, mut unknown) = (None, None);
+        let mut instead = None;
+        let mut unknown = Vec::new();
+        let refuse = |call: &str, error| Refusal {
+            call: call.to_owned(),
+            number: None,
+            error,
+        };
         let mut prepare = vec![Action::Create(DATABASE, many.clone())];
         let mut steps = match operation {
             "create" => vec![prepare.remove(0)],
@@ -555,8 +562,8 @@ impl Plan {
             "after-failure" => instead = steps.pop(),
             "after-crash" => prepare.push(Action::Unfinished(DATABASE, new(8)?)),
             "torn" => prepare.push(Action::Tear(DATABASE)),
-            "no-exchange" => unknown = Some(("renameat2", "EINVAL")),
-            "no-links" => unknown = Some(("linkat", "EPERM")),
+            "no-exchange" => unknown.push(refuse("renameat2", "EINVAL")),
+            "no-links" => unknown.push(refuse("linkat", "EPERM")),
             _ => {}
         }
         Ok(Self {
@@ -649,7 +656,7 @@ impl Plan {
             prepare,
             steps: vec![step],
             instead: None,
-            unknown: None,
+            unknown: Vec::new(),
         })
     }
 
