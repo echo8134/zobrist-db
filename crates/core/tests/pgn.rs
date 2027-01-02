@@ -1452,6 +1452,22 @@ fn a_bracket_behind_a_blank_line_does_not_take_in_a_tag_fragment() {
 }
 
 #[test]
+fn a_bracket_behind_a_blank_line_does_not_end_a_tag() {
+    for end in ["\n", "\r\n", "\n \t"] {
+        for cut in ["[Event \"Cup\"", "[Event \"Cup"] {
+            let source = format!("{cut}{end}{end}]\n[White \"A\"]\n\n1. e4 *");
+            let entries = read(source.as_bytes()).unwrap();
+            let [Entry::Game { left_out, .. }, Entry::Game { game, .. }] = entries.as_slice()
+            else {
+                unreachable!("{source:?}: {entries:?}");
+            };
+            assert_eq!(left_out.to_string(), "skipped text \"]\"", "{source:?}");
+            assert_eq!(game.tags(), [tag("White", "A")], "{source:?}");
+        }
+    }
+}
+
+#[test]
 fn a_lone_bracket_has_its_own_range_before_the_next_game() {
     let source = b"1. e4 *\n\n[ \t\r\n\r\n[White \"New\"]\n\n*";
     let entries = read(source).unwrap();
