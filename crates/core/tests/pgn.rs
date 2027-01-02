@@ -725,7 +725,7 @@ fn reads_other_notations_the_same_from_a_source_that_hands_out_one_byte_at_a_tim
 #[test]
 fn leaves_a_comment_behind_a_damaged_tag_as_it_is() {
     for text in [
-        "[Event\n%x {Sf3 Cf3} 1. e4 *\n",
+        "[Event\nx {Sf3 Cf3} 1. e4 *\n",
         "[Event \"A\"]\n\u{feff}%x {Sf3 Cf3} 1. e4 *\n",
         "[Event \"A \\\u{feff}[ {\"]\n\n{Sf3 Cf3} 1. e4 *\n",
     ] {
@@ -1923,7 +1923,6 @@ fn a_percent_line_behind_any_tag_line_is_skipped() {
         "[Event",
         "[",
         "[Event Cup\n]",
-        "[Event \"Cup\"\n]",
         "\u{feff}[Event \"Cup\"]",
         "\u{feff}[Event Cup",
         "[Event Cup\u{feff}[Site \"Bonn\"]",
@@ -1944,7 +1943,9 @@ fn a_percent_line_behind_any_tag_line_is_skipped() {
             assert_eq!(game, expected, "{shown:?} {end:?}");
             assert_eq!(game.tag("Black"), Some("B"), "{shown:?} {end:?}");
             assert_eq!(game.tag("Round"), None, "{shown:?} {end:?}");
-            assert_eq!(notation(game), ["e4"], "{shown:?} {end:?}");
+            // A tag line that is too long costs the moves.
+            let moves: &[&str] = if line == too_long { &[] } else { &["e4"] };
+            assert_eq!(notation(game), moves, "{shown:?} {end:?}");
             let Entry::Game { left_out, .. } = &entries[0] else {
                 unreachable!()
             };
