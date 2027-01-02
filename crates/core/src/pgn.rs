@@ -686,6 +686,16 @@ impl<F: FnMut(Entry)> Collector<F> {
         }
     }
 
+    // An export is one record, so report the skipped bytes with the game. Its range
+    // must still start at the same byte as when the record is appended to a file.
+    fn leading_fragment(&mut self, input: Input, text: Skipped<'_>) {
+        if matches!(input, Input::File) {
+            self.stray_text(text.range, false);
+        } else {
+            self.skip_text(&text);
+        }
+    }
+
     fn stray_text(&mut self, range: Range<u64>, escaped: bool) {
         (self.each)(Entry::StrayText {
             after_game: self.games,

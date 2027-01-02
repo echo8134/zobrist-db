@@ -1267,6 +1267,47 @@ fn reads_a_utf8_player_name() {
 }
 
 #[test]
+fn an_export_reports_a_tag_fragment_and_uses_the_same_range_as_a_file() {
+    for fragment in ["[\n", "[Event\r\n\r\n"] {
+        let source = format!("{fragment}[White \"A\"]\n\n1. e4 1-0");
+        let mut entries = Vec::new();
+        pgn::read_export_record(source.as_bytes(), |entry| entries.push(entry)).unwrap();
+        assert!(matches!(
+            entries.as_slice(),
+            [Entry::Game { range: Some(range), left_out, .. }]
+                if range.start == fragment.len() as u64 && !left_out.is_empty()
+        ));
+    }
+}
+
+#[test]
+fn only_a_blank_line_separates_a_cut_off_tag_name_from_the_game() {
+    for end in ["\n", "\r\n"] {
+        let source = format!("[Event{end}{end}[White \"A\"]\n\n1. e4 *");
+        let entries = read(source.as_bytes()).unwrap();
+        assert!(matches!(
+            entries.as_slice(),
+            [
+                Entry::StrayText { range, .. },
+                Entry::Game { range: Some(game), left_out, .. }
+            ] if *range == (0..6) && game.start == 6 + 2 * end.len() as u64 && left_out.is_empty()
+        ));
+        let (split, result) = read_source(OneByteAtATime(source.as_bytes()));
+        result.unwrap();
+        assert_eq!(split, entries);
+        for joined in [
+            format!("[Event{end}[White \"A\"]\n\n1. e4 *"),
+            format!("[White \"A\"]\n[Event{end}{end}1. e4 *"),
+        ] {
+            assert!(matches!(
+                read(joined.as_bytes()).unwrap().as_slice(),
+                [Entry::Game { left_out, .. }] if !left_out.is_empty()
+            ));
+        }
+    }
+}
+
+#[test]
 fn a_lone_bracket_has_its_own_range_before_the_next_game() {
     let source = b"1. e4 *\n\n[ \t\r\n\r\n[White \"New\"]\n\n*";
     let entries = read(source).unwrap();
