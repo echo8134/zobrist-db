@@ -139,6 +139,17 @@ pub fn refuse_history_sync(name: &str) -> Result<Counts> {
         if reports != ["warned", "done", "done"] {
             return Err(failed(fault(format!("the library says {reports:?}"))));
         }
+        // The warning names this error, also if the name cannot be written again.
+        let exchange = Refusal {
+            call: "renameat2".to_owned(),
+            number: None,
+            error: "EINVAL",
+        };
+        save(plan_name, &folder, &start, &[refusal("EIO"), exchange])?;
+        let warning = fs::read_to_string(folder.beside("report.warning"))?;
+        if !warning.contains("(os error 5)") {
+            return Err(failed(fault(format!("the library says {warning:?}"))));
+        }
         // Another program goes on after one that was killed.
         let (_, _, reports) = saves(&[&[refusal(KILLED)], &[]]).map_err(failed)?;
         if reports != ["done"; 3] {

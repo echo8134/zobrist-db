@@ -1135,6 +1135,55 @@ fn a_missing_history_folder_hides_no_other_with_the_same_key() -> io::Result<()>
     Ok(())
 }
 
+/// A program of its own, which may open only few files.
+#[cfg(unix)]
+#[test]
+fn a_lookup_and_a_save_end_when_no_more_files_can_be_opened() -> io::Result<()> {
+    let output = process::Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+        .arg(env::current_exe()?)
+        .args(["--exact", "with_few_open_files", "--ignored"])
+        .output()?;
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "another test runs it"]
+fn with_few_open_files() -> io::Result<()> {
+    let root = target("few-open-files");
+    fs::create_dir(&root)?;
+    let file = root.join("Club.pgn");
+    fs::write(&file, OLD_GAME)?;
+    let new = game(NEW_GAME)?;
+    add_pgn_game(&file, &new, Some(history(&root)))?;
+    let (mut held, mut games) = (Vec::new(), 2);
+    for free in 0..16 {
+        while let Ok(nothing) = fs::File::open("/dev/null") {
+            held.push(nothing);
+        }
+        held.truncate(held.len().saturating_sub(free));
+        let (send, receive) = std::sync::mpsc::channel();
+        let (path, data, game) = (file.clone(), root.clone(), new.clone());
+        // If it never ends, this program still does.
+        std::thread::spawn(move || {
+            let states = pgn_states(&path, &data).is_ok();
+            let saved = add_pgn_game(&path, &game, Some(history(&data))).is_ok();
+            send.send((states, saved)).ok();
+        });
+        let answer = receive.recv_timeout(std::time::Duration::from_secs(10));
+        let (_, saved) = answer.unwrap_or_else(|_| panic!("no answer with {free} free files"));
+        held.clear();
+        games += u64::from(saved);
+        assert_eq!(list_pgn_games(&file)?.0.len() as u64, games);
+    }
+    assert!(games > 2, "no save had enough files");
+    fs::remove_dir_all(root)
+}
+
 /// The save waits for the lock of a folder that another program then puts a new one in place of. It
 /// must not write into the new one, whose lock somebody else holds.
 #[cfg(unix)]
