@@ -42,6 +42,9 @@ pub(super) struct Source {
     /// Counts a packed block with all its bytes.
     #[cfg(test)]
     pub bytes_read: AtomicU64,
+    /// Where the drive cannot read.
+    #[cfg(test)]
+    pub unreadable: AtomicU64,
 }
 
 impl Source {
@@ -50,13 +53,20 @@ impl Source {
             file,
             #[cfg(test)]
             bytes_read: AtomicU64::default(),
+            #[cfg(test)]
+            unreadable: AtomicU64::new(u64::MAX),
         }
     }
 
     pub(super) fn read(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
         #[cfg(test)]
-        self.bytes_read
-            .fetch_add(buffer.len() as u64, Ordering::Relaxed);
+        {
+            self.bytes_read
+                .fetch_add(buffer.len() as u64, Ordering::Relaxed);
+            if offset == self.unreadable.load(Ordering::Relaxed) {
+                return Err(io::Error::other("The drive cannot read this."));
+            }
+        }
         #[cfg(unix)]
         return std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, offset);
         #[cfg(windows)]
