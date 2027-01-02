@@ -1145,15 +1145,23 @@ fn is_empty_file(path: &Path) -> io::Result<bool> {
 }
 
 /// Whether this is what a save can have left: an empty file, or a folder with nothing but empty
-/// folders.
+/// folders. Those of another user can be closed to this one, and then nobody can tell them from
+/// empty ones.
 fn is_left_by_a_save(lock: &Path) -> io::Result<bool> {
+    let look_into = |folder: &Path| match fs::read_dir(folder) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
+        inside => inside.map(Some),
+    };
     let found = fs::symlink_metadata(lock)?;
     if !found.is_dir() {
         return Ok(found.is_file() && found.len() == 0);
     }
-    for inside in fs::read_dir(lock)? {
+    for inside in look_into(lock)?.into_iter().flatten() {
         let inside = inside?;
-        if !inside.file_type()?.is_dir() || fs::read_dir(inside.path())?.next().is_some() {
+        if !inside.file_type()?.is_dir() {
+            return Ok(false);
+        }
+        if look_into(&inside.path())?.is_some_and(|mut further| further.next().is_some()) {
             return Ok(false);
         }
     }
