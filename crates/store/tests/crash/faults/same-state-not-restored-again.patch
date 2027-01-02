@@ -4,7 +4,7 @@ Noticed by: interrupted_pgn_restore_again
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -732,6 +732,9 @@
+@@ -735,6 +735,9 @@
              read_state(&folder.state(number), &staged.file)?;
              // The disk may not have the same bytes or their name yet, so they are saved again.
              keeps_current = !equal_bytes(&current, &staged.file, 0)?;

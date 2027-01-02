@@ -4,7 +4,7 @@ Noticed by: interrupted_pgn_add
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -322,6 +322,9 @@
+@@ -325,6 +325,9 @@
          };
          let path = self.state(number);
          write.begin_publication()?;

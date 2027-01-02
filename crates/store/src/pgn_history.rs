@@ -14,6 +14,8 @@ use crate::pgn_file::{
 use crate::{Locked, PendingWrite, PgnWriteConflict, StagingDirectory, read_bytes};
 
 const MAGIC: &[u8; 8] = b"ZPGNHST\x01";
+/// Where a state has its length, its checksum and the PGN bytes, behind the time of the change.
+const CONTENT_START: u64 = 16;
 const HEADER_BYTES: u64 = 28;
 const LIMIT: usize = 20;
 
@@ -301,13 +303,14 @@ impl StateFolder {
         state.write_all(&[0; 12])?;
         old.rewind()?;
         let (length, checksum) = copy_with_checksum(old, &state)?;
-        state.seek(io::SeekFrom::Start(16))?;
+        state.seek(io::SeekFrom::Start(CONTENT_START))?;
         state.write_all(&length.to_le_bytes())?;
         state.write_all(&checksum.to_le_bytes())?;
         state.sync_all()?;
+        // With the checksum, because a damaged state can have the bytes of another version.
         let is_same = |number: &&u64| {
             open_state(&self.state(**number))
-                .and_then(|kept| equal_bytes(&kept, &state, HEADER_BYTES))
+                .and_then(|kept| equal_bytes(&kept, &state, CONTENT_START))
                 .unwrap_or(false)
         };
         let (same, others) = previous.split_at(previous.iter().take_while(is_same).count());

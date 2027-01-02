@@ -5,8 +5,8 @@ Noticed by: killed_pgn_in_a_row
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -310,7 +310,7 @@
-                 .and_then(|kept| equal_bytes(&kept, &state, HEADER_BYTES))
+@@ -313,7 +313,7 @@
+                 .and_then(|kept| equal_bytes(&kept, &state, CONTENT_START))
                  .unwrap_or(false)
          };
 -        let (same, others) = previous.split_at(previous.iter().take_while(is_same).count());

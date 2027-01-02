@@ -4,7 +4,7 @@ Noticed by: interrupted_pgn_replace_again
 diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
 --- a/crates/store/src/pgn_history.rs
 +++ b/crates/store/src/pgn_history.rs
-@@ -559,7 +559,8 @@
+@@ -562,7 +562,8 @@
          let old = File::open(&self.path);
          let nothing_to_keep = match &old {
              // The disk may not have the same bytes or their name yet, so they are saved again.
