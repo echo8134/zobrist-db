@@ -3763,6 +3763,63 @@ fn a_list_shows_the_first_kibibyte_of_a_long_tag_value() {
 }
 
 #[test]
+fn an_edited_game_with_more_than_fifty_thousand_plies_reads_back_whole() {
+    let source = format!("{}*", "Nf3 Nf6 Ng1 Ng8 ".repeat(12_500));
+    let mut editor =
+        zobrist_core::editor::GameEditor::new(pgn::read_single_game(source.as_bytes()).unwrap());
+    assert!(editor.add_variation(&["e2e4".parse().unwrap()]).unwrap());
+    let game = editor.into_game();
+    assert_eq!(game.counts().main_line_moves, 50_000);
+    assert_eq!(game.counts().variations, 1);
+    let directory = Directory::new("large-analysis").unwrap();
+    let file = directory.0.join("analysis.pgn");
+    zobrist_store::add_pgn_game(&file, &game, None).unwrap();
+    let text = fs::read(&file).unwrap();
+    assert!(
+        pgn::read_single_game(&text).as_ref() == Some(&game),
+        "lost the 50,001-ply analysis"
+    );
+    let path = directory.0.join("analysis");
+    store(&path, std::slice::from_ref(&game)).unwrap();
+    assert_eq!(read(&path).unwrap(), [game]);
+}
+
+#[test]
+fn an_edited_game_beyond_the_pgn_memory_limit_cannot_be_written() {
+    let mut builder = GameBuilder::new(Vec::new(), ChessPosition::default());
+    for _ in 0..127 {
+        builder.comment("x".repeat(1 << 21));
+    }
+    let room = zobrist_core::game::MAX_GAME_SIZE - builder.size() - size_of::<String>();
+    builder.comment("x".repeat(room));
+    assert_eq!(builder.size(), zobrist_core::game::MAX_GAME_SIZE);
+    let mut editor = zobrist_core::editor::GameEditor::new(builder.finish(Outcome::Unknown));
+    pgn::write_game(editor.game(), io::sink()).unwrap();
+    editor
+        .play("e2".parse().unwrap(), "e4".parse().unwrap(), None)
+        .unwrap();
+    let game = editor.into_game();
+    assert_eq!(game.counts().comments, 128);
+    let mut text = Vec::new();
+    let error = pgn::write_game(&game, &mut text).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(text.len(), 0);
+    assert!(pgn::write_game_partly(&game, io::sink()).is_err());
+}
+
+#[test]
+fn an_edited_game_beyond_the_database_memory_limit_is_not_published() {
+    let directory = Directory::new("oversize-game").unwrap();
+    let path = directory.0.join("games");
+    let mut tags = vec![tag("Event", "large")];
+    tags.extend(vec![tag("Note", &"x".repeat(1 << 16)); 8192]);
+    let game = GameBuilder::new(tags, ChessPosition::default()).finish(Outcome::Unknown);
+    let error = store(&path, &[game]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!path.exists());
+}
+
+#[test]
 fn a_game_that_the_pgn_reader_stopped_at_its_limit_can_be_stored() {
     let directory = Directory::new("longest-game").unwrap();
     let path = directory.0.join("games.zobrist");

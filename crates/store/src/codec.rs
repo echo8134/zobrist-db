@@ -106,6 +106,12 @@ impl Encoder {
 
     /// Adds a game to the parts. A refused game can leave some of its bytes there.
     pub(super) fn push(&mut self, game: &Game, parts: &mut [Vec<u8>; PARTS]) -> io::Result<()> {
+        if game.size() > MAX_STORED_GAME_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "game is too large to read back from the database",
+            ));
+        }
         let [games, moves, annotations, names, values] = parts;
         let line = game.main_line();
         let start = game.start_position();
