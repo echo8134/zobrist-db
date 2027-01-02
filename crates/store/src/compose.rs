@@ -830,6 +830,7 @@ fn publish_replacement(
     #[cfg(windows)]
     {
         // A replacement may have the same size and timestamps, but its header names another state.
+        #[expect(clippy::cast_possible_truncation, reason = "The header has 28 bytes.")]
         const HEADER: usize = crate::storage::HEADER as usize;
         let header = |mut file: &File| {
             file.rewind()?;
@@ -945,6 +946,10 @@ fn take_place_by(
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Where a save can take the place of the file, it can fail at it."
+)]
 pub(super) fn take_place(
     _staging: &StagingDirectory,
     _prepared: &Path,
