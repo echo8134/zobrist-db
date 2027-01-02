@@ -899,6 +899,13 @@ fn reports_words_that_do_not_look_like_a_move() {
 }
 
 #[test]
+fn quotes_a_word_of_another_encoding_up_to_its_last_letter() {
+    let entries = read(b"1. e4 caf\xe9 e5 ; } caf\xe9\n *\n").unwrap();
+    assert!(matches!(&entries[0], Entry::Game { left_out, .. }
+        if left_out.to_string() == r#"skipped text "café", skipped text "; } café""#));
+}
+
+#[test]
 fn tells_which_games_hold_text_that_the_reader_skipped() {
     let cases: [(&[u8], &[bool]); 14] = [
         (b"1. e4 White is better e5 *\n\n1. d4 *\n", &[true, false]),

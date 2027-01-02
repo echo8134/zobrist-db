@@ -151,7 +151,7 @@ enum Token<'a> {
 const WORD_LIMIT: usize = 32;
 const LOOKAHEAD: usize = WORD_LIMIT + "1/2—1/2".len();
 /// More than a report quotes, so that it knows when it cuts a text off.
-const QUOTED_BYTES: usize = 4 * (MAX_QUOTED_CHARACTERS + 1);
+pub(super) const QUOTED_BYTES: usize = 4 * (MAX_QUOTED_CHARACTERS + 1);
 const BOM: &[u8] = "\u{feff}".as_bytes();
 
 struct Scanner<R> {
