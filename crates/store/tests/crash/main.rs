@@ -391,6 +391,7 @@ tests! {
         stopped_create "stopped/create"
         stopped_append "stopped/append"
         stopped_replace "stopped/replace"
+        stopped_replace_no_exchange "stopped/replace-no-exchange"
         stopped_copy "stopped/copy"
         stopped_open "stopped/open"
         stopped_open_torn "stopped/open-torn"
