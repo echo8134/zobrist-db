@@ -7,6 +7,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::sync::Barrier;
+use std::thread::ScopedJoinHandle;
 use std::{env, fs, io, thread};
 
 use tempfile::TempPath;
@@ -122,7 +123,7 @@ fn export(source: &Path, path: &Path) -> io::Result<()> {
     export_pgn(&mut source, path, &PendingWrite::default()).map(drop)
 }
 
-fn expect<T: PartialEq + std::fmt::Debug>(found: T, expected: T) -> Answer {
+fn expect<T: PartialEq + std::fmt::Debug + ?Sized>(found: &T, expected: &T) -> Answer {
     if found == expected {
         return Ok(());
     }
@@ -149,7 +150,7 @@ fn several_at_once(path: &Path) -> Answer {
         writers.push(writer);
     }
     let start = &Barrier::new(names.len());
-    let created: Vec<_> = thread::scope(|scope| {
+    let created = thread::scope(|scope| {
         let finish = |writer: DatabaseWriter| {
             scope.spawn(move || {
                 start.wait();
@@ -157,9 +158,10 @@ fn several_at_once(path: &Path) -> Answer {
             })
         };
         let threads: Vec<_> = writers.into_iter().map(finish).collect();
-        let finished = threads.into_iter().map(|thread| thread.join().unwrap());
-        finished.collect()
+        let finished = threads.into_iter().map(ScopedJoinHandle::join);
+        finished.collect::<Result<Vec<_>, _>>()
     });
+    let created = created.map_err(|_| "a writer has panicked")?;
     let mut first = Vec::new();
     for (name, created) in names.into_iter().zip(created) {
         match created {
@@ -168,8 +170,8 @@ fn several_at_once(path: &Path) -> Answer {
             Err(error) => return Err(error.into()),
         }
     }
-    expect(first.len(), 1)?;
-    expect(players(path)?, first)
+    expect(&first.len(), &1)?;
+    expect(&players(path)?, &first)
 }
 
 /// Whatever says that it is saved has to be there afterwards.
@@ -182,8 +184,9 @@ fn export_beside_a_save(source: &Path, path: &Path) -> Answer {
         });
         start.wait();
         let saved = add_pgn_game(path, &game("Late"), None);
-        (exporting.join().unwrap(), saved)
+        (exporting.join(), saved)
     });
+    let exported = exported.map_err(|_| "the export has panicked")?;
     let mut expected = Vec::new();
     if exported.is_ok() {
         expected.push("Ada".to_owned());
@@ -191,7 +194,7 @@ fn export_beside_a_save(source: &Path, path: &Path) -> Answer {
     if saved.is_ok() {
         expected.push("Late".to_owned());
     }
-    expect(players(path)?, expected)
+    expect(&players(path)?, &expected)
 }
 
 type Way<'a> = (&'a str, &'a dyn Fn(&Path) -> io::Result<()>);
@@ -245,14 +248,14 @@ fn new_files_appear_on_exfat_and_replace_nothing() {
         check(name, "and a game into it", &|path| {
             put(path)?;
             let mut expected = players(path)?;
-            expect(expected.first().map(String::as_str), Some("Ada"))?;
+            expect(&expected.first().map(String::as_str), &Some("Ada"))?;
             expected.push("Late".to_owned());
             if is_pgn(path) {
                 add_pgn_game(path, &game("Late"), None)?;
             } else {
                 append_database_game(path, &game("Late"))?;
             }
-            expect(players(path)?, expected)
+            expect(&players(path)?, &expected)
         });
         check(&format!("taken-{name}"), "where a file is", &|path| {
             fs::write(path, "theirs")?;
