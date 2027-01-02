@@ -69,6 +69,7 @@ int main(int count, char **words) {
         if (failed) { perror(mode); return 2; }
         if (!strcmp(mode, "swap-aside")) { if (rename(next, aside)) { perror("aside"); return 2; } }
         if (!strcmp(mode, "swap-unlink")) unlink(next);
+        if (!strcmp(mode, "swap-back")) { if (rename(next, aside) || rename(aside, next)) { perror("back"); return 2; } }
         ino_t seen = by_name();
         if (!seen) own_missing++;
         else if (seen != data.st_ino) stale++;
@@ -91,7 +92,7 @@ int main(int count, char **words) {
                         chmod(name, 0644);
                         if (by_name() == data.st_ino) healed[2]++;
                         else {
-                            if (!strcmp(mode, "swap")) rename(next, aside);
+                            if (!strcmp(mode, "swap") || !strcmp(mode, "swap-back")) rename(next, aside);
                             if (by_name() == data.st_ino) healed[3]++;
                             else { unlink(next); unlink(aside); if (by_name() == data.st_ino) healed[4]++; else kept++; }
                         }
