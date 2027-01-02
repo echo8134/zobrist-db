@@ -1,0 +1,17 @@
+A history folder gives up its place for a moment after a failed sync of its name, and another file
+with the same key can take it.
+Noticed by: unsynced_folder_same_key
+
+diff --git a/crates/store/src/pgn_history.rs b/crates/store/src/pgn_history.rs
+--- a/crates/store/src/pgn_history.rs
++++ b/crates/store/src/pgn_history.rs
+@@ -257,7 +257,8 @@
+             use rustix::fs::{CWD, RenameFlags, renameat_with};
+             let owner = fs::read(self.path.join("owner"))?;
+             let new = staged_folder(&self.path, &owner)?;
+-            renameat_with(CWD, &new.0, CWD, &self.path, RenameFlags::EXCHANGE)?;
++            fs::rename(&self.path, new.0.join("old"))?;
++            fs::rename(new.0.join("old"), &self.path)?;
+         }
+         synced
+     }
