@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use crc32fast::Hasher;
 
+#[cfg(unix)]
+use crate::compose::file_identity;
 use crate::pgn_file::{
     Staged, content_version, list_changed, open, resolve_file, stage_without_game,
 };
@@ -151,6 +153,14 @@ impl StateFolder {
                     return Ok(None);
                 }
                 fs::create_dir_all(&parent).map_err(failed)?;
+                // A file gets a folder in there only after this, so later saves need no such sync.
+                #[cfg(unix)]
+                if let Err(error) = sync_name(&parent) {
+                    // What a failed sync has lost no later one saves, so the next save has to write
+                    // the name again. This does nothing if another file has its folder there.
+                    fs::remove_dir(&parent).ok();
+                    return Err(failed(error));
+                }
                 let staging = StagingDirectory::beside(&path).map_err(failed)?;
                 let mut identity = File::create_new(staging.0.join("owner")).map_err(failed)?;
                 identity.write_all(owner).map_err(failed)?;
@@ -188,6 +198,14 @@ impl StateFolder {
                     return Err(failed(PgnWriteConflict::HistoryLocked.into()));
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+            // While this waited for the lock, another program may have put a new folder there.
+            #[cfg(unix)]
+            if file_identity(&identity).map_err(unreadable_owner)?
+                != file_identity(&File::open(&owner_path).map_err(unreadable_owner)?)
+                    .map_err(unreadable_owner)?
+            {
+                return Err(failed(PgnWriteConflict::HistoryLocked.into()));
             }
             let mut stored_owner = Vec::new();
             (&mut *identity)
@@ -228,23 +246,18 @@ impl StateFolder {
         self.path.join(format!("{number}.state"))
     }
 
-    /// Waits until the names that lead to this folder are on the disk, before it gets its first
-    /// state. What a failed sync has lost no later one saves, so the name is written again then, and
-    /// the next save syncs it.
+    /// Waits until the name of this folder is on the disk, before it gets its first state. If that
+    /// fails, the name is written again for the next save. Only the owner of the lock does this.
     #[cfg(unix)]
-    fn sync_names(&self) -> io::Result<()> {
-        let parent = self.path.parent().ok_or(ErrorKind::InvalidInput)?;
-        for name in [&self.path, parent] {
-            let synced = crate::Folder::of(name).and_then(|folder| folder.sync());
-            // If this stops between the two names, no history is lost: this folder is still empty,
-            // and the one above it stays where it is if another file has a history there.
-            if synced.is_err() && (name == self.path || fs::read_dir(parent)?.count() == 1) {
-                let other = name.with_extension("renamed");
-                fs::rename(name, &other).and_then(|()| fs::rename(&other, name))?;
-            }
-            synced?;
+    fn sync_name(&self) -> io::Result<()> {
+        let synced = sync_name(&self.path);
+        if synced.is_err() {
+            // If this stops between the two names, the next save creates the folder again.
+            let other = StagingDirectory::beside(&self.path)?;
+            fs::rename(&self.path, &other.0)?;
+            fs::rename(&other.0, &self.path)?;
         }
-        Ok(())
+        synced
     }
 
     fn capture(
@@ -260,7 +273,7 @@ impl StateFolder {
         // A folder that holds a state has been through this.
         #[cfg(unix)]
         if previous.is_empty() {
-            self.sync_names()?;
+            self.sync_name()?;
         }
         let number = previous
             .first()
@@ -301,6 +314,12 @@ impl StateFolder {
         }
         Ok(capture)
     }
+}
+
+/// Waits until the name of this folder is on the disk.
+#[cfg(unix)]
+fn sync_name(folder: &Path) -> io::Result<()> {
+    crate::Folder::of(folder)?.sync()
 }
 
 struct Capture {
