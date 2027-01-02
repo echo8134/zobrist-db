@@ -926,10 +926,10 @@ impl Staged {
         check: impl FnOnce(&Path, Option<&mut File>) -> io::Result<bool>,
         changed: impl Fn() -> io::Error,
     ) -> io::Result<Option<io::Error>> {
-        drop(self.file);
+        let has_locks = has_locks(&Locked(self.file))?;
         // Where files cannot be exchanged, only this keeps away a save that comes after the check.
         // Earlier versions do not know it, so the file itself is locked too.
-        let alone = match replace_alone(&self.destination) {
+        let alone = match replace_alone(&self.destination, has_locks) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(changed()),
             alone => alone?,
         };
@@ -939,8 +939,9 @@ impl Staged {
         };
         let original = old.as_ref().map(|old| old.metadata()).transpose()?;
         #[cfg(unix)]
-        if let (Some(old), Some(original)) = (&old, &original)
-            && !is_alone(old, original, &self.destination)
+        if has_locks
+            && let (Some(old), Some(original)) = (&old, &original)
+            && !is_alone(old, original, &self.destination)?
         {
             return Err(changed());
         }
@@ -978,16 +979,39 @@ impl Staged {
 /// Keeps other saves away from the open file at the destination until it is closed. Otherwise two of
 /// them could each take the other's file for a newer one. Returns whether this is the only save.
 #[cfg(unix)]
-pub(crate) fn is_alone(old: &File, original: &fs::Metadata, destination: &Path) -> bool {
+pub(crate) fn is_alone(
+    old: &File,
+    original: &fs::Metadata,
+    destination: &Path,
+) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt as _;
     match old.try_lock() {
         // Another save can have replaced the file before it was locked here.
-        Ok(()) => fs::metadata(destination)
-            .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino())),
-        Err(fs::TryLockError::WouldBlock) => false,
-        // Some network folders have no locks.
-        Err(fs::TryLockError::Error(_)) => true,
+        Ok(()) => Ok(fs::metadata(destination)
+            .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino()))),
+        Err(fs::TryLockError::WouldBlock) => Ok(false),
+        Err(fs::TryLockError::Error(error)) => Err(unlockable(&error)),
     }
+}
+
+/// Whether the drive of this new file, which nobody else knows, has locks. Most errors do not say
+/// that it has none. `ENOLCK` also comes from a server that is out of locks or has just started.
+fn has_locks(file: &File) -> io::Result<bool> {
+    // Windows can open a file for one program alone, which needs no lock.
+    if cfg!(windows) {
+        return Ok(true);
+    }
+    match file.try_lock().map_err(io::Error::from) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(false),
+        Err(error) => Err(unlockable(&error)),
+        Ok(()) => Ok(true),
+    }
+}
+
+fn unlockable(error: &io::Error) -> io::Error {
+    io::Error::other(format!(
+        "Nothing was saved, because the file could not be locked. {error}"
+    ))
 }
 
 pub(crate) fn failed_write() -> io::Error {

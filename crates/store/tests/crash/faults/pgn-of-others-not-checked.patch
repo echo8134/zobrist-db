@@ -13,12 +13,12 @@ diff --git a/crates/store/src/pgn_file.rs b/crates/store/src/pgn_file.rs
          };
          let changed = || io::Error::other("The file changed while it was being saved. Try again.");
          self.publish_if(check, changed)
-@@ -972,7 +972,7 @@ impl Staged {
- #[cfg(unix)]
- pub(crate) fn is_alone(old: &File, original: &fs::Metadata, destination: &Path) -> bool {
+@@ -985,7 +985,7 @@ pub(crate) fn is_alone(
+     destination: &Path,
+ ) -> io::Result<bool> {
      use std::os::unix::fs::MetadataExt as _;
 -    match old.try_lock() {
 +    match Ok::<(), fs::TryLockError>(()) {
          // Another save can have replaced the file before it was locked here.
-         Ok(()) => fs::metadata(destination)
-             .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino())),
+         Ok(()) => Ok(fs::metadata(destination)
+             .is_ok_and(|now| (now.dev(), now.ino()) == (original.dev(), original.ino()))),

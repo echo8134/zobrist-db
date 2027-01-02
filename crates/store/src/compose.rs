@@ -828,7 +828,7 @@ fn publish_replacement(
     #[cfg(not(windows))]
     source.try_lock()?;
     #[cfg(windows)]
-    let _alone = replace_alone(path)?;
+    let _alone = replace_alone(path, true)?;
     #[cfg(windows)]
     {
         // A replacement may have the same size and timestamps, but its header names another state.
@@ -956,75 +956,106 @@ pub(super) fn take_place(
     Ok(None)
 }
 
-/// The lock file beside a file that is being replaced. It is removed in the end. One that a stopped
-/// program has left is free, and the next save takes it.
+/// Keeps other saves away from a file that is being replaced. It is a file beside that one, or a
+/// folder on a drive without locks, and is removed in the end.
 pub(super) struct ReplaceLock {
-    _file: File,
-    #[cfg(unix)]
+    file: Option<Locked>,
     path: PathBuf,
 }
 
-#[cfg(unix)]
 impl Drop for ReplaceLock {
     fn drop(&mut self) {
-        // Whoever has opened the file by now finds out that it has lost its name.
-        fs::remove_file(&self.path).ok();
+        if self.file.is_none() {
+            fs::remove_dir(&self.path).ok();
+        } else if cfg!(unix) {
+            // Whoever has opened the file by now finds out that it has lost its name. Windows
+            // removes it when it is closed.
+            fs::remove_file(&self.path).ok();
+        }
     }
 }
 
 /// Stops other replacements of this file while the result exists, or fails with
 /// [`io::ErrorKind::WouldBlock`] during another one. A lock on the file itself would end before the
 /// new one is in its place, and on Windows it would refuse the readers.
-pub(super) fn replace_alone(path: &Path) -> io::Result<ReplaceLock> {
+///
+/// A file that a stopped program has left is free, because its lock has ended. On a drive without
+/// locks nobody can tell, so the player has to remove what is left there. It is a folder, which
+/// nobody takes for a free file, not even another computer whose locks work.
+pub(super) fn replace_alone(path: &Path, has_locks: bool) -> io::Result<ReplaceLock> {
+    #[cfg(windows)]
+    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    #[cfg(windows)]
+    const SHARING_VIOLATION: i32 = 32;
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let name = name.to_string_lossy();
     // The longest names leave no room for more. Files whose names begin alike can share a lock.
     let name = &name[..name.floor_char_boundary(100)];
-    let lock = path.with_file_name(format!(".{name}.zobrist-lock"));
+    let path_of_lock = path.with_file_name(format!(".{name}.zobrist-lock"));
+    let in_the_way = || {
+        io::Error::other(format!(
+            "Nothing was saved, because {} is in the way. Another program is saving this file, or \
+             a stopped one has left it. If no other program is saving, move it away or delete it, \
+             and try again.",
+            path_of_lock.display()
+        ))
+    };
+    if !has_locks {
+        return match fs::create_dir(&path_of_lock) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(in_the_way()),
+            created => created.map(|()| ReplaceLock {
+                file: None,
+                path: path_of_lock,
+            }),
+        };
+    }
+    let mut options = File::options();
+    options.write(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-        const SHARING_VIOLATION: i32 = 32;
-        File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .custom_flags(DELETE_ON_CLOSE)
-            .open(lock)
-            .map(|file| ReplaceLock { _file: file })
-            .map_err(|error| match error.raw_os_error() {
-                Some(SHARING_VIOLATION) => io::ErrorKind::WouldBlock.into(),
-                _ => error,
-            })
+        options.share_mode(0).custom_flags(DELETE_ON_CLOSE);
     }
-    #[cfg(unix)]
-    {
-        let opened = match File::create_new(&lock) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                File::options().write(true).open(&lock)
-            }
-            created => created.inspect(|file| {
-                // If this program stops, everybody who may save the file can take the lock over.
-                if let Ok(replaced) = fs::metadata(path) {
-                    file.set_permissions(replaced.permissions()).ok();
+    let opened = match options.clone().create_new(true).open(&path_of_lock) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // A file with content belongs to somebody else. Once it is open, Windows deletes it.
+            fs::symlink_metadata(&path_of_lock).and_then(|found| {
+                if found.is_file() && found.len() == 0 {
+                    options.open(&path_of_lock)
+                } else {
+                    Err(in_the_way())
                 }
-            }),
-        };
-        match opened {
-            Ok(file) if is_alone(&file, &file.metadata()?, &lock) => Ok(ReplaceLock {
-                _file: file,
-                path: lock,
-            }),
-            // Another save holds it or has just removed it.
-            Ok(_) => Err(io::ErrorKind::WouldBlock.into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Err(io::ErrorKind::WouldBlock.into())
-            }
-            Err(error) => Err(error),
+            })
         }
+        #[cfg(unix)]
+        Ok(created) => {
+            // If this program stops, everybody who may save the file can take the lock over.
+            if let Ok(replaced) = fs::metadata(path) {
+                created.set_permissions(replaced.permissions()).ok();
+            }
+            Ok(created)
+        }
+        opened => opened,
+    };
+    let file = match opened {
+        // The other save has just removed it.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        opened => Locked(opened?),
+    };
+    #[cfg(unix)]
+    if !is_alone(&file, &file.metadata()?, &path_of_lock)? {
+        return Err(io::ErrorKind::WouldBlock.into());
     }
+    Ok(ReplaceLock {
+        file: Some(file),
+        path: path_of_lock,
+    })
 }
 
 /// Another program can have put another file at the path, which does not have these games.
@@ -1497,22 +1528,27 @@ mod tests {
         let root = StagingDirectory::beside(&env::temp_dir().join("alone.pgn"))?;
         let path = root.0.join("games.pgn");
         let (now, saves) = (AtomicU64::new(0), AtomicU64::new(0));
-        std::thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    for _ in 0..3_000 {
-                        // Most tries fail, because another thread holds the lock.
-                        if let Ok(_alone) = replace_alone(&path) {
-                            assert_eq!(now.fetch_add(1, SeqCst), 0);
-                            std::thread::yield_now();
-                            now.fetch_sub(1, SeqCst);
-                            saves.fetch_add(1, SeqCst);
+        let drives = [[true; 4], [false; 4], [true, true, false, false]];
+        // Also for a drive whose locks only some of them can use.
+        for savers in drives {
+            std::thread::scope(|scope| {
+                for has_locks in savers {
+                    let (path, now, saves) = (&path, &now, &saves);
+                    scope.spawn(move || {
+                        for _ in 0..3_000 {
+                            // Most tries fail, because another thread holds the lock.
+                            if let Ok(_alone) = replace_alone(path, has_locks) {
+                                assert_eq!(now.fetch_add(1, SeqCst), 0);
+                                std::thread::yield_now();
+                                now.fetch_sub(1, SeqCst);
+                                saves.fetch_add(1, SeqCst);
+                            }
                         }
-                    }
-                });
-            }
-        });
-        assert!(saves.into_inner() >= 100);
+                    });
+                }
+            });
+            assert!(saves.swap(0, SeqCst) >= 100);
+        }
         Ok(())
     }
 
