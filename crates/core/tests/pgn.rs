@@ -1008,6 +1008,45 @@ fn tells_which_games_hold_text_that_the_reader_skipped() {
 }
 
 #[test]
+fn skipped_text_is_reported_the_same_with_both_line_ends() {
+    for (text, report) in [
+        ("[White \"A\"]\n%one\n%two\n\n1. e4 *", "\"%one %two\""),
+        (
+            "[White \"A\"]\n%one\n\n%two\n\n1. e4 *",
+            "\"%one\", \"%two\"",
+        ),
+        (
+            "[White \"A\"]\n%one \n%two\n\n1. e4 *",
+            "\"%one\", \"%two\"",
+        ),
+        (
+            "[White \"A\"]\n%one\n %two\n\n1. e4 *",
+            "\"%one\", \"%two\"",
+        ),
+        ("1. e4 one\ntwo e5 *", "\"one two\""),
+        ("1. e4 one two\nthree\nfour e5 *", "\"one two three four\""),
+        (
+            "1. e4 one two  three \nfour e5 *",
+            "\"one two\", \"three\", \"four\"",
+        ),
+        ("1. e4 one {c}\ntwo e5 *", "\"one\", \"two\""),
+    ] {
+        for end in ["\n", "\r\n"] {
+            let source = text.replace('\n', end);
+            let entries = read(source.as_bytes()).unwrap();
+            let [Entry::Game { left_out, .. }] = entries.as_slice() else {
+                unreachable!("{source:?}: {entries:?}");
+            };
+            let pieces = left_out.to_string().replace("skipped text ", "");
+            assert_eq!(pieces, report, "{source:?}");
+            let (slow, result) = read_source(OneByteAtATime(source.as_bytes()));
+            result.unwrap();
+            assert_eq!(slow, entries, "{source:?}");
+        }
+    }
+}
+
+#[test]
 fn tells_skipped_text_in_the_right_one_of_many_games_much_longer_than_the_buffers() {
     let noted = "White is better\n".repeat(100_000);
     let source = format!("1. d4 *\n\n1. e4 {noted}e5 *\n\n1. c4 *\n");
