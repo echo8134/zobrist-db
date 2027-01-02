@@ -381,7 +381,7 @@ fn keep_alone(path: &Path, file: File) -> io::Result<(Locked, bool)> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     #[cfg(windows)]
-    let names = winapi_util::file::information(&file)?.number_of_links();
+    let names = winapi_util::file::information(&*file)?.number_of_links();
     #[cfg(unix)]
     let names = std::os::unix::fs::MetadataExt::nlink(&found);
     Ok((file, names == 1))
