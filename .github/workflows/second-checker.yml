@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
       - 'tools/second-checker/**'
       - '.github/workflows/second-checker.yml'
   schedule:

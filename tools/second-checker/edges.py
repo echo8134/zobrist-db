@@ -229,6 +229,8 @@ def history(t):
         before = db.read_bytes()
         compare(invoke([t.probe, "locked", db, src], stdout=sp.PIPE), b"locked\n", "second writer")
         compare(db.read_bytes(), before, "write under lock")
+        # A program that another thread starts just now has a copy of the open file.
+        fcntl.flock(held, fcntl.LOCK_UN)
     prior = None
     for i in range(1, 7):
         op = "append" if i < 6 else "replace"

@@ -7,6 +7,7 @@
 use std::str::FromStr;
 use std::{fmt, iter, mem, slice};
 
+use crate::pgn::correct_fen;
 use crate::rules::{ChessMove, ChessPosition, Coordinates, MoveMismatch, WrittenMove};
 
 /// One tag pair, like `[White "Alpha"]`, decoded to text.
@@ -714,7 +715,8 @@ impl GameBuilder {
         self.end_variation();
     }
 
-    /// Closes every open variation and returns the game with this result.
+    /// Closes every open variation and returns the game with this result. The `FEN` tag of a game
+    /// with a move or a comment names its start position then, even if it said something else.
     #[must_use]
     pub fn finish(mut self, result: Outcome) -> Game {
         while !self.variations.is_empty() {
@@ -724,12 +726,14 @@ impl GameBuilder {
             Ok(line) => MainLine::Moves(line),
             Err(comments) => MainLine::Empty { comments },
         };
-        Game {
+        let mut game = Game {
             tags: self.tags,
             start: self.start,
             main_line,
             result,
-        }
+        };
+        correct_fen(&mut game);
+        game
     }
 
     fn innermost(&mut self) -> &mut OpenLine {
